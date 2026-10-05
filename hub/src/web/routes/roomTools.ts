@@ -1,0 +1,314 @@
+import { roomMemberHandle } from '../../rooms/mentions'
+import type { SyncEngine } from '../../sync/syncEngine'
+import { RoomTaskAgentRequestSchema } from '@hapi/protocol/roomAgentPolicy'
+import { launchReservedNativeTaskThroughRpc, enrollReservedNativeTaskThroughRpc } from '../../rooms/nativeTaskLaunch'
+import { Hono } from 'hono'
+import { z } from 'zod'
+import { RoomArtifactSubmitSchema, RoomCompletionRequestSchema, RoomEventPageQuerySchema, RoomReminderEventSchema, RoomWorkerPostSchema, type RoomAgentInventoryItem } from '@hapi/protocol/rooms'
+import type { Store } from '../../store'
+import { RoomAuthorizationError, RoomConflictError, RoomNotFoundError, RoomValidationError } from '../../store'
+import type { SSEManager } from '../../sse/sseManager'
+import type { WebAppEnv } from '../middleware/auth'
+import { createHash } from 'node:crypto'
+import { chmod, mkdir, rename, writeFile } from 'node:fs/promises'
+import { isAbsolute, join } from 'node:path'
+import { requireVisibleRecipientMentions, roomMentionedMembers } from '../../rooms/mentions'
+import { roomMemberStatuses, nativeRoomMemberStatuses } from '../../rooms/status'
+import type { CodexNativeRoomChannel } from '../../rooms/codexNative'
+import { readVerifiedRoomImage } from '../../rooms/roomImages'
+import { parseProcessingCommand } from '../../rooms/processingCommand'
+import { parseSupervisionCommand } from '../../rooms/supervisionCommand'
+
+function token(header: string | undefined): string | null {
+    return header?.startsWith('Bearer room_') ? header.slice('Bearer '.length) : null
+}
+
+export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManager | null, artifactRoot: string, wakeManager?: (namespace: string, roomId: string) => void, wakeDeliveries?: () => void, getInventory: () => Promise<RoomAgentInventoryItem[]> = async () => [], codexNative?: CodexNativeRoomChannel | null, getEngine?: () => SyncEngine | null): Hono<WebAppEnv> {
+    const app = new Hono<WebAppEnv>()
+    app.use('/room-tools/task*',async(c,next)=>{
+        if(process.env.AGENT_ROOM_NATIVE_FALLBACK==='1')return c.json({error:'Native delegation and lifecycle are paused in data-preserving fallback mode'},503)
+        return next()
+    })
+    const run = async <T>(c: Parameters<Parameters<Hono<WebAppEnv>['onError']>[0]>[1], fn: (credential: string) => T | Promise<T>): Promise<Response> => {
+        const credential = token(c.req.header('authorization'))
+        if (!credential) return c.json({ error: 'Missing room worker credential' }, 401)
+        try { return c.json(await fn(credential)) }
+        catch (error) {
+            if (error instanceof RoomAuthorizationError) return c.json({ error: error.message }, 401)
+            if (error instanceof RoomNotFoundError) return c.json({ error: error.message }, 404)
+            if (error instanceof RoomValidationError) return c.json({ error: error.message }, 422)
+            if (error instanceof RoomConflictError) return c.json({ error: error.message }, 409)
+            throw error
+        }
+    }
+    const broadcast = <T extends { namespace: string; event: { roomId: string; id: string; seq: number }; inserted: boolean }>(result: T, wake = false): T => {
+        if (!result.inserted) return result
+        getSseManager()?.broadcast({ type: 'room-event', namespace: result.namespace, roomId: result.event.roomId, eventId: result.event.id, seq: result.event.seq })
+        if (wake) wakeManager?.(result.namespace, result.event.roomId)
+        return result
+    }
+    app.post('/room-tools/task', async c => {
+        const input=z.object({commandId:z.string().uuid(),objective:z.string().min(1).max(20000),
+            specPath:z.string().min(1).max(4096),acceptance:z.string().min(1).max(4000)}).strict().safeParse(await c.req.json().catch(()=>null))
+        if (!input.success) return c.json({error:'Invalid task specification'},422)
+        return run(c,credential=>broadcast(store.rooms.createNativeAssignment(credential,input.data)))
+    })
+    app.post('/room-tools/task-close', async c => {
+        const input=z.object({commandId:z.string().uuid(),assignmentId:z.string().uuid(),outcome:z.string().min(1).max(10000)}).strict().safeParse(await c.req.json().catch(()=>null))
+        if(!input.success)return c.json({error:'Invalid task close'},422)
+        return run(c,async credential=> {
+            return store.rooms.finishNativeTaskClose(credential,input.data)
+        })
+    })
+    app.post('/room-tools/task-agent', async c => {
+        const input=RoomTaskAgentRequestSchema.safeParse(await c.req.json().catch(()=>null))
+        if (!input.success) return c.json({error:'Invalid task-agent request'},422)
+        return run(c,async credential=> {
+            const context=store.rooms.nativeManagerContext(credential), engine=getEngine?.()
+            if (!engine) throw new RoomConflictError('Native Runner unavailable')
+            const limits=store.rooms.reachLimitStatuses(context.namespace,context.roomId).filter(s=>s.provider===input.data.provider)
+            const resource=limits.some(s=>s.phase==='limited'||s.phase==='recheck_due')?'limited':
+                limits.some(s=>s.phase==='recovered')?'available':'unknown'
+            const created=store.rooms.native.reserveTaskAgent(context.namespace,context.roomId,context.credentialId,input.data,resource)
+            if (!created.inserted) return {reservation:created.reservation,inserted:false,taskInput:store.rooms.taskHandoffStatus(credential,input.data.commandId)}
+            await launchReservedNativeTaskThroughRpc(store.rooms.native,context.namespace,context.roomId,input.data.commandId,context.machineId,engine)
+            const member=await enrollReservedNativeTaskThroughRpc(store.rooms,context.namespace,context.roomId,input.data.commandId,engine)
+            return {member,inserted:true,taskInput:store.rooms.taskHandoffStatus(credential,input.data.commandId)}
+        })
+    })
+    app.post('/room-tools/read-confirmation', async c => {
+        const input = z.object({ nativeSessionKey:z.string().min(1).max(200),proof:z.string().max(32000).optional(),
+            responseHash:z.string().regex(/^[a-f0-9]{64}$/).optional(),deliveryIds:z.array(z.string().uuid()).min(1).max(200).optional() }).strict().safeParse(await c.req.json().catch(()=>null))
+        if (!input.success || Boolean(input.data.proof) === Boolean(input.data.deliveryIds)) return c.json({error:'Invalid reader evidence'},422)
+        return run(c, credential => {
+            const result = store.rooms.confirmMessageRead(credential,input.data)
+            return result
+        })
+    })
+    const readResponse = <T extends { events?: import('@hapi/protocol/rooms').RoomEvent[]; event?: import('@hapi/protocol/rooms').RoomEvent }>(c: Parameters<typeof run>[0], credential: string, body: T) => {
+        const text = JSON.stringify(body)
+        const proof = store.rooms.createMessageReadProof(credential, body.events ?? (body.event ? [body.event] : []), text)
+        if (proof) c.header('X-Room-Read-Proof', proof)
+        return body
+    }
+    app.get('/room-tools/read' , (c) => {
+        const parsed = RoomEventPageQuerySchema.safeParse(c.req.query())
+        if (!parsed.success) return c.json({ error: 'Invalid query' }, 400)
+        return run(c, credential => {
+            const page = store.rooms.readForWorker(credential, parsed.data.afterSeq, parsed.data.limit, true)
+            return readResponse(c, credential, { ...page, events: page.events.map(event => {
+                const imageIds = Array.isArray(event.payload.imageIds) ? event.payload.imageIds : []
+                if (!imageIds.length) return event
+                const { images: _images, ...payload } = event.payload
+                return { ...event, payload: { ...payload, hasImages: true, imageCount: imageIds.length } }
+            }) })
+        })
+    })
+    app.get('/room-tools/message/:eventId', c=>run(c,credential=> {
+        const context=store.rooms.readForWorker(credential,Number.MAX_SAFE_INTEGER,1)
+        return readResponse(c,credential,{event:store.rooms.getRoomEvent(context.snapshot.room.namespace,context.snapshot.room.id,c.req.param('eventId'))})
+    }))
+    app.post('/room-tools/forward', async c=> {
+        const input=z.object({commandId:z.string().uuid(),eventId:z.union([z.string().uuid(),z.number().int().positive()]),reason:z.string().min(1).max(2000),to:z.union([z.string().min(1),z.array(z.string().min(1)).min(1).max(32)]).optional(),recipientIds:z.array(z.string().uuid()).min(1).max(32).optional(),intent:z.enum(['action','notice']),assignmentId:z.string().uuid().optional()}).strict().safeParse(await c.req.json().catch(()=>null))
+        if(!input.success)return c.json({error:'Invalid message reference'},422)
+        return run(c,credential=> {
+            if(input.data.to&&input.data.recipientIds)throw new RoomValidationError('Use to or recipientIds, not both')
+            const context=store.rooms.readForWorker(credential,Number.MAX_SAFE_INTEGER,1),snapshot=context.snapshot
+            const event=store.rooms.getRoomEvent(snapshot.room.namespace,snapshot.room.id,String(input.data.eventId))
+            const members=input.data.to ? (Array.isArray(input.data.to)?input.data.to:[input.data.to]).map(handle=>{
+                const matches=snapshot.members.filter(m=>m.state!=='removed'&&roomMemberHandle(m)===handle.replace(/^@/,'').toLocaleLowerCase())
+                if(matches.length!==1)throw new RoomValidationError('Unknown or ambiguous forward recipient')
+                return matches[0]
+            }) : (input.data.recipientIds??[]).map(id=>snapshot.members.find(m=>m.id===id))
+            if(!members.length)throw new RoomValidationError('Forward requires explicit recipients')
+            if(members.some(m=>!m))throw new RoomValidationError('Forward recipient is not in this Room')
+            const handles=members.map(m=>'@'+roomMemberHandle(m!)).join(' ')
+            const result=store.rooms.postWorkerMessage(credential,{commandId:input.data.commandId,recipientIds:members.map(m=>m!.id),replyToEventId:event.id,assignmentId:input.data.assignmentId,
+                text:`${handles} Forward #${event.seq} (${event.id}): ${input.data.reason} [${input.data.intent==='notice'?'仅通知':'需处理'}]`})
+            broadcast(result);if(result.deliveries.length)wakeDeliveries?.()
+            return result
+        })
+    })
+    app.get('/room-tools/capabilities', c => run(c, credential => store.rooms.roomToolCapabilities(credential)))
+    app.get('/room-tools/image', c => {
+        const credential = token(c.req.header('authorization'))
+        if (!credential) return c.json({ error: 'Missing room worker credential' }, 401)
+        const parsed = z.object({ roomId: z.string().uuid().optional(), imageId: z.string().uuid() }).safeParse(c.req.query())
+        if (!parsed.success) return c.json({ error: 'Invalid image identity' }, 400)
+        try {
+            const image = store.rooms.managerRoomImage(credential, parsed.data.roomId ?? store.rooms.readForWorker(credential,Number.MAX_SAFE_INTEGER,1).snapshot.room.id, parsed.data.imageId)
+            const bytes = readVerifiedRoomImage(image)
+            return new Response(bytes, { headers: {
+                'Content-Type': image.mimeType, 'Content-Length': String(bytes.length),
+                'X-Room-Image-Sha256': image.sha256, 'X-Room-Image-Width': String(image.width),
+                'X-Room-Image-Height': String(image.height), 'Cache-Control': 'private, no-store',
+                'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': 'sandbox'
+            } })
+        } catch (error) {
+            if (error instanceof RoomAuthorizationError) return c.json({ error: 'Room image unavailable' }, 403)
+            return c.json({ error: 'Room image unavailable' }, 404)
+        }
+    })
+    app.get('/room-tools/members', (c) => run(c, credential => {
+        const page = store.rooms.readForWorker(credential, Number.MAX_SAFE_INTEGER, 1)
+        return { members: page.snapshot.members, ...(page.taskDelegation ? { taskDelegation: page.taskDelegation } : {}) }
+    }))
+    app.get('/room-tools/status', (c) => run(c, async credential => {
+        const snapshot = store.rooms.readForWorker(credential, Number.MAX_SAFE_INTEGER, 1).snapshot
+        const engine=getEngine?.()
+        if(engine)return nativeRoomMemberStatuses(snapshot, id=>engine.getSessionByNamespace(id,snapshot.room.namespace),store.rooms.reachLimitStatuses(snapshot.room.namespace,snapshot.room.id))
+        return roomMemberStatuses(snapshot, await getInventory(), new Map([
+            ...store.rooms.claudeNativeStates(snapshot.room.id), ...store.rooms.codexNativeStates(snapshot.room.id)
+        ]), store.rooms.reachLimitStatuses(snapshot.room.namespace, snapshot.room.id))
+    }))
+    app.post('/room-tools/:posting{post|post-short}', async (c) => {
+        const body = await c.req.json().catch(() => null)
+        return run(c, async credential => {
+            let normalized: unknown = body
+            if (c.req.path.endsWith('/post-short')) {
+                const short = z.object({commandId:z.string().uuid(),text:z.string().trim().min(1).max(100000),
+                    to:z.union([z.string().min(1),z.array(z.string().min(1)).min(1).max(32)]),
+                    replyTo:z.number().int().positive().optional(),assignmentId:z.string().uuid().optional()}).strict().safeParse(body)
+                if (!short.success) throw new RoomValidationError('Invalid short Room message')
+                const context=store.rooms.readForWorker(credential,Number.MAX_SAFE_INTEGER,1)
+                const handles=(Array.isArray(short.data.to)?short.data.to:[short.data.to]).map(h=>h.replace(/^@/,'').toLocaleLowerCase())
+                if(new Set(handles).size!==handles.length)throw new RoomValidationError('Duplicate Room recipient')
+                const ids: string[]=[]
+                for(const handle of handles) {
+                    if(handle==='owner'||handle==='房主')continue
+                    const matches=context.snapshot.members.filter(m=>m.state!=='removed'&&roomMemberHandle(m)===handle)
+                    if(matches.length!==1)throw new RoomValidationError('Unknown or ambiguous Room recipient: '+handle)
+                    ids.push(matches[0]!.id)
+                }
+                const text=handles.map(h=>'@'+h).join(' ')+' '+short.data.text
+                if(roomMentionedMembers(text,context.snapshot.members).some(m=>!ids.includes(m.id)))
+                    throw new RoomValidationError('Visible Agent mentions must match to; add each intended recipient explicitly')
+                normalized={commandId:short.data.commandId,text,recipientIds:ids,
+                    replyToEventId:short.data.replyTo?.toString(),assignmentId:short.data.assignmentId}
+            }
+            const parsed = RoomWorkerPostSchema.safeParse(normalized)
+            if (!parsed.success) throw new RoomValidationError('Invalid Room message')
+            const supervision = parseSupervisionCommand(parsed.data.text)
+            if (supervision) {
+                if (parsed.data.recipientIds.length || parsed.data.assignmentId || parsed.data.externalEventId || parsed.data.replyToEventId) {
+                    throw new RoomValidationError('ROOM_SUPERVISION_V1 cannot have recipients or message metadata')
+                }
+                const result = store.rooms.cancelSupervisionFromWorker(credential, { commandId: parsed.data.commandId, supervisionId: supervision.supervisionId })
+                if (result.inserted) getSseManager()?.broadcast({ type: 'room-event', namespace: result.namespace, roomId: result.event.roomId, eventId: result.event.id, seq: result.event.seq })
+                return { ...result, deliveries: [], warnings: [] }
+            }
+            const processing = parseProcessingCommand(parsed.data.text)
+            if (processing) {
+                if (parsed.data.recipientIds.length || parsed.data.assignmentId || parsed.data.externalEventId || parsed.data.replyToEventId) {
+                    throw new RoomValidationError('ROOM_STATUS_V1 cannot have recipients or message metadata')
+                }
+                const result = store.rooms.updateProcessingFromWorker(credential, { commandId: parsed.data.commandId, ...processing })
+                broadcast(result)
+                return { ...result, deliveries: [], warnings: [] }
+            }
+            const context = store.rooms.readForWorker(credential, Number.MAX_SAFE_INTEGER, 1)
+            requireVisibleRecipientMentions(parsed.data.text, context.snapshot.members, parsed.data.recipientIds)
+            const answer = parsed.data.text.match(/^@\S+ \/answer-question ([0-9a-f-]{36}) ([^\r\n]+)$/i)
+            if (parsed.data.text.includes('/answer-question') && !answer) throw new RoomValidationError('Malformed native question answer; no terminal message was sent')
+            if (answer) {
+                if (parsed.data.recipientIds.length !== 1) throw new RoomValidationError('Native question answer needs exactly one visible recipient')
+                if (store.rooms.hasCodexQuestion(answer[1]!)) {
+                    if (!codexNative) throw new RoomConflictError('Codex native control is unavailable')
+                    const claim = store.rooms.claimCodexAnswer(credential, {
+                        commandId: parsed.data.commandId, requestId: answer[1]!, answer: answer[2]!, expectedMemberId: parsed.data.recipientIds[0]
+                    })
+                    let state = 'submitting'
+                    try { codexNative.submitAnswer(claim) }
+                    catch { store.rooms.markCodexAnswerUncertain(answer[1]!); state = 'unknown' }
+                    getSseManager()?.broadcast({ type: 'room-event', namespace: claim.namespace, roomId: claim.event.roomId, eventId: claim.event.id, seq: claim.event.seq })
+                    return { ...claim, state, deliveries: [], inserted: true, warnings: [] }
+                }
+                const result = store.rooms.answerClaudeQuestion(credential, {
+                    commandId: parsed.data.commandId, requestId: answer[1]!, answer: answer[2]!, expectedMemberId: parsed.data.recipientIds[0]
+                })
+                getSseManager()?.broadcast({ type: 'room-event', namespace: result.namespace, roomId: result.event.roomId, eventId: result.event.id, seq: result.event.seq })
+                return { ...result, deliveries: [], inserted: true, warnings: [] }
+            }
+            const result = store.rooms.postWorkerMessage(credential, parsed.data)
+            const snapshot = store.rooms.getSnapshot(result.namespace, result.event.roomId)
+            const managerDelivered = result.deliveries.some(delivery => delivery.memberId === snapshot.room.managerMemberId)
+            broadcast(result, context.snapshot.members.find(m=>m.id===result.event.actor.id)?.executionBackend !== 'native-hapi' && !/\[仅通知\]\s*$/.test(parsed.data.text) && result.event.actor.kind !== 'manager' && !managerDelivered)
+            if (result.inserted && result.deliveries.length > 0) wakeDeliveries?.()
+            return result
+        })
+    })
+    app.post('/room-tools/answer-question', async c => {
+        const parsed = z.object({ commandId: z.string().uuid(), requestId: z.string().uuid(), answer: z.string().min(1).max(500) }).safeParse(await c.req.json().catch(() => null))
+        if (!parsed.success) return c.json({ error: 'Invalid body', issues: parsed.error.flatten() }, 400)
+        return run(c, credential => {
+            if (store.rooms.hasCodexQuestion(parsed.data.requestId)) {
+                if (!codexNative) throw new RoomConflictError('Codex native control is unavailable')
+                const claim = store.rooms.claimCodexAnswer(credential, parsed.data)
+                let state = 'submitting'
+                try { codexNative.submitAnswer(claim) }
+                catch { store.rooms.markCodexAnswerUncertain(parsed.data.requestId); state = 'unknown' }
+                getSseManager()?.broadcast({ type: 'room-event', namespace: claim.namespace, roomId: claim.event.roomId, eventId: claim.event.id, seq: claim.event.seq })
+                return { ...claim, state }
+            }
+            const result = store.rooms.answerClaudeQuestion(credential, parsed.data)
+            getSseManager()?.broadcast({ type: 'room-event', namespace: result.namespace, roomId: result.event.roomId, eventId: result.event.id, seq: result.event.seq })
+            return result
+        })
+    })
+    app.post('/room-tools/complete', async (c) => {
+        const parsed = RoomCompletionRequestSchema.safeParse(await c.req.json().catch(() => null))
+        if (!parsed.success) return c.json({ error: 'Invalid body', issues: parsed.error.flatten() }, 400)
+        return run(c, credential => broadcast(store.rooms.completeWorkerAssignment(credential, parsed.data), true))
+    })
+
+    app.post('/room-tools/artifacts', async (c) => {
+        const parsed = RoomArtifactSubmitSchema.safeParse(await c.req.json().catch(() => null))
+        if (!parsed.success) return c.json({ error: 'Invalid body', issues: parsed.error.flatten() }, 400)
+        return run(c, async credential => {
+            const snapshot = store.rooms.readForWorker(credential, Number.MAX_SAFE_INTEGER, 1).snapshot
+            if (snapshot.room.lifecycleState !== 'active') throw new RoomConflictError('Restore this room before submitting an artifact')
+            // This endpoint receives snapshot bytes; it never opens the
+            // client-reported source path. Keep the source as provenance only.
+            if (!isAbsolute(parsed.data.originalPath) || parsed.data.originalPath.includes('\0')) {
+                throw new RoomValidationError('Artifact source path must be absolute')
+            }
+            const content = Buffer.from(parsed.data.contentBase64, 'base64')
+            if (content.byteLength === 0 || content.byteLength > 2 * 1024 * 1024) throw new RoomValidationError('Artifact snapshots must be between 1 byte and 2 MiB')
+            const hash = createHash('sha256').update(content).digest('hex')
+            await mkdir(artifactRoot, { recursive: true, mode: 0o700 })
+            const snapshotPath = join(artifactRoot, hash)
+            const tempPath = join(artifactRoot, `.${hash}.${crypto.randomUUID()}.tmp`)
+            await writeFile(tempPath, content, { mode: 0o600, flag: 'wx' })
+            await rename(tempPath, snapshotPath).catch(async error => {
+                if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+            })
+            await chmod(snapshotPath, 0o600)
+            return broadcast(store.rooms.submitArtifactRecord(credential, {
+                commandId: parsed.data.commandId, assignmentId: parsed.data.assignmentId,
+                contentHash: hash, displayPath: parsed.data.displayPath, originalPath: parsed.data.originalPath,
+                snapshotPath, mimeType: parsed.data.mimeType, size: content.byteLength
+            }))
+        })
+    })
+
+    app.post('/room-reminders/events', async (c) => {
+        const authorization = c.req.header('authorization')
+        const reminderToken = authorization?.startsWith('Bearer reminder_') ? authorization.slice('Bearer '.length) : null
+        if (!reminderToken) return c.json({ error: 'Missing reminder credential' }, 401)
+        const parsed = RoomReminderEventSchema.safeParse(await c.req.json().catch(() => null))
+        if (!parsed.success) return c.json({ error: 'Invalid body', issues: parsed.error.flatten() }, 400)
+        try {
+            const result = store.rooms.receiveReminder(reminderToken, parsed.data)
+            if (result.inserted) {
+                getSseManager()?.broadcast({ type: 'room-event', namespace: result.namespace, roomId: result.event.roomId, eventId: result.event.id, seq: result.event.seq })
+                wakeManager?.(result.namespace, result.event.roomId)
+            }
+            return c.json({ event: result.event, inserted: result.inserted }, result.inserted ? 201 : 200)
+        } catch (error) {
+            if (error instanceof RoomAuthorizationError) return c.json({ error: error.message }, 401)
+            if (error instanceof RoomConflictError) return c.json({ error: error.message }, 409)
+            throw error
+        }
+    })
+    return app
+}

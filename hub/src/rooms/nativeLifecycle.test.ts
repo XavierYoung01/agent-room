@@ -1,0 +1,1275 @@
+import { describe, expect, it } from 'bun:test'
+import { realpathSync } from 'node:fs'
+import { Database } from 'bun:sqlite'
+import { RoomStore } from './store'
+import { HapiRoomDeliveryAdapter } from './hapiDeliveryAdapter'
+import { launchReservedNativeTask, launchReservedNativeTaskThroughRpc,
+    inspectReservedNativeTaskThroughRpc, enrollReservedNativeTaskThroughRpc,
+    rotateReservedNativeTaskEnrollmentThroughRpc } from './nativeTaskLaunch'
+import type { RoomTaskDelegationPolicy, RoomNativeEnrollmentRequest } from '@hapi/protocol/roomAgentPolicy'
+
+const STORE_FINGERPRINT = 'a'.repeat(64)
+
+function fixture(native = false) {
+    const db = new Database(':memory:')
+    db.exec('PRAGMA foreign_keys=ON')
+    db.exec(`CREATE TABLE sessions(id TEXT PRIMARY KEY,namespace TEXT NOT NULL,machine_id TEXT,metadata TEXT)`)
+    db.exec(`CREATE TABLE machines(id TEXT PRIMARY KEY,namespace TEXT NOT NULL,active INTEGER NOT NULL);
+        INSERT INTO machines VALUES ('machine-1','test',1);
+        INSERT INTO machines VALUES ('foreign-machine','other',1);
+        INSERT INTO machines VALUES ('offline-machine','test',0);`)
+    const store = new RoomStore(db)
+    const room = store.createRoom('test', 1, { commandId: crypto.randomUUID(), name: 'Native',
+        directory: '/tmp', arrangement: 'Work', native }).snapshot.room
+    const manager = room.managerMemberId
+    const assignmentId = crypto.randomUUID()
+    db.prepare(`INSERT INTO room_assignments(id,room_id,owner_member_id,instruction_revision,status,created_at,updated_at)
+        VALUES (?,?,?,?,?,?,?)`).run(assignmentId, room.id, manager, 1, 'created', 1, 1)
+    return { db, store, room, manager, assignmentId }
+}
+
+function seedHapiSession(f: ReturnType<typeof fixture>, receipt: {
+    hapiSessionId: string; nativeSessionKey: string; machineId: string
+}) {
+    f.db.prepare('INSERT INTO sessions(id,namespace,machine_id,metadata) VALUES (?,?,?,?)')
+        .run(receipt.hapiSessionId, 'test', receipt.machineId,
+            JSON.stringify({ startedBy: 'runner', machineId: receipt.machineId,
+                codexSessionId: receipt.nativeSessionKey, codexStoreFingerprint: STORE_FINGERPRINT,
+                capabilities: { concurrentClients: true } }))
+}
+
+const policy: RoomTaskDelegationPolicy = { managerMayCreateTaskAgents: true,
+    allowedProviders: ['codex'], allowedWorkspaceRoots: ['/tmp'], maxConcurrent: 1,
+    maxPerAssignment: 1, maxTotal: 2, maxTokensPerTask: 10_000 }
+
+function admit(f: ReturnType<typeof fixture>, commandId: string = crypto.randomUUID()) {
+    return f.store.native.reserveTaskAgent('test', f.room.id, 'credential-a', {
+        commandId, assignmentId: f.assignmentId, provider: 'codex', workspace: '/tmp',
+        objective: 'Investigate a bounded task', expectedOutput: 'One report', maxTokens: 5_000
+    }, 'available')
+}
+
+function nativeLease(f: ReturnType<typeof fixture>) {
+    f.db.prepare("UPDATE room_members SET state='ready' WHERE id=?").run(f.manager)
+    f.db.prepare(`INSERT INTO room_worker_credentials(id,room_id,member_id,token_hash,created_at)
+        VALUES (?,?,?,?,?)`).run('credential-a', f.room.id, f.manager, 'hash-a', 1)
+    f.db.prepare(`INSERT INTO room_native_manager_leases
+        (room_id,member_id,credential_id,generation,control_epoch,policy_revision,state,updated_at)
+        VALUES (?,?,?,?,?,?,?,?)`).run(f.room.id, f.manager, 'credential-a', 1, 0, 1, 'active', 1)
+}
+
+function pin(f: ReturnType<typeof fixture>, commandId: string) {
+    return f.store.native.selectLaunchMachine('test', f.room.id, commandId, 'machine-1')
+}
+
+describe('native Room lifecycle v11 admission ledger', () => {
+    it('keeps an owner-controlled Manager enrolled for tools and delegation, while delivery remains paused', () => {
+        const f = fixture(true)
+        try {
+            const r = f.store.native.reservePermanentAgent('test', f.room.id, 1, {
+                commandId:crypto.randomUUID(),role:'manager',displayName:'Manager',provider:'codex',workspace:'/tmp',machineId:'machine-1',contextPolicy:{mode:'off'}
+            }).reservation
+            f.store.native.markLaunchStarted(f.room.id,r.commandId)
+            const receipt = {roomId:f.room.id,commandId:r.commandId,memberId:r.memberId,launchNonce:r.launchNonce,
+                provider:'codex' as const,nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:STORE_FINGERPRINT,hapiSessionId:'controlled-manager',machineId:'machine-1',runnerGeneration:'runner-1'}
+            seedHapiSession(f,receipt); f.store.native.bindTaskSession('test',receipt)
+            const issued=f.store.prepareNativeTaskEnrollment('test',f.room.id,r.commandId)
+            f.store.activateNativeTaskEnrollment('test',f.room.id,r.commandId,issued.credentialId,issued.token,issued.hapiSessionId,'runner-1')
+            f.store.native.setDelegationPolicy('test',f.room.id,1,0,policy)
+            expect(f.store.readForWorker(issued.token,0,100).events.length).toBeGreaterThan(0)
+            f.store.setNativeOwnerControl('test',f.room.id,1,r.memberId,0,true)
+            expect(f.store.readForWorker(issued.token,0,100).events.length).toBeGreaterThan(0)
+            expect(f.store.nativeManagerContext(issued.token).memberId).toBe(r.memberId)
+            const task=f.store.createNativeAssignment(issued.token,{commandId:crypto.randomUUID(),objective:'List a directory',specPath:'docs/task/spec.md',acceptance:'Listing only'})
+            const command=crypto.randomUUID()
+            const child=f.store.native.reserveTaskAgent('test',f.room.id,issued.credentialId,{commandId:command,assignmentId:task.assignmentId!,provider:'codex',workspace:'/tmp',objective:'List only',expectedOutput:'Listing',maxTokens:100},'available')
+            expect(child.inserted).toBe(true)
+            f.store.native.selectLaunchMachine('test',f.room.id,command,'machine-1')
+            f.store.native.markLaunchStarted(f.room.id,command)
+            const childReceipt={...receipt,commandId:command,memberId:child.reservation.memberId,launchNonce:child.reservation.launchNonce,hapiSessionId:'controlled-child',nativeSessionKey:crypto.randomUUID()}
+            seedHapiSession(f,childReceipt)
+            expect(f.store.native.bindTaskSession('test',childReceipt).state).toBe('active')
+            expect(f.store.native.assertActiveTaskAdmission('test',f.room.id,command).memberId).toBe(child.reservation.memberId)
+            const msg=f.store.postHumanMessage('test',f.room.id,1,{commandId:crypto.randomUUID(),text:'@manager pending while under owner control',recipientIds:[r.memberId]})
+            expect(msg.deliveries[0].state).toBe('pending')
+            expect(f.store.nativeDeliveryBindingValid(msg.deliveries[0])).toBe(false)
+            f.store.native.reserveMemberStop('test',f.room.id,1,r.memberId,{commandId:crypto.randomUUID(),expectedControlEpoch:0,action:'stop'})
+            expect(()=>f.store.readForWorker(issued.token,0,100)).toThrow('control changed')
+            expect(()=>f.store.nativeManagerContext(issued.token)).toThrow()
+            expect(()=>f.store.native.assertActiveTaskAdmission('test',f.room.id,command)).toThrow('lease')
+            expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+        } finally {f.db.close()}
+    })
+
+    it('enrolls a delegated task under the untouched revision-zero default policy', () => {
+        const f = fixture(true)
+        try {
+            nativeLease(f)
+            f.db.prepare('UPDATE room_native_manager_leases SET policy_revision=0 WHERE room_id=?').run(f.room.id)
+            expect(f.db.prepare('SELECT * FROM room_native_delegation_policies').all()).toEqual([])
+            const reserved=admit(f).reservation
+            pin(f,reserved.commandId);f.store.native.markLaunchStarted(f.room.id,reserved.commandId)
+            const receipt={roomId:f.room.id,commandId:reserved.commandId,memberId:reserved.memberId,
+                launchNonce:reserved.launchNonce,provider:'codex' as const,providerStoreFingerprint:STORE_FINGERPRINT,
+                nativeSessionKey:crypto.randomUUID(),hapiSessionId:'default-policy-child',machineId:'machine-1',runnerGeneration:'runner-1'}
+            seedHapiSession(f,receipt);f.store.native.bindTaskSession('test',receipt)
+            const issued=f.store.prepareNativeTaskEnrollment('test',f.room.id,reserved.commandId)
+            const member=f.store.activateNativeTaskEnrollment('test',f.room.id,reserved.commandId,
+                issued.credentialId,issued.token,issued.hapiSessionId,'runner-1')
+            expect(member).toMatchObject({state:'ready',sessionId:receipt.hapiSessionId})
+            expect(f.store.native.assertActiveTaskAdmission('test',f.room.id,reserved.commandId).memberId).toBe(member.id)
+            f.store.native.setDelegationPolicy('test',f.room.id,1,0,{...policy,managerMayCreateTaskAgents:false})
+            expect(()=>f.store.native.assertActiveTaskAdmission('test',f.room.id,reserved.commandId)).toThrow('admission')
+            expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+        } finally {f.db.close()}
+    })
+
+    it('migrates without classifying legacy members or starting a process', () => {
+        const f = fixture()
+        expect((f.db.prepare('SELECT version FROM room_schema_meta').get() as { version: number }).version).toBe(14)
+        expect((f.db.prepare('SELECT COUNT(*) count FROM room_native_task_reservations').get() as { count: number }).count).toBe(0)
+        expect(f.db.prepare('SELECT * FROM room_native_agent_profiles').all()).toEqual([])
+        expect(f.db.prepare('SELECT * FROM room_native_manager_leases').all()).toEqual([])
+        expect(f.store.getSnapshot('test', f.room.id).members.length).toBe(1)
+        expect(f.store.getSnapshot('test', f.room.id).members[0]?.executionBackend).toBe('legacy-wt')
+    })
+
+    it('keeps execution backend separate from ownership and blocks an unimplemented native stop', () => {
+        const f = fixture()
+        const capabilities = { message: 'exact' as const, interrupt: 'unavailable' as const,
+            resume: 'unavailable' as const, takeover: 'unavailable' as const }
+        const wt = f.store.addMember('test', f.room.id, 1, { commandId: crypto.randomUUID(),
+            kind: 'worker', displayName: 'WT attached', role: 'Legacy', provider: 'codex',
+            machineId: 'web-terminal:tab-1', sessionId: null, state: 'ready', capabilities }).member
+        const external = f.store.addMember('test', f.room.id, 1, { commandId: crypto.randomUUID(),
+            kind: 'worker', displayName: 'HAPI attached', role: 'External', provider: 'codex',
+            machineId: 'machine-1', sessionId: 'hapi-external', state: 'ready', capabilities }).member
+        expect(wt).toMatchObject({ origin: 'attached', executionBackend: 'legacy-wt' })
+        expect(external).toMatchObject({ origin: 'attached', executionBackend: 'external-hapi' })
+        f.db.prepare("UPDATE room_members SET origin='owned',execution_backend='native-hapi' WHERE id=?")
+            .run(external.id)
+        const before = f.store.getSnapshot('test', f.room.id).room.eventSeq
+        expect(() => f.store.removeMember('test', f.room.id, external.id, 1,
+            { commandId: crypto.randomUUID() })).toThrow('exact backend stop transaction')
+        expect(f.store.getSnapshot('test', f.room.id).room.eventSeq).toBe(before)
+        expect(f.store.getSnapshot('test', f.room.id).members.find(m => m.id === external.id)?.state)
+            .toBe('ready')
+    })
+
+    it('lets only the owner reserve and enroll a permanent decision agent idempotently', () => {
+        const f = fixture()
+        const input = { commandId: crypto.randomUUID(), role: 'decision' as const,
+            contextPolicy: { mode: 'off' as const }, displayName: 'Architect', provider: 'codex' as const, workspace: '/tmp', machineId: 'machine-1' }
+        expect(() => f.store.native.reservePermanentAgent('test', f.room.id, 2, input)).toThrow('Only the Room owner')
+        expect(() => f.store.native.reservePermanentAgent('other', f.room.id, 1, input)).toThrow('not found')
+        expect(() => f.store.native.reservePermanentAgent('test', f.room.id, 1, { ...input, machineId: 'foreign-machine' })).toThrow('same-namespace')
+        const r = f.store.native.reservePermanentAgent('test', f.room.id, 1, input).reservation
+        expect(r).toMatchObject({ lifecycle: 'permanent', agentRole: 'decision', displayName: 'Architect', ownerUserId: 1 })
+        expect(f.store.native.reservePermanentAgent('test', f.room.id, 1, input).inserted).toBe(false)
+        expect(() => f.store.native.reservePermanentAgent('test', f.room.id, 1, { ...input, displayName: 'Other' })).toThrow('different content')
+        f.store.native.markLaunchStarted(f.room.id, r.commandId)
+        const receipt = { roomId: f.room.id, commandId: r.commandId, memberId: r.memberId, launchNonce: r.launchNonce,
+            provider: 'codex' as const, nativeSessionKey: crypto.randomUUID(), providerStoreFingerprint: STORE_FINGERPRINT,
+            hapiSessionId: 'permanent-session', machineId: 'machine-1', runnerGeneration: 'runner-1' }
+        seedHapiSession(f, receipt)
+        expect(f.store.native.bindTaskSession('test', receipt).state).toBe('active')
+        const issued = f.store.prepareNativeTaskEnrollment('test', f.room.id, r.commandId)
+        expect(f.store.activateNativeTaskEnrollment('test', f.room.id, r.commandId, issued.credentialId,
+            issued.token, issued.hapiSessionId, 'runner-1')).toMatchObject({ displayName: 'Architect', role: 'decision', state: 'ready' })
+        expect(f.store.native.getAgentProfile('test', f.room.id, r.memberId)?.lifecycle).toBe('permanent')
+    })
+
+    it('fences native stop behind sending, preserves unknown deliveries, and commits exact removal idempotently', () => {
+        const f=fixture()
+        const r=f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'worker',displayName:'One',provider:'codex',workspace:'/tmp',machineId:'machine-1',contextPolicy:{mode:'off'}}).reservation
+        f.store.native.markLaunchStarted(f.room.id,r.commandId)
+        const receipt={roomId:f.room.id,commandId:r.commandId,memberId:r.memberId,launchNonce:r.launchNonce,provider:'codex' as const,nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:STORE_FINGERPRINT,hapiSessionId:'stop-target',machineId:'machine-1',runnerGeneration:'runner-1'}
+        seedHapiSession(f,receipt);f.store.native.bindTaskSession('test',receipt)
+        const issued=f.store.prepareNativeTaskEnrollment('test',f.room.id,r.commandId)
+        const member=f.store.activateNativeTaskEnrollment('test',f.room.id,r.commandId,issued.credentialId,issued.token,issued.hapiSessionId,'runner-1')
+        const posted=f.store.postHumanMessage('test',f.room.id,1,{commandId:crypto.randomUUID(),text:'@one task',recipientIds:[member.id]})
+        const delivery=posted.deliveries[0]!
+        f.db.prepare("UPDATE room_deliveries SET state='sending' WHERE id=?").run(delivery.id)
+        const input={commandId:crypto.randomUUID(),expectedControlEpoch:member.controlEpoch,action:'remove' as const}
+        const op=f.store.native.reserveMemberStop('test',f.room.id,1,member.id,input)
+        expect(op.state).toBe('waiting')
+        expect(f.store.native.beginMemberStop(f.room.id,input.commandId)).toBe(false)
+        expect(()=>f.store.readForWorker(issued.token,0,1)).toThrow('control changed')
+        expect(()=>f.store.native.reserveMemberStop('test',f.room.id,1,member.id,{...input,action:'stop'})).toThrow('different target or action')
+        f.db.prepare("UPDATE room_deliveries SET state='unknown' WHERE id=?").run(delivery.id)
+        expect(f.store.native.beginMemberStop(f.room.id,input.commandId)).toBe(true)
+        f.store.native.finishMemberStop(f.room.id,input.commandId,'unknown')
+        expect(f.store.native.listMemberOperations('test',f.room.id)[0]).toMatchObject({state:'unknown'})
+        f.store.native.finishMemberStop(f.room.id,input.commandId,'stopped')
+        f.store.native.finishMemberStop(f.room.id,input.commandId,'stopped')
+        expect(f.store.getSnapshot('test',f.room.id).members.some(m=>m.id===member.id)).toBe(false)
+        expect(f.db.prepare('SELECT state FROM room_deliveries WHERE id=?').get(delivery.id)).toEqual({state:'unknown'})
+        expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+        expect(f.store.getSnapshot('test',f.room.id).members[0]?.id).toBe(f.manager)
+    })
+
+    it('archives only an exact stopped Agent, retains history, fences input, and restores without relaunch', () => {
+        const f=fixture()
+        const r=f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'worker',displayName:'Archive target',provider:'codex',workspace:'/tmp',machineId:'machine-1',contextPolicy:{mode:'off'}}).reservation
+        f.store.native.markLaunchStarted(f.room.id,r.commandId)
+        const receipt={roomId:f.room.id,commandId:r.commandId,memberId:r.memberId,launchNonce:r.launchNonce,provider:'codex' as const,nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:STORE_FINGERPRINT,hapiSessionId:'archive-target',machineId:'machine-1',runnerGeneration:'runner-1'}
+        seedHapiSession(f,receipt);f.store.native.bindTaskSession('test',receipt)
+        const issued=f.store.prepareNativeTaskEnrollment('test',f.room.id,r.commandId)
+        const member=f.store.activateNativeTaskEnrollment('test',f.room.id,r.commandId,issued.credentialId,issued.token,issued.hapiSessionId,'runner-1')
+        const delivery=f.store.postHumanMessage('test',f.room.id,1,{commandId:crypto.randomUUID(),text:'@archive-target Keep this history',recipientIds:[member.id]}).deliveries[0]!
+        const commandId=crypto.randomUUID(),input={commandId,expectedControlEpoch:member.controlEpoch,action:'archive' as const}
+        expect(()=>f.store.native.reserveMemberStop('test',f.room.id,2,member.id,input)).toThrow('Room owner required')
+        expect(()=>f.store.native.reserveMemberStop('other',f.room.id,1,member.id,input)).toThrow('Room not found')
+        expect(f.store.native.reserveMemberStop('test',f.room.id,1,member.id,input).state).toBe('waiting')
+        expect(()=>f.store.readForWorker(issued.token,0,1)).toThrow('control changed')
+        expect(f.store.native.beginMemberStop(f.room.id,commandId)).toBe(true)
+        f.store.native.finishMemberStop(f.room.id,commandId,'unknown')
+        expect(f.store.native.getAgentProfile('test',f.room.id,member.id)?.archivedAt).toBeNull()
+        expect(f.store.native.listMemberOperations('test',f.room.id)[0]).toMatchObject({state:'unknown'})
+        f.store.native.finishMemberStop(f.room.id,commandId,'stopped')
+        expect(f.store.native.reserveMemberStop('test',f.room.id,1,member.id,input).state).toBe('stopped')
+        const stopped=f.store.getSnapshot('test',f.room.id).members.find(m=>m.id===member.id)!
+        expect(stopped).toMatchObject({state:'offline',automationHeld:true,controlEpoch:member.controlEpoch+1})
+        expect(f.store.native.getAgentProfile('test',f.room.id,member.id)?.archivedAt).toBeNumber()
+        expect(f.db.prepare('SELECT state FROM room_deliveries WHERE id=?').get(delivery.id)).toEqual({state:'canceled'})
+        const eventsBefore=(f.db.prepare('SELECT COUNT(*) n FROM room_events WHERE room_id=?').get(f.room.id) as {n:number}).n
+        expect(()=>f.store.postHumanMessage('test',f.room.id,1,{commandId:crypto.randomUUID(),text:'@archive-target Do more work',recipientIds:[member.id]}))
+            .toThrow('Archived Agent cannot receive work')
+        expect((f.db.prepare('SELECT COUNT(*) n FROM room_events WHERE room_id=?').get(f.room.id) as {n:number}).n).toBe(eventsBefore)
+        expect(f.db.prepare('SELECT COUNT(*) count FROM room_events WHERE room_id=?').get(f.room.id)).toMatchObject({count:expect.any(Number)})
+        const restarted=new RoomStore(f.db)
+        expect(restarted.native.getAgentProfile('test',f.room.id,member.id)?.archivedAt).toBeNumber()
+        expect(()=>restarted.native.reserveBootRecovery('test',f.room.id,member.id,member.controlEpoch+1,'new-boot')).toThrow()
+        expect(()=>f.store.native.reservePermanentResume('test',f.room.id,1,member.id,crypto.randomUUID(),stopped.controlEpoch)).toThrow('Restore the archived')
+        const restoreId=crypto.randomUUID()
+        expect(()=>f.store.native.restoreArchivedAgent('test',f.room.id,2,member.id,restoreId,stopped.controlEpoch)).toThrow('Room owner required')
+        expect(f.store.native.restoreArchivedAgent('test',f.room.id,1,member.id,restoreId,stopped.controlEpoch)).toMatchObject({restored:true})
+        expect(f.store.native.restoreArchivedAgent('test',f.room.id,1,member.id,restoreId,stopped.controlEpoch)).toMatchObject({restored:false})
+        expect(()=>f.store.native.restoreArchivedAgent('test',f.room.id,1,member.id,crypto.randomUUID(),stopped.controlEpoch)).toThrow('identity or epoch changed')
+        expect(f.store.native.getAgentProfile('test',f.room.id,member.id)?.archivedAt).toBeNull()
+        expect(f.store.getSnapshot('test',f.room.id).members.find(m=>m.id===member.id)).toMatchObject({state:'offline',automationHeld:true})
+        const stoppedArchiveId=crypto.randomUUID()
+        expect(f.store.native.archiveStoppedAgent('test',f.room.id,1,member.id,stoppedArchiveId,stopped.controlEpoch))
+            .toMatchObject({archived:true,controlEpoch:stopped.controlEpoch})
+        expect(f.store.native.archiveStoppedAgent('test',f.room.id,1,member.id,stoppedArchiveId,stopped.controlEpoch))
+            .toMatchObject({archived:false})
+        expect(()=>f.store.native.archiveStoppedAgent('test',f.room.id,1,member.id,crypto.randomUUID(),stopped.controlEpoch))
+            .toThrow('not precisely stopped')
+        const removeId=crypto.randomUUID()
+        expect(f.store.native.removeStoppedAgent('test',f.room.id,1,member.id,removeId,stopped.controlEpoch)).toEqual({removed:true})
+        expect(f.store.native.removeStoppedAgent('test',f.room.id,1,member.id,removeId,stopped.controlEpoch)).toEqual({removed:false})
+        expect(f.store.getSnapshot('test',f.room.id).members.map(m=>m.id)).toEqual([f.manager])
+        expect((f.db.prepare('SELECT COUNT(*) n FROM room_events WHERE room_id=?').get(f.room.id) as {n:number}).n).toBe(eventsBefore)
+        expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+    })
+
+    it('resumes a stopped permanent member with the same native identity and a new credential generation', () => {
+        const f=fixture()
+        const r=f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'manager',displayName:'Manager',provider:'codex',workspace:'/tmp',machineId:'machine-1',contextPolicy:{mode:'off'}}).reservation
+        f.store.native.markLaunchStarted(f.room.id,r.commandId)
+        const receipt={roomId:f.room.id,commandId:r.commandId,memberId:r.memberId,launchNonce:r.launchNonce,provider:'codex' as const,nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:STORE_FINGERPRINT,hapiSessionId:'first-manager',machineId:'machine-1',runnerGeneration:'runner-1'}
+        seedHapiSession(f,receipt);f.store.native.bindTaskSession('test',receipt)
+        const issued=f.store.prepareNativeTaskEnrollment('test',f.room.id,r.commandId)
+        const member=f.store.activateNativeTaskEnrollment('test',f.room.id,r.commandId,issued.credentialId,issued.token,issued.hapiSessionId,'runner-1')
+        expect(()=>f.store.native.reservePermanentResume('test',f.room.id,1,member.id,crypto.randomUUID(),member.controlEpoch)).toThrow('precisely stopped')
+        const stop={commandId:crypto.randomUUID(),expectedControlEpoch:member.controlEpoch,action:'stop' as const}
+        f.store.native.reserveMemberStop('test',f.room.id,1,member.id,stop)
+        f.store.native.beginMemberStop(f.room.id,stop.commandId);f.store.native.finishMemberStop(f.room.id,stop.commandId,'stopped')
+        const next=f.store.native.reservePermanentResume('test',f.room.id,1,member.id,crypto.randomUUID(),member.controlEpoch+1).reservation
+        expect(next.resume?.nativeSessionId).toBe(receipt.nativeSessionKey)
+        f.store.native.markLaunchStarted(f.room.id,next.commandId)
+        const resumed={...receipt,commandId:next.commandId,launchNonce:next.launchNonce,hapiSessionId:receipt.hapiSessionId,runnerGeneration:'runner-2'}
+        expect(()=>f.store.native.bindTaskSession('test',{...resumed,hapiSessionId:'wrong-new-hapi'})).toThrow('changed the HAPI identity')
+        f.store.native.bindTaskSession('test',resumed)
+        const fresh=f.store.prepareNativeTaskEnrollment('test',f.room.id,next.commandId)
+        expect(f.store.activateNativeTaskEnrollment('test',f.room.id,next.commandId,fresh.credentialId,fresh.token,fresh.hapiSessionId,'runner-2')).toMatchObject({id:member.id,controlEpoch:member.controlEpoch+1,state:'ready'})
+        expect(()=>f.store.readForWorker(issued.token,0,1)).toThrow('Invalid or revoked')
+        expect(f.db.prepare('SELECT generation FROM room_native_manager_leases WHERE room_id=?').get(f.room.id)).toEqual({generation:2})
+        expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+    })
+
+    it.each([false,true])('enrolls an empty Manager placeholder once and never replaces a bound Manager (native=%s)', (native) => {
+        const f = fixture(native)
+        const input = { commandId: crypto.randomUUID(), role: 'manager' as const,
+            contextPolicy: { mode: 'off' as const }, displayName: 'Manager', provider: 'codex' as const, workspace: '/tmp', machineId: 'machine-1' }
+        const r = f.store.native.reservePermanentAgent('test', f.room.id, 1, input).reservation
+        expect(r.memberId).toBe(f.manager)
+        f.store.native.markLaunchStarted(f.room.id, r.commandId)
+        const receipt = { roomId: f.room.id, commandId: r.commandId, memberId: r.memberId, launchNonce: r.launchNonce,
+            provider: 'codex' as const, nativeSessionKey: crypto.randomUUID(), providerStoreFingerprint: STORE_FINGERPRINT,
+            hapiSessionId: 'manager-session', machineId: 'machine-1', runnerGeneration: 'runner-1' }
+        seedHapiSession(f, receipt)
+        f.store.native.bindTaskSession('test', receipt)
+        const issued = f.store.prepareNativeTaskEnrollment('test', f.room.id, r.commandId)
+        f.store.activateNativeTaskEnrollment('test', f.room.id, r.commandId, issued.credentialId, issued.token, issued.hapiSessionId, 'runner-1')
+        expect(f.db.prepare('SELECT state,member_id,credential_id FROM room_native_manager_leases WHERE room_id=?').get(f.room.id))
+            .toEqual({ state: 'active', member_id: f.manager, credential_id: issued.credentialId })
+        expect(() => f.store.native.reservePermanentAgent('test', f.room.id, 1, { ...input, commandId: crypto.randomUUID() })).toThrow('verified handoff')
+    })
+
+    it('recovers only a permanent desired-running identity after an exact new kernel boot', () => {
+        const f=fixture(true)
+        f.db.exec('ALTER TABLE machines ADD COLUMN metadata TEXT')
+        const r=f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'manager',displayName:'Manager',provider:'codex',workspace:'/tmp',machineId:'machine-1',contextPolicy:{mode:'off'}}).reservation
+        f.store.native.markLaunchStarted(f.room.id,r.commandId)
+        const receipt={roomId:f.room.id,commandId:r.commandId,memberId:r.memberId,launchNonce:r.launchNonce,provider:'codex' as const,nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:STORE_FINGERPRINT,hapiSessionId:'reboot-manager',machineId:'machine-1',runnerGeneration:'runner-1'}
+        seedHapiSession(f,receipt);f.store.native.bindTaskSession('test',receipt)
+        const issued=f.store.prepareNativeTaskEnrollment('test',f.room.id,r.commandId)
+        f.store.activateNativeTaskEnrollment('test',f.room.id,r.commandId,issued.credentialId,issued.token,issued.hapiSessionId,'runner-1')
+        const metadata=JSON.parse((f.db.prepare('SELECT metadata FROM sessions WHERE id=?').get(receipt.hapiSessionId) as {metadata:string}).metadata)
+        const set=(extra:Record<string,unknown>)=>f.db.prepare('UPDATE sessions SET metadata=? WHERE id=?').run(JSON.stringify({...metadata,...extra}),receipt.hapiSessionId)
+        f.db.prepare('UPDATE machines SET metadata=? WHERE id=?').run(JSON.stringify({nativeBootId:'darwin:200:0'}),'machine-1')
+        set({nativeBootId:'darwin:200:0',lifecycleState:'running'})
+        expect(()=>f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,'darwin:200:0')).toThrow('kernel boot proof')
+        set({nativeBootId:'darwin:100:0',lifecycleState:'archived',archiveReason:'User terminated'})
+        expect(()=>f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,'darwin:200:0')).toThrow('deliberate or uncertain')
+        set({nativeBootId:'darwin:100:0',lifecycleState:'running'})
+        f.db.prepare('UPDATE room_members SET automation_held=1 WHERE id=?').run(r.memberId)
+        expect(()=>f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,'darwin:200:0')).toThrow('desired state')
+        f.db.prepare('UPDATE room_members SET automation_held=0 WHERE id=?').run(r.memberId)
+        expect(()=>f.store.native.reserveBootRecovery('other',f.room.id,r.memberId,0,'darwin:200:0')).toThrow()
+        expect(()=>f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,'darwin:300:0')).toThrow('kernel boot proof')
+        const resumed=f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,'darwin:200:0').reservation
+        expect(resumed).toMatchObject({state:'reserved',memberId:r.memberId,targetControlEpoch:1,resume:{nativeSessionId:receipt.nativeSessionKey,providerStoreFingerprint:STORE_FINGERPRINT}})
+        expect(()=>f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,'darwin:200:0')).toThrow()
+        expect(()=>f.store.readForWorker(issued.token,0,1)).toThrow('revoked')
+        expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+    })
+
+    it('defaults bounded delegation on and preserves explicit owner settings and CAS revision', () => {
+        const f = fixture()
+        expect(f.store.native.getDelegationPolicy('test', f.room.id).policy).toMatchObject({managerMayCreateTaskAgents:true,allowUnknownProviderResource:true,allowedProviders:['claude','codex'],allowedWorkspaceRoots:['/'],maxConcurrent:3,maxPerAssignment:3,maxTotal:24,maxTokensPerTask:200000})
+        expect(() => f.store.native.setDelegationPolicy('test', f.room.id, 2, 0, policy)).toThrow()
+        expect(f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy).revision).toBe(1)
+        expect(() => f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)).toThrow()
+        expect(() => f.store.native.getDelegationPolicy('other', f.room.id)).toThrow()
+        f.store.native.setDelegationPolicy('test',f.room.id,1,1,{...policy,managerMayCreateTaskAgents:false})
+        expect(f.store.native.getDelegationPolicy('test',f.room.id).policy).toEqual({...policy,managerMayCreateTaskAgents:false,allowedWorkspaceRoots:policy.allowedWorkspaceRoots.map(root=>realpathSync(root))})
+    })
+
+    it('enforces owner provider selection for new tasks and preserves existing native identities',()=>{
+        const f=fixture();nativeLease(f)
+        f.store.native.setDelegationPolicy('test',f.room.id,1,0,policy)
+        const first=admit(f)
+        f.store.native.setDelegationPolicy('test',f.room.id,1,1,{...policy,allowedProviders:['claude'],maxConcurrent:3,maxPerAssignment:2})
+        expect(()=>admit(f)).toThrow('Provider is not delegated')
+        const allowed=f.store.native.reserveTaskAgent('test',f.room.id,'credential-a',{commandId:crypto.randomUUID(),assignmentId:f.assignmentId,provider:'claude',workspace:'/tmp',objective:'Claude task',expectedOutput:'Report',maxTokens:100},'available')
+        expect(allowed.reservation.provider).toBe('claude')
+        expect(f.store.native.getReservation('test',f.room.id,first.reservation.commandId)!.memberId).toBe(first.reservation.memberId)
+        expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+        f.db.close()
+    })
+
+    it('reserves one idempotent task under an unconfigured Room default and denies explicit disable',()=>{
+        const f=fixture();nativeLease(f)
+        f.db.prepare('UPDATE room_native_manager_leases SET policy_revision=0 WHERE room_id=?').run(f.room.id)
+        const commandId=crypto.randomUUID()
+        const request={commandId,assignmentId:f.assignmentId,provider:'codex' as const,workspace:'/tmp',objective:'Default task',expectedOutput:'Report',maxTokens:5000}
+        expect(f.store.native.reserveTaskAgent('test',f.room.id,'credential-a',request,'unknown').inserted).toBe(true)
+        expect(f.store.native.reserveTaskAgent('test',f.room.id,'credential-a',request,'unknown').inserted).toBe(false)
+        f.store.native.setDelegationPolicy('test',f.room.id,1,0,{...f.store.native.getDelegationPolicy('test',f.room.id).policy,managerMayCreateTaskAgents:false})
+        expect(()=>f.store.native.reserveTaskAgent('test',f.room.id,'credential-a',{...request,commandId:crypto.randomUUID()},'unknown')).toThrow('delegated')
+        expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+    })
+
+    it('persists owner-only context limits per permanent native member without changing other members', () => {
+        const f = fixture()
+        const permanent = crypto.randomUUID(), task = crypto.randomUUID()
+        for (const id of [permanent, task]) f.db.prepare(`INSERT INTO room_members
+            (id,room_id,kind,origin,display_name,role,provider,state,capabilities_json,created_at,updated_at)
+            VALUES (?,?,'worker','owned',?,'Worker','codex','ready','{}',1,1)`)
+            .run(id, f.room.id, id)
+        for (const [id, lifecycle] of [[permanent, 'permanent'], [task, 'task']] as const) {
+            f.db.prepare(`INSERT INTO room_native_agent_profiles
+                (member_id,room_id,lifecycle,context_policy_json,context_policy_revision,created_at,updated_at)
+                VALUES (?,?,?,'{"mode":"off"}',1,1,1)`).run(id, f.room.id, lifecycle)
+        }
+        const policy = { mode: 'automatic' as const, triggerPercent: 80, reserveTokens: 8_000 }
+        expect(() => f.store.native.setPermanentContextPolicy('test', f.room.id, 2, permanent, 1, policy))
+            .toThrow('Only the Room owner')
+        expect(() => f.store.native.setPermanentContextPolicy('test', f.room.id, 1, task, 1, policy))
+            .toThrow('not a bound permanent')
+        expect(f.store.native.setPermanentContextPolicy('test', f.room.id, 1, permanent, 1, policy))
+            .toEqual({ revision: 2, contextPolicy: policy })
+        expect(f.store.native.getAgentProfile('test', f.room.id, permanent)?.contextPolicy).toEqual(policy)
+        expect(f.store.native.getAgentProfile('test', f.room.id, task)?.contextPolicy).toEqual({ mode: 'off' })
+        expect(() => f.store.native.setPermanentContextPolicy('test', f.room.id, 1, permanent, 1, policy))
+            .toThrow('Context policy changed')
+        expect(f.store.native.getAgentProfile('other', f.room.id, permanent)).toBeNull()
+        f.db.prepare("UPDATE room_members SET state='removed' WHERE id=?").run(permanent)
+        expect(() => f.store.native.setPermanentContextPolicy('test', f.room.id, 1, permanent, 2, policy))
+            .toThrow('not a bound permanent')
+    })
+
+    it('rejects legacy Manager credentials and permits one idempotent native reservation only', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        expect(() => admit(f)).toThrow('native Manager credential')
+        nativeLease(f)
+        const commandId = crypto.randomUUID()
+        const first = admit(f, commandId)
+        expect(first.inserted).toBe(true)
+        expect(first.reservation.state).toBe('reserved')
+        expect(admit(f, commandId).inserted).toBe(false)
+        expect(() => f.store.native.reserveTaskAgent('test', f.room.id, 'credential-a', {
+            commandId, assignmentId: f.assignmentId, provider: 'codex', workspace: '/tmp',
+            objective: 'Different task', expectedOutput: 'One report', maxTokens: 5_000
+        }, 'available')).toThrow('different content')
+        expect(() => admit(f)).toThrow('capacity')
+        expect(f.db.prepare('SELECT * FROM room_owned_tabs WHERE member_id=?').get(first.reservation.memberId)).toBeNull()
+    })
+
+    it('cannot reuse an existing Room event command ID for a task reservation', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const commandId = crypto.randomUUID()
+        f.store.postHumanMessage('test', f.room.id, 1, { commandId,
+            text: 'Record this before delegation', recipientIds: [] })
+        expect(() => admit(f, commandId)).toThrow('already used for a Room event')
+        expect(f.db.prepare('SELECT 1 FROM room_native_task_reservations WHERE room_id=? AND command_id=?')
+            .get(f.room.id, commandId)).toBeNull()
+    })
+
+    it('keeps a reserved task command ID unavailable to later Room messages', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const reservation = admit(f).reservation
+        const before = f.store.getSnapshot('test', f.room.id).room.eventSeq
+        expect(() => f.store.postHumanMessage('test', f.room.id, 1, {
+            commandId: reservation.commandId, text: 'Unrelated message', recipientIds: [] }))
+            .toThrow('reserved for a native task agent')
+        expect(f.store.getSnapshot('test', f.room.id).room.eventSeq).toBe(before)
+    })
+
+    it('quarantines an uncertain launch and never re-dispatches that command', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const created = admit(f).reservation
+        pin(f, created.commandId)
+        expect(f.store.native.markLaunchStarted(f.room.id, created.commandId).state).toBe('starting')
+        expect(f.store.native.markLaunchUnknown(f.room.id, created.commandId).state).toBe('unknown_attempt')
+        expect(() => f.store.native.markLaunchStarted(f.room.id, created.commandId)).toThrow('not reserved')
+        expect(admit(f, created.commandId).reservation.state).toBe('unknown_attempt')
+        expect(() => admit(f)).toThrow('capacity')
+    })
+
+    it('binds only the exact Runner receipt after an uncertain launch', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const reserved = admit(f).reservation
+        pin(f, reserved.commandId)
+        f.store.native.markLaunchStarted(f.room.id, reserved.commandId)
+        f.store.native.markLaunchUnknown(f.room.id, reserved.commandId)
+        const receipt = { roomId: f.room.id, commandId: reserved.commandId,
+            memberId: reserved.memberId, launchNonce: reserved.launchNonce, provider: 'codex' as const,
+            providerStoreFingerprint: STORE_FINGERPRINT,
+            nativeSessionKey: 'thread-1', hapiSessionId: 'hapi-1', machineId: 'machine-1',
+            runnerGeneration: 'runner-1' }
+        seedHapiSession(f, receipt)
+        expect(() => f.store.native.bindTaskSession('test', { ...receipt,
+            launchNonce: crypto.randomUUID() })).toThrow('does not match')
+        expect(() => f.store.native.bindTaskSession('test', { ...receipt,
+            nativeSessionKey: '' })).toThrow()
+        expect(() => f.store.native.bindTaskSession('test', { ...receipt,
+            provider: 'claude' })).toThrow('does not match')
+        expect(() => f.store.native.bindTaskSession('other', receipt)).toThrow('Room not found')
+        expect(f.store.native.bindTaskSession('test', receipt).state).toBe('active')
+        expect(f.store.native.bindTaskSession('test', receipt).nativeSessionKey).toBe('thread-1')
+        seedHapiSession(f, { hapiSessionId: 'hapi-2', nativeSessionKey: 'thread-2', machineId: 'machine-1' })
+        expect(() => f.store.native.bindTaskSession('test', { ...receipt,
+            hapiSessionId: 'hapi-2', nativeSessionKey: 'thread-2' })).toThrow('different session')
+        expect(() => f.store.native.markLaunchStarted(f.room.id, reserved.commandId)).toThrow('not reserved')
+    })
+
+    it('materializes one enrolled-pending task member atomically without dispatching Room input', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const reserved = admit(f).reservation
+        pin(f, reserved.commandId)
+        f.store.native.markLaunchStarted(f.room.id, reserved.commandId)
+        const receipt = { roomId: f.room.id, commandId: reserved.commandId,
+            memberId: reserved.memberId, launchNonce: reserved.launchNonce, provider: 'codex' as const,
+            providerStoreFingerprint: STORE_FINGERPRINT, nativeSessionKey: crypto.randomUUID(),
+            hapiSessionId: `hapi-${reserved.memberId}`, machineId: 'machine-1', runnerGeneration: 'runner-1' }
+        seedHapiSession(f, receipt)
+        const before = f.store.getSnapshot('test', f.room.id).room.eventSeq
+        expect(f.store.native.bindTaskSession('test', receipt).state).toBe('active')
+        const snapshot = f.store.getSnapshot('test', f.room.id)
+        const member = snapshot.members.find(candidate => candidate.id === reserved.memberId)!
+        expect(member).toMatchObject({ origin: 'owned', executionBackend: 'native-hapi',
+            state: 'enrollment-needed', sessionId: null, machineId: null })
+        expect(f.store.native.getAgentProfile('test', f.room.id, member.id)).toMatchObject({
+            lifecycle: 'task', contextPolicy: { mode: 'off' } })
+        expect(snapshot.room.eventSeq).toBe(before + 1)
+        const event = f.store.listEvents('test', f.room.id, 1, 100).events
+            .find(item => item.commandId === reserved.commandId)!
+        expect(event).toMatchObject({ kind: 'member_added', assignmentId: f.assignmentId,
+            payload: { memberId: reserved.memberId, state: 'enrollment-needed' } })
+        const posted = f.store.postHumanMessage('test', f.room.id, 1, {
+            commandId: crypto.randomUUID(), text: `@${member.displayName.toLowerCase().replaceAll(' ', '-')} wait for enrollment`,
+            recipientIds: [member.id] })
+        expect(posted.deliveries).toEqual([])
+        expect(f.store.native.bindTaskSession('test', receipt).state).toBe('active')
+        expect(f.store.getSnapshot('test', f.room.id).members.filter(item => item.id === member.id)).toHaveLength(1)
+    })
+
+    it('keeps a bound task undeliverable until the exact credential and Runner generation are acknowledged', async () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const reserved = admit(f).reservation
+        pin(f, reserved.commandId)
+        f.store.native.markLaunchStarted(f.room.id, reserved.commandId)
+        const receipt = { roomId: f.room.id, commandId: reserved.commandId,
+            memberId: reserved.memberId, launchNonce: reserved.launchNonce, provider: 'codex' as const,
+            providerStoreFingerprint: STORE_FINGERPRINT, nativeSessionKey: crypto.randomUUID(),
+            hapiSessionId: `hapi-${reserved.memberId}`, machineId: 'machine-1', runnerGeneration: 'runner-1' }
+        seedHapiSession(f, receipt)
+        f.store.native.bindTaskSession('test', receipt)
+        expect(() => f.store.createWorkerCredential('test', f.room.id, reserved.memberId, 1))
+            .toThrow('exact session enrollment')
+        const issued = f.store.prepareNativeTaskEnrollment('test', f.room.id, reserved.commandId)
+        expect(() => f.store.readForWorker(issued.token, 0, 1)).toThrow('not enrolled')
+        expect(() => f.store.prepareNativeTaskEnrollment('test', f.room.id, reserved.commandId))
+            .toThrow('already issued')
+        const rotated = f.store.rotateNativeTaskEnrollment('test', f.room.id, reserved.commandId,
+            issued.credentialId)
+        expect(() => f.store.rotateNativeTaskEnrollment('test', f.room.id, reserved.commandId,
+            issued.credentialId)).toThrow('rotation identity changed')
+        expect(() => f.store.activateNativeTaskEnrollment('test', f.room.id, reserved.commandId,
+            issued.credentialId, issued.token, issued.hapiSessionId, 'runner-1'))
+            .toThrow('credential does not match')
+        expect(() => f.store.activateNativeTaskEnrollment('test', f.room.id, reserved.commandId,
+            rotated.credentialId, rotated.token, issued.hapiSessionId, 'runner-2')).toThrow('generation changed')
+        expect(() => f.store.activateNativeTaskEnrollment('test', f.room.id, reserved.commandId,
+            rotated.credentialId, 'room_wrong', issued.hapiSessionId, 'runner-1')).toThrow('invalid or revoked')
+        expect(f.store.getSnapshot('test', f.room.id).members.find(m => m.id === reserved.memberId))
+            .toMatchObject({ state: 'enrollment-needed', sessionId: null })
+        const active = f.store.activateNativeTaskEnrollment('test', f.room.id, reserved.commandId,
+            rotated.credentialId, rotated.token, issued.hapiSessionId, 'runner-1')
+        expect(active).toMatchObject({ state: 'ready', sessionId: issued.hapiSessionId,
+            machineId: 'machine-1' })
+        expect(f.store.activateNativeTaskEnrollment('test', f.room.id, reserved.commandId,
+            rotated.credentialId, rotated.token, issued.hapiSessionId, 'runner-1').id).toBe(active.id)
+        expect(() => f.store.readForWorker(issued.token, 0, 1)).toThrow('Invalid or revoked')
+        expect(f.store.readForWorker(rotated.token, 0, 1).snapshot.room.id).toBe(f.room.id)
+        const posted = f.store.postHumanMessage('test', f.room.id, 1, { commandId: crypto.randomUUID(),
+            text: `@${active.displayName.toLowerCase().replaceAll(' ', '-')} start`, recipientIds: [active.id] })
+        expect(posted.deliveries).toHaveLength(1)
+        expect(posted.deliveries[0]?.sessionId).toBe(issued.hapiSessionId)
+        expect(f.store.getDeliveryEnvelope(posted.deliveries[0]!.id).text).toContain('hapi.room_post')
+        expect(f.store.nativeDeliveryBindingValid(posted.deliveries[0]!)).toBe(true)
+        const original = f.db.prepare('SELECT metadata FROM sessions WHERE id=?')
+            .get(issued.hapiSessionId) as { metadata: string }
+        f.db.prepare('UPDATE sessions SET metadata=? WHERE id=?')
+            .run(JSON.stringify({ ...JSON.parse(original.metadata), codexSessionId: 'other-thread' }),
+                issued.hapiSessionId)
+        expect(f.store.nativeDeliveryBindingValid(posted.deliveries[0]!)).toBe(false)
+        expect(() => f.store.readForWorker(rotated.token, 0, 1)).toThrow('control changed')
+        const deferred = await new HapiRoomDeliveryAdapter(f.store, () => null).send(posted.deliveries[0]!)
+        expect(deferred).toMatchObject({ status: 'deferred' })
+        f.db.prepare('UPDATE sessions SET metadata=? WHERE id=?').run(original.metadata, issued.hapiSessionId)
+        const inspection = f.store.nativeDeliveryInspection(posted.deliveries[0]!)!
+        expect(inspection).toMatchObject({ hapiSessionId: issued.hapiSessionId,
+            credentialId: rotated.credentialId,
+            binding: { roomId: f.room.id, memberId: active.id, runnerGeneration: 'runner-1' } })
+        let sent = 0
+        let sentCredentialId: string | undefined
+        const engine = {
+            getSessionByNamespace: () => ({ id: issued.hapiSessionId }),
+            inspectNativeRoomEnrollment: async () => { throw new Error('process restarted without vault') },
+            sendMessage: async (_sessionId: string, message: { nativeRoomCredentialId?: string }) => {
+                sent++; sentCredentialId = message.nativeRoomCredentialId
+            }
+        }
+        const adapter = new HapiRoomDeliveryAdapter(f.store, () => engine as any)
+        expect(await adapter.send(posted.deliveries[0]!)).toMatchObject({ status: 'deferred' })
+        expect(sent).toBe(0)
+        engine.inspectNativeRoomEnrollment = async () => ({ hapiSessionId: inspection.hapiSessionId,
+            credentialId: inspection.credentialId, runnerGeneration: inspection.binding.runnerGeneration }) as never
+        expect(await adapter.send(posted.deliveries[0]!)).toMatchObject({ status: 'accepted' })
+        expect(sent).toBe(1)
+        expect(sentCredentialId).toBe(rotated.credentialId)
+        f.store.controlMember('test', f.room.id, active.id, 1, { commandId: crypto.randomUUID(),
+            expectedControlEpoch: active.controlEpoch, action: 'hold' })
+        expect(() => f.store.readForWorker(rotated.token, 0, 1)).toThrow('control changed')
+    })
+
+    it('rejects enrollment after Manager policy or member control changes', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const reserved = admit(f).reservation
+        pin(f, reserved.commandId)
+        f.store.native.markLaunchStarted(f.room.id, reserved.commandId)
+        const receipt = { roomId: f.room.id, commandId: reserved.commandId,
+            memberId: reserved.memberId, launchNonce: reserved.launchNonce, provider: 'codex' as const,
+            providerStoreFingerprint: STORE_FINGERPRINT, nativeSessionKey: crypto.randomUUID(),
+            hapiSessionId: `hapi-${reserved.memberId}`, machineId: 'machine-1', runnerGeneration: 'runner-1' }
+        seedHapiSession(f, receipt)
+        f.store.native.bindTaskSession('test', receipt)
+        const issued = f.store.prepareNativeTaskEnrollment('test', f.room.id, reserved.commandId)
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 1,
+            { ...policy, managerMayCreateTaskAgents: false })
+        expect(() => f.store.activateNativeTaskEnrollment('test', f.room.id, reserved.commandId,
+            issued.credentialId, issued.token, issued.hapiSessionId, 'runner-1'))
+            .toThrow('admission, Manager lease, or session changed')
+        expect(f.store.getSnapshot('test', f.room.id).members.find(m => m.id === reserved.memberId))
+            .toMatchObject({ state: 'enrollment-needed', sessionId: null })
+    })
+
+    it('leaves a lost session-RPC acknowledgement undeliverable without relaunching', async () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const reserved = admit(f).reservation
+        pin(f, reserved.commandId)
+        f.store.native.markLaunchStarted(f.room.id, reserved.commandId)
+        const receipt = { roomId: f.room.id, commandId: reserved.commandId,
+            memberId: reserved.memberId, launchNonce: reserved.launchNonce, provider: 'codex' as const,
+            providerStoreFingerprint: STORE_FINGERPRINT, nativeSessionKey: crypto.randomUUID(),
+            hapiSessionId: `hapi-${reserved.memberId}`, machineId: 'machine-1', runnerGeneration: 'runner-1' }
+        seedHapiSession(f, receipt)
+        f.store.native.bindTaskSession('test', receipt)
+        let calls = 0
+        await expect(enrollReservedNativeTaskThroughRpc(f.store, 'test', f.room.id, reserved.commandId,
+            { applySessionConfig: async () => {}, enrollNativeRoomTask: async () => { calls++; throw new Error('lost response') } } as any))
+            .rejects.toThrow('lost response')
+        expect(calls).toBe(1)
+        expect(f.store.getSnapshot('test', f.room.id).members.find(m => m.id === reserved.memberId))
+            .toMatchObject({ state: 'enrollment-needed', sessionId: null })
+        await expect(enrollReservedNativeTaskThroughRpc(f.store, 'test', f.room.id, reserved.commandId,
+            { enrollNativeRoomTask: async () => { calls++; throw new Error('must not retry') } } as any))
+            .rejects.toThrow('already issued')
+        expect(calls).toBe(1)
+        const issued = f.db.prepare(`SELECT enrollment_credential_id AS id FROM room_native_task_reservations
+            WHERE room_id=? AND command_id=?`).get(f.room.id, reserved.commandId) as { id: string }
+        const ready = await rotateReservedNativeTaskEnrollmentThroughRpc(f.store, 'test', f.room.id,
+            reserved.commandId, issued.id, { applySessionConfig: async () => {}, enrollNativeRoomTask: async (request: RoomNativeEnrollmentRequest) => {
+                calls++
+                expect(request.binding).toMatchObject({ roomId: f.room.id,
+                    memberId: reserved.memberId, launchNonce: reserved.launchNonce,
+                    runnerGeneration: 'runner-1' })
+                expect(request.token.startsWith('room_')).toBe(true)
+                return { hapiSessionId: request.hapiSessionId,
+                    credentialId: request.credentialId,
+                    runnerGeneration: request.binding.runnerGeneration }
+            } } as any)
+        expect(calls).toBe(2)
+        expect(ready).toMatchObject({ state: 'ready', sessionId: receipt.hapiSessionId })
+    })
+
+    it('allows two distinct HAPI sessions on one Runner but keeps a legacy tab exclusive', () => {
+        const f = fixture()
+        const capabilities = { message: 'exact' as const, interrupt: 'unavailable' as const,
+            resume: 'unavailable' as const, takeover: 'unavailable' as const }
+        for (const sessionId of ['hapi-a', 'hapi-b']) {
+            f.store.addMember('test', f.room.id, 1, { commandId: crypto.randomUUID(), kind: 'worker',
+                displayName: sessionId, role: 'External', provider: 'codex', machineId: 'machine-1',
+                sessionId, state: 'ready', capabilities })
+        }
+        expect(f.store.getSnapshot('test', f.room.id).members.filter(member =>
+            member.machineId === 'machine-1')).toHaveLength(2)
+        f.store.addMember('test', f.room.id, 1, { commandId: crypto.randomUUID(), kind: 'worker',
+            displayName: 'WT first', role: 'Legacy', provider: 'codex', machineId: 'web-terminal:tab-1',
+            sessionId: null, state: 'ready', capabilities })
+        expect(() => f.store.addMember('test', f.room.id, 1, { commandId: crypto.randomUUID(),
+            kind: 'worker', displayName: 'WT second', role: 'Legacy', provider: 'codex',
+            machineId: 'web-terminal:tab-1', sessionId: null, state: 'ready', capabilities })).toThrow()
+    })
+
+    it('rolls back the receipt and event if member materialization fails', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const reserved = admit(f).reservation
+        pin(f, reserved.commandId)
+        f.store.native.markLaunchStarted(f.room.id, reserved.commandId)
+        const receipt = { roomId: f.room.id, commandId: reserved.commandId,
+            memberId: reserved.memberId, launchNonce: reserved.launchNonce, provider: 'codex' as const,
+            providerStoreFingerprint: STORE_FINGERPRINT, nativeSessionKey: crypto.randomUUID(),
+            hapiSessionId: `hapi-${reserved.memberId}`, machineId: 'machine-1', runnerGeneration: 'runner-1' }
+        seedHapiSession(f, receipt)
+        f.db.prepare(`INSERT INTO room_members
+            (id,room_id,kind,origin,execution_backend,display_name,role,provider,state,capabilities_json,created_at,updated_at)
+            VALUES (?,?,'worker','attached','unknown','collision','external','codex','ready','{}',1,1)`)
+            .run(reserved.memberId, f.room.id)
+        const before = f.store.getSnapshot('test', f.room.id).room.eventSeq
+        expect(() => f.store.native.bindTaskSession('test', receipt)).toThrow()
+        expect(f.store.native.getReservation('test', f.room.id, reserved.commandId)).toMatchObject({
+            state: 'starting', hapiSessionId: null, nativeSessionKey: null })
+        expect(f.store.getSnapshot('test', f.room.id).room.eventSeq).toBe(before)
+        expect(f.db.prepare('SELECT 1 FROM room_native_agent_profiles WHERE member_id=?')
+            .get(reserved.memberId)).toBeNull()
+    })
+
+    it('rejects a Runner receipt whose HAPI session is already attached to another Room', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const reserved = admit(f).reservation
+        pin(f, reserved.commandId)
+        f.store.native.markLaunchStarted(f.room.id, reserved.commandId)
+        const receipt = { roomId: f.room.id, commandId: reserved.commandId,
+            memberId: reserved.memberId, launchNonce: reserved.launchNonce, provider: 'codex' as const,
+            providerStoreFingerprint: STORE_FINGERPRINT, nativeSessionKey: crypto.randomUUID(),
+            hapiSessionId: `hapi-${reserved.memberId}`, machineId: 'machine-1', runnerGeneration: 'runner-1' }
+        seedHapiSession(f, receipt)
+        const other = f.store.createRoom('test', 1, { commandId: crypto.randomUUID(), name: 'Other Room',
+            directory: '/tmp', arrangement: 'Other work' }).snapshot.room
+        f.store.addMember('test', other.id, 1, { commandId: crypto.randomUUID(), kind: 'worker',
+            displayName: 'Already attached', role: 'External', provider: 'codex',
+            machineId: 'machine-1', sessionId: receipt.hapiSessionId, state: 'ready',
+            capabilities: { message: 'exact', interrupt: 'unavailable', resume: 'unavailable', takeover: 'unavailable' } })
+        expect(() => f.store.native.bindTaskSession('test', receipt)).toThrow('already belongs to another Room member')
+        expect(f.store.native.getReservation('test', f.room.id, reserved.commandId)).toMatchObject({
+            state: 'starting', hapiSessionId: null })
+        expect(f.store.getSnapshot('test', f.room.id).members.some(member => member.id === reserved.memberId)).toBe(false)
+    })
+
+    it('rejects a native thread already enrolled by another Room member', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const reserved = admit(f).reservation
+        pin(f, reserved.commandId)
+        f.store.native.markLaunchStarted(f.room.id, reserved.commandId)
+        const receipt = { roomId: f.room.id, commandId: reserved.commandId,
+            memberId: reserved.memberId, launchNonce: reserved.launchNonce, provider: 'codex' as const,
+            providerStoreFingerprint: STORE_FINGERPRINT, nativeSessionKey: crypto.randomUUID(),
+            hapiSessionId: `hapi-${reserved.memberId}`, machineId: 'machine-1', runnerGeneration: 'runner-1' }
+        seedHapiSession(f, receipt)
+        f.db.prepare(`INSERT INTO room_codex_bindings
+            (member_id,room_id,thread_id,socket_path,control_epoch,state,state_at,updated_at)
+            VALUES (?,?,?,?,0,'ready',1,1)`)
+            .run(f.manager, f.room.id, receipt.nativeSessionKey, '/tmp/private-app-server.sock')
+        expect(() => f.store.native.bindTaskSession('test', receipt)).toThrow('thread already belongs')
+        expect(f.store.native.getReservation('test', f.room.id, reserved.commandId)).toMatchObject({
+            state: 'starting', nativeSessionKey: null })
+    })
+
+    it('does not activate a reservation from an unbound or cross-namespace HAPI ID', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const reservation = admit(f).reservation
+        pin(f, reservation.commandId)
+        f.store.native.markLaunchStarted(f.room.id, reservation.commandId)
+        const receipt = { roomId: f.room.id, commandId: reservation.commandId,
+            memberId: reservation.memberId, launchNonce: reservation.launchNonce, provider: 'codex' as const,
+            providerStoreFingerprint: STORE_FINGERPRINT,
+            nativeSessionKey: 'thread-exact', hapiSessionId: 'hapi-exact', machineId: 'machine-1',
+            runnerGeneration: 'runner-1' }
+        expect(() => f.store.native.bindTaskSession('test', receipt)).toThrow('HAPI session namespace or machine')
+        seedHapiSession(f, receipt)
+        f.db.prepare("UPDATE sessions SET namespace='other' WHERE id=?").run(receipt.hapiSessionId)
+        expect(() => f.store.native.bindTaskSession('test', receipt)).toThrow('HAPI session namespace or machine')
+        f.db.prepare("UPDATE sessions SET namespace='test',metadata=? WHERE id=?")
+            .run(JSON.stringify({ startedBy: 'runner', machineId: 'machine-1', codexSessionId: 'wrong',
+                capabilities: { concurrentClients: true } }), receipt.hapiSessionId)
+        expect(() => f.store.native.bindTaskSession('test', receipt)).toThrow('no matching bound native Codex')
+        f.db.prepare("UPDATE sessions SET metadata=? WHERE id=?")
+            .run(JSON.stringify({ startedBy: 'runner', machineId: 'machine-1',
+                codexSessionId: receipt.nativeSessionKey, codexStoreFingerprint: 'b'.repeat(64),
+                capabilities: { concurrentClients: true } }), receipt.hapiSessionId)
+        expect(() => f.store.native.bindTaskSession('test', receipt)).toThrow('no matching bound native Codex')
+        expect(f.store.native.getReservation('test', f.room.id, reservation.commandId)?.state).toBe('starting')
+    })
+
+    it('requires Claude SDK identity before binding or delivering', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0,
+            { ...policy, allowedProviders: ['claude'] })
+        nativeLease(f)
+        const reservation = f.store.native.reserveTaskAgent('test', f.room.id, 'credential-a', {
+            commandId: crypto.randomUUID(), assignmentId: f.assignmentId, provider: 'claude',
+            workspace: '/tmp', objective: 'Task', expectedOutput: 'Report', maxTokens: 100
+        }, 'available').reservation
+        pin(f, reservation.commandId)
+        f.store.native.markLaunchStarted(f.room.id, reservation.commandId)
+        const receipt = { roomId: f.room.id, commandId: reservation.commandId,
+            memberId: reservation.memberId, launchNonce: reservation.launchNonce, provider: 'claude' as const,
+            nativeSessionKey: reservation.launchNonce, providerStoreFingerprint: STORE_FINGERPRINT,
+            hapiSessionId: 'claude-1', machineId: 'machine-1', runnerGeneration: 'runner-1' }
+        const metadata = { startedBy: 'runner', machineId: receipt.machineId,
+            claudeSessionId: receipt.nativeSessionKey, claudeStoreFingerprint: STORE_FINGERPRINT }
+        f.db.prepare('INSERT INTO sessions VALUES (?,?,?,?)').run('claude-1', 'test', 'machine-1', JSON.stringify(metadata))
+        expect(() => f.store.native.bindTaskSession('test', receipt)).toThrow()
+        f.db.prepare('UPDATE sessions SET metadata=? WHERE id=?').run(
+            JSON.stringify({ ...metadata, claudeNativeIdentitySource: 'sdk-session-start' }), 'claude-1')
+        expect(f.store.native.bindTaskSession('test', receipt).state).toBe('active')
+        const issued = f.store.prepareNativeTaskEnrollment('test', f.room.id, reservation.commandId)
+        expect(f.store.activateNativeTaskEnrollment('test', f.room.id, reservation.commandId,
+            issued.credentialId, issued.token, 'claude-1', 'runner-1').state).toBe('ready')
+        expect(f.store.roomToolCapabilities(issued.token)).toEqual({ roomImage: true })
+        f.db.prepare('UPDATE sessions SET metadata=? WHERE id=?').run(JSON.stringify(metadata), 'claude-1')
+        expect(() => f.store.roomToolCapabilities(issued.token)).toThrow('not enrolled')
+        f.db.close()
+    })
+
+    it('cannot bind one provider session to two task reservations', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0,
+            { ...policy, maxConcurrent: 2, maxPerAssignment: 2 })
+        nativeLease(f)
+        const first = admit(f).reservation
+        const second = admit(f).reservation
+        pin(f, first.commandId)
+        pin(f, second.commandId)
+        f.store.native.markLaunchStarted(f.room.id, first.commandId)
+        f.store.native.markLaunchStarted(f.room.id, second.commandId)
+        const receipt = (reservation: typeof first) => ({
+            roomId: f.room.id, commandId: reservation.commandId, memberId: reservation.memberId,
+            launchNonce: reservation.launchNonce, provider: 'codex' as const,
+            providerStoreFingerprint: STORE_FINGERPRINT,
+            nativeSessionKey: 'same-thread', hapiSessionId: `hapi-${reservation.memberId}`,
+            machineId: 'machine-1', runnerGeneration: 'runner-1'
+        })
+        seedHapiSession(f, receipt(first))
+        seedHapiSession(f, receipt(second))
+        expect(f.store.native.bindTaskSession('test', receipt(first)).state).toBe('active')
+        expect(() => f.store.native.bindTaskSession('test', receipt(second))).toThrow()
+        expect(f.store.native.getReservation('test', f.room.id, second.commandId)?.state).toBe('starting')
+    })
+
+    it('records a late exact receipt as blocked after Manager authority changes', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const reserved = admit(f).reservation
+        pin(f, reserved.commandId)
+        f.store.native.markLaunchStarted(f.room.id, reserved.commandId)
+        f.db.prepare('UPDATE room_members SET control_epoch=1 WHERE id=?').run(f.manager)
+        const receipt = { roomId: f.room.id, commandId: reserved.commandId,
+            memberId: reserved.memberId, launchNonce: reserved.launchNonce, provider: 'codex' as const,
+            providerStoreFingerprint: STORE_FINGERPRINT,
+            nativeSessionKey: 'thread-stale', hapiSessionId: 'hapi-stale', machineId: 'machine-1',
+            runnerGeneration: 'runner-1' }
+        seedHapiSession(f, receipt)
+        expect(f.store.native.bindTaskSession('test', receipt).state).toBe('blocked')
+        expect(f.store.native.bindTaskSession('test', receipt).state).toBe('blocked')
+        expect(f.store.native.getReservation('test', f.room.id, reserved.commandId)?.nativeSessionKey)
+            .toBe('thread-stale')
+    })
+
+    it('commits the launch fence before dispatch and never dispatches a retry after failure', async () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const reserved = admit(f).reservation
+        let dispatches = 0
+        const dispatch = async () => {
+            dispatches++
+            expect(f.store.native.getReservation('test', f.room.id, reserved.commandId)?.state)
+                .toBe('starting')
+            throw new Error('Runner reply lost')
+        }
+        await expect(launchReservedNativeTask(f.store.native, 'test', f.room.id,
+            reserved.commandId, 'machine-1', dispatch)).rejects.toThrow('Runner reply lost')
+        expect(f.store.native.getReservation('test', f.room.id, reserved.commandId)?.state)
+            .toBe('unknown_attempt')
+        await expect(launchReservedNativeTask(f.store.native, 'test', f.room.id,
+            reserved.commandId, 'machine-1', dispatch)).rejects.toThrow('target or state changed')
+        expect(dispatches).toBe(1)
+    })
+
+    it('quarantines an in-flight start on Hub reopen while accepting a delayed exact receipt', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const reserved = admit(f).reservation
+        pin(f, reserved.commandId)
+        f.store.native.markLaunchStarted(f.room.id, reserved.commandId)
+        seedHapiSession(f, { hapiSessionId: 'hapi-after-reopen', nativeSessionKey: 'thread-after-reopen',
+            machineId: 'machine-1' })
+        const reopened = new RoomStore(f.db)
+        expect(reopened.native.getReservation('test', f.room.id, reserved.commandId)?.state)
+            .toBe('unknown_attempt')
+        const bound = reopened.native.bindTaskSession('test', {
+            roomId: f.room.id, commandId: reserved.commandId, memberId: reserved.memberId,
+            launchNonce: reserved.launchNonce, provider: 'codex', nativeSessionKey: 'thread-after-reopen',
+            providerStoreFingerprint: STORE_FINGERPRINT,
+            hapiSessionId: 'hapi-after-reopen', machineId: 'machine-1', runnerGeneration: 'runner-2'
+        })
+        expect(bound.state).toBe('active')
+        expect(bound.nativeSessionKey).toBe('thread-after-reopen')
+    })
+
+    it('pins a live same-namespace Runner and rejects a changed target or receipt', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const reservation = admit(f).reservation
+        expect(() => f.store.native.markLaunchStarted(f.room.id, reservation.commandId))
+            .toThrow('no pinned Runner machine')
+        for (const machine of ['foreign-machine', 'offline-machine', 'missing'])
+            expect(() => f.store.native.selectLaunchMachine('test', f.room.id, reservation.commandId,
+                machine)).toThrow('same-namespace Runner')
+        pin(f, reservation.commandId)
+        expect(() => f.store.native.selectLaunchMachine('test', f.room.id, reservation.commandId,
+            'foreign-machine')).toThrow()
+        f.store.native.markLaunchStarted(f.room.id, reservation.commandId)
+        seedHapiSession(f, { hapiSessionId: 'hapi-1', nativeSessionKey: 'thread-1',
+            machineId: 'foreign-machine' })
+        expect(() => f.store.native.bindTaskSession('test', {
+            roomId: f.room.id, commandId: reservation.commandId, memberId: reservation.memberId,
+            launchNonce: reservation.launchNonce, provider: 'codex',
+            nativeSessionKey: 'thread-1', providerStoreFingerprint: STORE_FINGERPRINT,
+            hapiSessionId: 'hapi-1', machineId: 'foreign-machine', runnerGeneration: 'runner-1'
+        })).toThrow('does not match reservation')
+    })
+
+    it('reconciles a lost launch RPC response by exact read-only Runner inspection', async () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const reservation = admit(f).reservation
+        const receipt = { roomId: f.room.id, commandId: reservation.commandId,
+            memberId: reservation.memberId, launchNonce: reservation.launchNonce,
+            provider: 'codex' as const, nativeSessionKey: crypto.randomUUID(),
+            providerStoreFingerprint: STORE_FINGERPRINT, hapiSessionId: 'hapi-lost-ack',
+            machineId: 'machine-1', runnerGeneration: 'runner-1' }
+        seedHapiSession(f, receipt)
+        let launches = 0, inspections = 0
+        const transport = {
+            launchNativeRoomTask: async () => { launches++; throw new Error('RPC ACK lost') },
+            inspectNativeRoomTask: async () => { inspections++; return { state: 'bound' as const, receipt } }
+        }
+        await expect(launchReservedNativeTaskThroughRpc(f.store.native, 'test', f.room.id,
+            reservation.commandId, 'machine-1', transport)).rejects.toThrow('RPC ACK lost')
+        expect(f.store.native.getReservation('test', f.room.id, reservation.commandId)?.state)
+            .toBe('unknown_attempt')
+        expect(await inspectReservedNativeTaskThroughRpc(f.store.native, 'test', f.room.id,
+            reservation.commandId, transport)).toMatchObject({ state: 'active',
+            nativeSessionKey: receipt.nativeSessionKey, dispatchMachineId: 'machine-1' })
+        expect(launches).toBe(1)
+        expect(inspections).toBe(1)
+    })
+
+    it('keeps an absent Runner ledger result unknown and never repeats a paid launch', async () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        const reservation = admit(f).reservation
+        let launches = 0, inspections = 0
+        const transport = {
+            launchNativeRoomTask: async () => { launches++; throw new Error('response lost') },
+            inspectNativeRoomTask: async () => { inspections++; return { state: 'absent' as const } }
+        }
+        await expect(launchReservedNativeTaskThroughRpc(f.store.native, 'test', f.room.id,
+            reservation.commandId, 'machine-1', transport)).rejects.toThrow('response lost')
+        expect((await inspectReservedNativeTaskThroughRpc(f.store.native, 'test', f.room.id,
+            reservation.commandId, transport)).state).toBe('unknown_attempt')
+        await expect(launchReservedNativeTaskThroughRpc(f.store.native, 'test', f.room.id,
+            reservation.commandId, 'machine-1', transport)).rejects.toThrow('target or state changed')
+        expect(launches).toBe(1)
+        expect(inspections).toBe(1)
+    })
+
+    it('fences a held Manager, stale epoch, changed policy and limited provider', () => {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        nativeLease(f)
+        f.db.prepare('UPDATE room_members SET automation_held=1 WHERE id=?').run(f.manager)
+        expect(() => admit(f)).toThrow('native Manager credential')
+        f.db.prepare('UPDATE room_members SET automation_held=0,control_epoch=1 WHERE id=?').run(f.manager)
+        expect(() => admit(f)).toThrow('stale')
+        f.db.prepare('UPDATE room_native_manager_leases SET control_epoch=1 WHERE room_id=?').run(f.room.id)
+        expect(() => f.store.native.reserveTaskAgent('test', f.room.id, 'credential-a', {
+            commandId: crypto.randomUUID(), assignmentId: f.assignmentId, provider: 'codex',
+            workspace: '/tmp', objective: 'Task', expectedOutput: 'Report', maxTokens: 100
+        }, 'limited')).toThrow('Provider resource')
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 1, { ...policy, maxTotal: 3 })
+        expect(admit(f).reservation.policyRevision).toBe(2)
+        f.db.prepare('UPDATE room_native_manager_leases SET policy_revision=1 WHERE room_id=?').run(f.room.id)
+        expect(() => admit(f)).toThrow('policy revision')
+    })
+
+    it('migrates nonempty v11 profiles and rejects schema drift', () => {
+        const f = fixture()
+        f.db.exec('DROP TABLE room_message_readers')
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
+        f.db.prepare(`INSERT INTO room_native_agent_profiles
+            (member_id,room_id,lifecycle,context_policy_json,context_policy_revision,created_at,updated_at)
+            VALUES (?,?,'permanent','{"mode":"off"}',1,1,1)`).run(f.manager,f.room.id)
+        f.db.exec(`DROP TABLE room_purge_jobs;
+            ALTER TABLE room_native_agent_profiles DROP COLUMN restore_command_id;
+            ALTER TABLE room_native_agent_profiles DROP COLUMN archive_command_id;
+            ALTER TABLE room_native_agent_profiles DROP COLUMN archived_at;
+            DROP TABLE room_native_member_operations;
+            CREATE TABLE room_native_member_operations (
+                room_id TEXT NOT NULL, command_id TEXT NOT NULL, member_id TEXT NOT NULL,
+                expected_epoch INTEGER NOT NULL, action TEXT NOT NULL CHECK(action IN ('stop','remove')),
+                state TEXT NOT NULL CHECK(state IN ('waiting','stopping','unknown','stopped')),
+                request_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+                PRIMARY KEY(room_id,command_id), FOREIGN KEY(room_id) REFERENCES room_rooms(id) ON DELETE CASCADE
+            );
+            UPDATE room_schema_meta SET version=11 WHERE singleton=1`)
+        const migratedCommand=crypto.randomUUID()
+        f.db.prepare(`INSERT INTO room_native_member_operations
+            (room_id,command_id,member_id,expected_epoch,action,state,request_json,created_at,updated_at)
+            VALUES (?,?,?,0,'stop','stopped','{}',1,1)`).run(f.room.id,migratedCommand,f.manager)
+        const reopened = new RoomStore(f.db)
+        expect(reopened.native.getDelegationPolicy('test', f.room.id).revision).toBe(1)
+        expect(reopened.native.getAgentProfile('test',f.room.id,f.manager)).toMatchObject({lifecycle:'permanent',archivedAt:null})
+        expect((f.db.prepare('SELECT version FROM room_schema_meta').get() as { version: number }).version).toBe(14)
+        expect(f.db.prepare('SELECT action,state FROM room_native_member_operations WHERE command_id=?').get(migratedCommand)).toEqual({action:'stop',state:'stopped'})
+        expect((f.db.prepare('PRAGMA foreign_key_check').all())).toEqual([])
+        f.db.exec('ALTER TABLE room_native_task_reservations ADD COLUMN unexpected TEXT')
+        expect(() => new RoomStore(f.db)).toThrow('Native Room lifecycle schema differs')
+    })
+
+    it('rejects a v11 machine index that would exclude multiple native sessions on one Runner', () => {
+        const f = fixture()
+        f.db.exec(`DROP INDEX idx_room_members_active_machine;
+            CREATE UNIQUE INDEX idx_room_members_active_machine ON room_members(machine_id)
+                WHERE machine_id IS NOT NULL AND state!='removed'`)
+        expect(() => new RoomStore(f.db)).toThrow('machine identity index differs')
+    })
+})
+
+describe('native reminders and held automation',()=>{
+ it('keeps a Monitor reminder and human message pending under owner control; release permits one native dispatch without a terminal',async()=>{
+  const f=fixture(true),r=f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'decision',displayName:'Notify',provider:'codex',workspace:'/tmp',machineId:'machine-1',contextPolicy:{mode:'off'}}).reservation
+  f.store.native.markLaunchStarted(f.room.id,r.commandId)
+  const receipt={roomId:f.room.id,commandId:r.commandId,memberId:r.memberId,launchNonce:r.launchNonce,provider:'codex' as const,nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:STORE_FINGERPRINT,hapiSessionId:'notify-session',machineId:'machine-1',runnerGeneration:'runner-1'}
+  seedHapiSession(f,receipt);f.store.native.bindTaskSession('test',receipt)
+  const issue=f.store.prepareNativeTaskEnrollment('test',f.room.id,r.commandId)
+  const m=f.store.activateNativeTaskEnrollment('test',f.room.id,r.commandId,issue.credentialId,issue.token,issue.hapiSessionId,'runner-1')
+  f.store.setNativeOwnerControl('test',f.room.id,1,m.id,m.controlEpoch,true)
+  const reminder={commandId:crypto.randomUUID(),provider:'monitor-reminders' as const,reminderId:'a'.repeat(32),cycleId:'b'.repeat(32),text:'Private reminder'}
+  const received=f.store.receiveLocalReminder(f.room.id,m.id,reminder)
+  expect(f.store.receiveLocalReminder(f.room.id,m.id,reminder).inserted).toBe(false)
+  const human=f.store.postHumanMessage('test',f.room.id,1,{commandId:crypto.randomUUID(),text:'@notify held input',recipientIds:[m.id]})
+  expect(human.deliveries).toHaveLength(1);expect(f.store.claimNextDelivery()).toBeNull()
+  expect(f.store.listDeliveriesForEvent(received.event.id)[0]?.state).toBe('pending')
+  f.store.setNativeOwnerControl('test',f.room.id,1,m.id,m.controlEpoch,false)
+  const delivery=f.store.claimNextDelivery()!,sent:string[]=[]
+  const engine={getSessionByNamespace:()=>({id:m.sessionId,active:true}),inspectNativeRoomEnrollment:async()=>({hapiSessionId:m.sessionId,credentialId:issue.credentialId,runnerGeneration:'runner-1'}),sendMessage:async(id:string)=>{sent.push(id)}}
+  const result=await new HapiRoomDeliveryAdapter(f.store,()=>engine as any,async()=>{throw Error('terminal invoked')}).send(delivery)
+  expect(result.status).toBe('accepted');expect(sent).toEqual([m.sessionId!]);expect(f.db.prepare('SELECT COUNT(*) n FROM room_owned_tabs').get()).toEqual({n:0})
+  f.db.close()
+ })
+})
+
+
+describe('fresh Agent permission defaults', () => {
+    function bound(provider: 'claude' | 'codex', owner: boolean, permanent=false) {
+        const f = fixture()
+        f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, {...policy, allowedProviders:['claude','codex']})
+        nativeLease(f)
+        const input = {commandId:crypto.randomUUID(),provider,workspace:'/tmp',objective:'Private test'}
+        const reservation = permanent
+            ? f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId:input.commandId,provider,workspace:'/tmp',role:'decision',displayName:'Standing',machineId:'machine-1',contextPolicy:{mode:'off'}}).reservation
+            : owner
+            ? f.store.native.reserveOwnerTaskAgent('test',f.room.id,1,{...input,displayName:'Task',machineId:'machine-1'}).reservation
+            : f.store.native.reserveTaskAgent('test',f.room.id,'credential-a',{...input,assignmentId:f.assignmentId,expectedOutput:'Report',maxTokens:100},'available').reservation
+        pin(f,reservation.commandId)
+        f.store.native.markLaunchStarted(f.room.id,reservation.commandId)
+        const receipt = {roomId:f.room.id,commandId:reservation.commandId,memberId:reservation.memberId,
+            launchNonce:reservation.launchNonce,provider,providerStoreFingerprint:STORE_FINGERPRINT,
+            nativeSessionKey:crypto.randomUUID(),hapiSessionId:crypto.randomUUID(),machineId:'machine-1',runnerGeneration:'runner-1'}
+        f.db.prepare('INSERT INTO sessions VALUES (?,?,?,?)').run(receipt.hapiSessionId,'test','machine-1',JSON.stringify({
+            startedBy:'runner',machineId:'machine-1',[provider+'SessionId']:receipt.nativeSessionKey,
+            [provider+'StoreFingerprint']:STORE_FINGERPRINT,capabilities:{concurrentClients:true},
+            ...(provider==='claude'?{claudeNativeIdentitySource:'sdk-session-start'}:{})}))
+        f.store.native.bindTaskSession('test',receipt)
+        return {...f,reservation,receipt}
+    }
+    for (const provider of ['claude','codex'] as const) for (const owner of [false,true]) {
+        it(`${provider} ${owner?'owner-created':'Manager-delegated'} configures before enrollment, never resets an enrolled task`,async()=>{
+            const f=bound(provider,owner),calls:string[]=[]
+            const transport={
+                applySessionConfig:async(sid:string,config:{permissionMode?:string})=>{
+                    expect(sid).toBe(f.receipt.hapiSessionId)
+                    calls.push('mode:'+config.permissionMode)
+                },
+                enrollNativeRoomTask:async(req:RoomNativeEnrollmentRequest)=>{
+                    calls.push('enroll')
+                    return {hapiSessionId:req.hapiSessionId,credentialId:req.credentialId,runnerGeneration:req.binding.runnerGeneration}
+                }
+            }
+            try {
+                const member=await enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,transport)
+                expect(member.state).toBe('ready')
+                expect(calls).toEqual(['mode:'+(provider==='claude'?'bypassPermissions':'yolo'),'enroll'])
+                await expect(enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,transport)).rejects.toThrow()
+                expect(calls).toHaveLength(2)
+            } finally { f.db.close() }
+        })
+    }
+    for (const provider of ['claude','codex'] as const) it(`${provider} standing Agent receives its default before enrollment`,async()=>{
+        const f=bound(provider,true,true),calls:string[]=[]
+        try {
+            await enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,{
+                applySessionConfig:async(_,config)=>{calls.push('mode:'+config.permissionMode)},
+                enrollNativeRoomTask:async req=>{calls.push('enroll');return {hapiSessionId:req.hapiSessionId,credentialId:req.credentialId,runnerGeneration:req.binding.runnerGeneration}}
+            })
+            expect(calls).toEqual(['mode:'+(provider==='claude'?'bypassPermissions':'yolo'),'enroll'])
+        } finally {f.db.close()}
+    })
+    it('rejects owner changes during mode RPC before handing out the credential',async()=>{
+        const f=bound('codex',true);let enrolled=0
+        try {
+            await expect(enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,{
+                applySessionConfig:async()=>{f.db.prepare('UPDATE room_rooms SET owner_user_id=2 WHERE id=?').run(f.room.id)},
+                enrollNativeRoomTask:async()=>{enrolled++;throw Error('must not enroll')}
+            })).rejects.toThrow('admission')
+            expect(enrolled).toBe(0)
+        } finally { f.db.close() }
+    })
+    it('keeps failed mode configuration undeliverable and recovers only by exact credential rotation',async()=>{
+        const f=bound('codex',true);let enrolled=0
+        try {
+            await expect(enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,{
+                applySessionConfig:async()=>{throw Error('config unavailable')},
+                enrollNativeRoomTask:async()=>{enrolled++;throw Error('must not enroll')}
+            })).rejects.toThrow('config unavailable')
+            expect(enrolled).toBe(0)
+            expect(f.store.getSnapshot('test',f.room.id).members.find(m=>m.id===f.reservation.memberId)?.state).toBe('enrollment-needed')
+            const issued=f.db.prepare('SELECT enrollment_credential_id AS id FROM room_native_task_reservations WHERE room_id=? AND command_id=?').get(f.room.id,f.reservation.commandId) as {id:string}
+            const calls:string[]=[]
+            const ready=await rotateReservedNativeTaskEnrollmentThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,issued.id,{
+                applySessionConfig:async(_,config)=>{calls.push('mode:'+config.permissionMode)},
+                enrollNativeRoomTask:async(req)=>{calls.push('enroll');return {hapiSessionId:req.hapiSessionId,credentialId:req.credentialId,runnerGeneration:req.binding.runnerGeneration}}
+            })
+            expect(ready.sessionId).toBe(f.receipt.hapiSessionId)
+            expect(calls).toEqual(['mode:yolo','enroll'])
+        } finally { f.db.close() }
+    })
+})
+
+describe('reversible Task Agent archival', () => {
+    function enrolled(f:ReturnType<typeof fixture>,manager=false) {
+        const commandId=crypto.randomUUID()
+        const r=(manager?f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId,role:'manager',displayName:'Manager',provider:'codex',workspace:'/tmp',machineId:'machine-1',contextPolicy:{mode:'off'}}):f.store.native.reserveOwnerTaskAgent('test',f.room.id,1,{commandId,displayName:'Reusable task',provider:'codex',workspace:'/tmp',machineId:'machine-1',objective:'One task'})).reservation
+        f.store.native.markLaunchStarted(f.room.id,commandId)
+        const receipt={roomId:f.room.id,commandId,memberId:r.memberId,launchNonce:r.launchNonce,provider:'codex' as const,nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:STORE_FINGERPRINT,hapiSessionId:crypto.randomUUID(),machineId:'machine-1',runnerGeneration:'runner-1'}
+        seedHapiSession(f,receipt);f.store.native.bindTaskSession('test',receipt)
+        const issue=f.store.prepareNativeTaskEnrollment('test',f.room.id,commandId)
+        const member=f.store.activateNativeTaskEnrollment('test',f.room.id,commandId,issue.credentialId,issue.token,issue.hapiSessionId,'runner-1')
+        return {r,receipt,issue,member}
+    }
+    it('archives without stopping, retains owner access, fences Room writes/reminders, and restores without replay',()=>{
+        const f=fixture(true)
+        try {
+            const a=enrolled(f),m=a.member
+            const messages=['pending','unknown','accepted'].map(text=>f.store.postHumanMessage('test',f.room.id,1,{commandId:crypto.randomUUID(),text:'@reusable-task '+text,recipientIds:[m.id]}).deliveries[0]!)
+            f.db.prepare("UPDATE room_deliveries SET state='unknown' WHERE id=?").run(messages[1]!.id)
+            f.db.prepare("UPDATE room_deliveries SET state='accepted' WHERE id=?").run(messages[2]!.id)
+            const archive=crypto.randomUUID()
+            expect(()=>f.store.native.archiveTaskAgent('other',f.room.id,1,m.id,archive,0)).toThrow('Room not found')
+            expect(()=>f.store.native.archiveTaskAgent('test',f.room.id,2,m.id,archive,0)).toThrow('Room owner required')
+            expect(()=>f.store.native.archiveTaskAgent('test',f.room.id,1,m.id,archive,1)).toThrow('epoch')
+            expect(f.store.native.archiveTaskAgent('test',f.room.id,1,m.id,archive,0).archived).toBe(true)
+            expect(f.store.native.archiveTaskAgent('test',f.room.id,1,m.id,archive,0).archived).toBe(false)
+            expect(f.store.getSnapshot('test',f.room.id).members.find(x=>x.id===m.id)).toMatchObject({state:m.state,automationHeld:m.automationHeld,controlEpoch:0,sessionId:m.sessionId,archivedAt:expect.any(Number)})
+            expect(f.store.native.listMemberOperations('test',f.room.id)).toEqual([])
+            expect(f.db.prepare('SELECT state FROM room_deliveries WHERE id=?').get(messages[0]!.id)).toEqual({state:'canceled'})
+            expect(f.db.prepare('SELECT state FROM room_deliveries WHERE id=?').get(messages[1]!.id)).toEqual({state:'unknown'})
+            expect(f.db.prepare('SELECT state FROM room_deliveries WHERE id=?').get(messages[2]!.id)).toEqual({state:'accepted'})
+            expect(f.store.nativeDeliveryBindingValid(messages[0]!)).toBe(false)
+            expect(f.store.nativeOwnerSession('test',f.room.id,1,m.id,0).member.sessionId).toBe(m.sessionId)
+            f.store.setNativeOwnerControl('test',f.room.id,1,m.id,0,true)
+            f.store.setNativeOwnerControl('test',f.room.id,1,m.id,0,false)
+            expect(f.store.nativeDeliveryBindingValid(messages[0]!)).toBe(false)
+            expect(f.store.readForWorker(a.issue.token,0,10).events.length).toBeGreaterThan(0)
+            expect(()=>f.store.postWorkerMessage(a.issue.token,{commandId:crypto.randomUUID(),text:'No collaboration [仅通知]',recipientIds:[]})).toThrow('archived')
+            expect(()=>f.store.submitArtifactRecord(a.issue.token,{commandId:crypto.randomUUID(),contentHash:'a'.repeat(64),displayPath:'a.md',originalPath:'/tmp/a.md',snapshotPath:'/tmp/snapshot',mimeType:'text/plain',size:0})).toThrow('archived')
+            expect(()=>f.store.postHumanMessage('test',f.room.id,1,{commandId:crypto.randomUUID(),text:'@reusable-task New work',recipientIds:[m.id]})).toThrow('Archived Agent')
+            expect(()=>f.store.receiveLocalReminder(f.room.id,m.id,{commandId:crypto.randomUUID(),provider:'monitor-reminder',reminderId:crypto.randomUUID(),cycleId:'1',text:'Do not wake'})).toThrow('Archived Agent')
+            const at=f.store.native.getAgentProfile('test',f.room.id,m.id)!.archivedAt!
+            expect(()=>f.store.native.restoreArchivedAgent('test',f.room.id,1,m.id,crypto.randomUUID(),0,at+1)).toThrow('changed')
+            const restore=crypto.randomUUID()
+            expect(f.store.native.restoreArchivedAgent('test',f.room.id,1,m.id,restore,0,at).restored).toBe(true)
+            expect(f.store.native.restoreArchivedAgent('test',f.room.id,1,m.id,restore,0,at).restored).toBe(false)
+            expect(f.store.nativeDeliveryBindingValid(messages[0]!)).toBe(true)
+            expect(f.db.prepare('SELECT state FROM room_deliveries WHERE id=?').get(messages[0]!.id)).toEqual({state:'canceled'})
+            expect(()=>f.store.native.archiveTaskAgent('test',f.room.id,1,m.id,archive,0)).toThrow('already restored')
+            f.store.native.archiveTaskAgent('test',f.room.id,1,m.id,crypto.randomUUID(),0)
+            expect(()=>f.store.native.restoreArchivedAgent('test',f.room.id,1,m.id,restore,0,at)).toThrow('changed')
+            expect(new RoomStore(f.db).native.getAgentProfile('test',f.room.id,m.id)?.archivedAt).toBeGreaterThan(at)
+            expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+        } finally {f.db.close()}
+    })
+    it('unknown native stop cannot be bypassed by archiving or restoring',()=>{
+        const f=fixture(true)
+        try {
+            const a=enrolled(f),commandId=crypto.randomUUID()
+            f.store.native.reserveMemberStop('test',f.room.id,1,a.member.id,{commandId,expectedControlEpoch:0,action:'stop'})
+            f.store.native.beginMemberStop(f.room.id,commandId);f.store.native.finishMemberStop(f.room.id,commandId,'unknown')
+            expect(()=>f.store.native.archiveTaskAgent('test',f.room.id,1,a.member.id,crypto.randomUUID(),0)).toThrow('unsettled stop')
+            expect(f.store.native.getAgentProfile('test',f.room.id,a.member.id)?.archivedAt).toBeNull()
+            expect(f.store.native.listMemberOperations('test',f.room.id)).toHaveLength(1)
+        }finally{f.db.close()}
+    })
+    it('derives completion turn only from an active same-binding Codex turn, never supplied IDs',()=>{
+        const f=fixture(true)
+        try {
+            const a=enrolled(f)
+            const report=(nativeTurnId:string)=>f.store.completeWorkerAssignment(a.issue.token,{commandId:crypto.randomUUID(),assignmentId:a.r.assignmentId,nativeTurnId,status:'completed',outcome:'Done; see report',artifactIds:[]}).event
+            const stored=()=>f.db.prepare('SELECT native_turn_id FROM room_assignments WHERE id=?').get(a.r.assignmentId)
+            report('delivery-id'); expect(stored()).toEqual({native_turn_id:null})
+            f.db.prepare(`INSERT INTO room_codex_bindings(member_id,room_id,thread_id,socket_path,control_epoch,state,state_at,updated_at,server_generation) VALUES (?,?,?,'private',0,'running',1,1,'generation')`).run(a.member.id,f.room.id,a.receipt.nativeSessionKey)
+            const turn='01940000-0000-7000-8000-000000000001'
+            expect(f.store.beginCodexReachTurn(a.receipt.nativeSessionKey,'generation',turn)).toBe(true)
+            report('wrong-event-id');expect(stored()).toEqual({native_turn_id:turn})
+            f.db.prepare("UPDATE room_reach_limit_signals SET native_session_id='different'").run()
+            report(turn);expect(stored()).toEqual({native_turn_id:null})
+            f.db.prepare('UPDATE room_reach_limit_signals SET native_session_id=?,control_epoch=99').run(a.receipt.nativeSessionKey)
+            report(turn);expect(stored()).toEqual({native_turn_id:null})
+            f.db.prepare("UPDATE room_reach_limit_signals SET control_epoch=0,turn_state='succeeded'").run()
+            report(turn);expect(stored()).toEqual({native_turn_id:null})
+            expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+        } finally {f.db.close()}
+    })
+    it('worker reporting does not archive; Manager close atomically archives and idempotent retries do not rearchive restored Agents',()=>{
+        const f=fixture(true)
+        try {
+            const manager=enrolled(f,true),a=enrolled(f)
+            f.store.completeWorkerAssignment(a.issue.token,{commandId:crypto.randomUUID(),assignmentId:a.r.assignmentId,status:'completed',outcome:'Done',artifactIds:[]})
+            expect(f.store.native.getAgentProfile('test',f.room.id,a.member.id)?.archivedAt).toBeNull()
+            const pending=f.store.postHumanMessage('test',f.room.id,1,{commandId:crypto.randomUUID(),text:'@reusable-task queued',recipientIds:[a.member.id]}).deliveries[0]!
+            f.db.prepare("UPDATE room_deliveries SET state='sending' WHERE id=?").run(pending.id)
+            const input={commandId:crypto.randomUUID(),assignmentId:a.r.assignmentId,outcome:'Accepted'}
+            expect(()=>f.store.finishNativeTaskClose(manager.issue.token,input)).toThrow('still being delivered')
+            expect(f.db.prepare('SELECT status FROM room_assignments WHERE id=?').get(a.r.assignmentId)).toEqual({status:'reported'})
+            expect(f.db.prepare('SELECT 1 FROM room_events WHERE command_id=?').get(input.commandId)).toBeNull()
+            f.db.prepare("UPDATE room_deliveries SET state='pending' WHERE id=?").run(pending.id)
+            expect(f.store.finishNativeTaskClose(manager.issue.token,input)).toEqual({state:'closed',pendingMembers:[]})
+            const at=f.store.native.getAgentProfile('test',f.room.id,a.member.id)!.archivedAt!
+            f.store.native.restoreArchivedAgent('test',f.room.id,1,a.member.id,crypto.randomUUID(),0,at)
+            expect(f.store.finishNativeTaskClose(manager.issue.token,input).state).toBe('closed')
+            expect(f.store.native.getAgentProfile('test',f.room.id,a.member.id)?.archivedAt).toBeNull()
+            expect(()=>f.store.completeWorkerAssignment(a.issue.token,{commandId:crypto.randomUUID(),assignmentId:a.r.assignmentId,status:'completed',outcome:'Again',artifactIds:[]})).toThrow('closed')
+            expect(()=>f.store.native.archiveTaskAgent('test',f.room.id,1,manager.member.id,crypto.randomUUID(),0)).toThrow('task Agent')
+            expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+        } finally {f.db.close()}
+    })
+    it('keeps removed identities out of roster but available for historical avatars; resumes a verified stopped Task with unchanged IDs',()=>{
+        const f=fixture(true)
+        try {
+            const a=enrolled(f),commandId=crypto.randomUUID()
+            f.store.native.reserveMemberStop('test',f.room.id,1,a.member.id,{commandId,expectedControlEpoch:0,action:'stop'})
+            f.store.native.beginMemberStop(f.room.id,commandId);f.store.native.finishMemberStop(f.room.id,commandId,'stopped')
+            const resume=f.store.native.reservePermanentResume('test',f.room.id,1,a.member.id,crypto.randomUUID(),1).reservation
+            expect(resume).toMatchObject({lifecycle:'task',memberId:a.member.id,targetControlEpoch:1,resume:{nativeSessionId:a.receipt.nativeSessionKey,providerStoreFingerprint:STORE_FINGERPRINT}})
+            expect(f.store.native.reservePermanentResume('test',f.room.id,1,a.member.id,resume.commandId,1).inserted).toBe(false)
+            f.store.native.markLaunchStarted(f.room.id,resume.commandId)
+            f.store.native.bindTaskSession('test',{...a.receipt,commandId:resume.commandId,launchNonce:resume.launchNonce})
+            const issue=f.store.prepareNativeTaskEnrollment('test',f.room.id,resume.commandId)
+            f.store.activateNativeTaskEnrollment('test',f.room.id,resume.commandId,issue.credentialId,issue.token,issue.hapiSessionId,'runner-1')
+            expect(f.store.getSnapshot('test',f.room.id).members.find(m=>m.id===a.member.id)?.sessionId).toBe(a.receipt.hapiSessionId)
+            f.db.prepare("UPDATE room_members SET state='removed' WHERE id=?").run(a.member.id)
+            const snapshot=f.store.getSnapshot('test',f.room.id)
+            expect(snapshot.members.find(m=>m.id===a.member.id)).toBeUndefined()
+            expect(snapshot.historicalMembers?.find(m=>m.id===a.member.id)).toMatchObject({id:a.member.id,displayName:a.member.displayName,provider:'codex',createdAt:a.member.createdAt})
+            expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+        } finally {f.db.close()}
+    })
+})

@@ -1,0 +1,323 @@
+import { createConfiguration, type ConfigSource } from './configuration'
+import { Store } from './store'
+import { SyncEngine, type SyncEvent } from './sync/syncEngine'
+import { NotificationHub } from './notifications/notificationHub'
+import type { NotificationChannel } from './notifications/notificationTypes'
+import { HappyBot } from './telegram/bot'
+import { startWebServer } from './web/server'
+import { getOrCreateJwtSecret } from './config/jwtSecret'
+import { getOrCreateOwnerId } from './config/ownerId'
+import { createSocketServer } from './socket/server'
+import { SSEManager } from './sse/sseManager'
+import { getOrCreateVapidKeys } from './config/vapidKeys'
+import { PushService } from './push/pushService'
+import { PushNotificationChannel } from './push/pushNotificationChannel'
+import { VisibilityTracker } from './visibility/visibilityTracker'
+import { TunnelManager } from './tunnel'
+import { refreshRejectedRelayAuthKey, resolveRelayAuthKey } from './tunnel/relayAuth'
+import { waitForTunnelTlsReady } from './tunnel/tlsGate'
+import { ServerChanChannel } from './serverchan/channel'
+import type { Server as BunServer } from 'bun'
+import type { WebSocketData } from '@socket.io/bun-engine'
+import { createAccountCenterAuthFromEnvironment } from './auth/accountCenterAuth'
+
+/** Format config source for logging */
+function formatSource(source: ConfigSource | 'generated'): string {
+    switch (source) {
+        case 'env':
+            return 'environment'
+        case 'file':
+            return 'settings.json'
+        case 'default':
+            return 'default'
+        case 'generated':
+            return 'generated'
+    }
+}
+
+type RelayFlagSource = 'default' | '--relay' | '--no-relay'
+
+function resolveRelayFlag(args: string[]): { enabled: boolean; source: RelayFlagSource } {
+    let enabled = false
+    let source: RelayFlagSource = 'default'
+
+    for (const arg of args) {
+        if (arg === '--relay') {
+            enabled = true
+            source = '--relay'
+        } else if (arg === '--no-relay') {
+            enabled = false
+            source = '--no-relay'
+        }
+    }
+
+    return { enabled, source }
+}
+
+function normalizeOrigin(value: string): string {
+    const trimmed = value.trim()
+    if (!trimmed) {
+        return ''
+    }
+    try {
+        return new URL(trimmed).origin
+    } catch {
+        return trimmed
+    }
+}
+
+function normalizeOrigins(origins: string[]): string[] {
+    const normalized = origins
+        .map(normalizeOrigin)
+        .filter(Boolean)
+    if (normalized.includes('*')) {
+        return ['*']
+    }
+    return Array.from(new Set(normalized))
+}
+
+function mergeCorsOrigins(base: string[], extra: string[]): string[] {
+    if (base.includes('*') || extra.includes('*')) {
+        return ['*']
+    }
+    const merged = new Set<string>()
+    for (const origin of base) {
+        merged.add(origin)
+    }
+    for (const origin of extra) {
+        merged.add(origin)
+    }
+    return Array.from(merged)
+}
+
+export interface HubInstance {
+    stop(): Promise<void>
+}
+
+export interface StartHubOptions {
+    args?: string[]
+}
+
+export async function startHub(options: StartHubOptions = {}): Promise<HubInstance> {
+    console.log('HAPI Hub starting...')
+
+    let syncEngine: SyncEngine | null = null
+    let happyBot: HappyBot | null = null
+    let webServer: BunServer<WebSocketData> | null = null
+    let sseManager: SSEManager | null = null
+    let visibilityTracker: VisibilityTracker | null = null
+    let notificationHub: NotificationHub | null = null
+    let tunnelManager: TunnelManager | null = null
+
+    // Load configuration (async - loads from env/file with persistence)
+    const relayApiDomain = process.env.HAPI_RELAY_API || 'relay.hapi.run'
+    const relayFlag = resolveRelayFlag(options.args ?? process.argv)
+    const officialWebUrl = process.env.HAPI_OFFICIAL_WEB_URL || 'https://app.hapi.run'
+    const config = await createConfiguration()
+    const baseCorsOrigins = normalizeOrigins(config.corsOrigins)
+    const relayCorsOrigin = normalizeOrigin(officialWebUrl)
+    const corsOrigins = relayFlag.enabled
+        ? mergeCorsOrigins(baseCorsOrigins, relayCorsOrigin ? [relayCorsOrigin] : [])
+        : baseCorsOrigins
+
+    // Display CLI API token information
+    if (config.cliApiTokenIsNew) {
+        console.log('')
+        console.log('='.repeat(70))
+        console.log('  NEW CLI_API_TOKEN GENERATED')
+        console.log('='.repeat(70))
+        console.log('')
+        console.log('  Token saved; its value is intentionally omitted from logs.')
+        console.log('')
+        console.log(`  Saved to: ${config.settingsFile}`)
+        console.log('')
+        console.log('='.repeat(70))
+        console.log('')
+    } else {
+        console.log(`[Hub] CLI_API_TOKEN: loaded from ${formatSource(config.sources.cliApiToken)}`)
+    }
+
+    // Display other configuration sources
+    console.log(`[Hub] HAPI_LISTEN_HOST: ${config.listenHost} (${formatSource(config.sources.listenHost)})`)
+    console.log(`[Hub] HAPI_LISTEN_PORT: ${config.listenPort} (${formatSource(config.sources.listenPort)})`)
+    console.log(`[Hub] HAPI_PUBLIC_URL: ${config.publicUrl} (${formatSource(config.sources.publicUrl)})`)
+
+    if (!config.telegramEnabled) {
+        console.log('[Hub] Telegram: disabled (no TELEGRAM_BOT_TOKEN)')
+    } else {
+        const tokenSource = formatSource(config.sources.telegramBotToken)
+        console.log(`[Hub] Telegram: enabled (${tokenSource})`)
+        const notificationSource = formatSource(config.sources.telegramNotification)
+        console.log(`[Hub] Telegram notifications: ${config.telegramNotification ? 'enabled' : 'disabled'} (${notificationSource})`)
+    }
+    if (config.serverChanSendKey) {
+        const source = formatSource(config.sources.serverChanSendKey)
+        const notificationSource = formatSource(config.sources.serverChanNotification)
+        const backgroundOnlySource = formatSource(config.sources.serverChanBackgroundOnly)
+        console.log(`[Hub] ServerChan: enabled (${source})`)
+        console.log(`[Hub] ServerChan notifications: ${config.serverChanNotification ? 'enabled' : 'disabled'} (${notificationSource})`)
+        console.log(`[Hub] ServerChan background-only: ${config.serverChanBackgroundOnly ? 'enabled' : 'disabled'} (${backgroundOnlySource})`)
+    } else {
+        console.log('[Hub] ServerChan: disabled (no SERVERCHAN_SENDKEY)')
+    }
+
+    // Display tunnel status
+    if (relayFlag.enabled) {
+        console.log(`[Hub] Tunnel: enabled (${relayFlag.source}), API: ${relayApiDomain}`)
+    } else {
+        console.log(`[Hub] Tunnel: disabled (${relayFlag.source})`)
+    }
+
+    const store = new Store(config.dbPath)
+    const accountAuth = createAccountCenterAuthFromEnvironment(config.dbPath)
+    const jwtSecret = await getOrCreateJwtSecret()
+    const vapidKeys = await getOrCreateVapidKeys(config.dataDir)
+    const vapidSubject = process.env.VAPID_SUBJECT ?? 'mailto:admin@hapi.run'
+    const pushService = new PushService(vapidKeys, vapidSubject, store)
+
+    visibilityTracker = new VisibilityTracker()
+    sseManager = new SSEManager(30_000, visibilityTracker)
+
+    const socketServer = createSocketServer({
+        store,
+        jwtSecret,
+        accountAuth,
+        corsOrigins,
+        getSession: (sessionId) => {
+            if (syncEngine) {
+                return syncEngine.getSession(sessionId) ?? null
+            }
+            return store.sessions.getSession(sessionId)
+        },
+        onWebappEvent: (event: SyncEvent) => syncEngine?.handleRealtimeEvent(event),
+        onSessionAlive: (payload) => syncEngine?.handleSessionAlive(payload),
+        onSessionReady: (payload) => syncEngine?.handleSessionReady(payload),
+        onSessionEnd: (payload) => syncEngine?.handleSessionEnd(payload),
+        onMachineAlive: (payload) => syncEngine?.handleMachineAlive(payload),
+        onBackgroundTaskDelta: (sessionId, delta) => syncEngine?.handleBackgroundTaskDelta(sessionId, delta),
+        onSessionActivity: (sessionId, updatedAt) => syncEngine?.recordSessionActivity(sessionId, updatedAt),
+        onAgentProgress: (sessionId, at) => syncEngine?.recordAgentProgress(sessionId, at),
+        onSweepImmediateQueued: (sessionId, now) => syncEngine?.sweepImmediateQueuedOnSessionEnd(sessionId, now),
+        onMessagesConsumed: (sessionId) => syncEngine?.clearQueuedThinkingGrace(sessionId)
+    })
+
+    syncEngine = new SyncEngine(store, socketServer.io, socketServer.rpcRegistry, sseManager)
+    // Accountable principal for A2A work-graph notify ingest (P3).
+    syncEngine.setHubOwnerUserId(await getOrCreateOwnerId())
+
+    const notificationChannels: NotificationChannel[] = []
+
+    notificationChannels.push(
+        new PushNotificationChannel(
+            pushService,
+            sseManager,
+            visibilityTracker,
+            config.publicUrl
+        )
+    )
+
+    if (config.serverChanSendKey && config.serverChanNotification) {
+        notificationChannels.push(new ServerChanChannel(
+            config.serverChanSendKey,
+            config.publicUrl,
+            visibilityTracker,
+            config.serverChanBackgroundOnly
+        ))
+    }
+
+    // Initialize Telegram bot (optional)
+    if (config.telegramEnabled && config.telegramBotToken) {
+        happyBot = new HappyBot({
+            syncEngine,
+            botToken: config.telegramBotToken,
+            publicUrl: config.publicUrl,
+            store
+        })
+        // Only add to notification channels if notifications are enabled
+        if (config.telegramNotification) {
+            notificationChannels.push(happyBot)
+        }
+    }
+
+    notificationHub = new NotificationHub(syncEngine, notificationChannels)
+
+    // Start HTTP service first (before tunnel, so tunnel has something to forward to)
+    webServer = await startWebServer({
+        getSyncEngine: () => syncEngine,
+        getSseManager: () => sseManager,
+        getVisibilityTracker: () => visibilityTracker,
+        jwtSecret,
+        store,
+        accountAuth,
+        vapidPublicKey: vapidKeys.publicKey,
+        socketEngine: socketServer.engine,
+        corsOrigins,
+        relayMode: relayFlag.enabled,
+        officialWebUrl
+    })
+
+    // Start the bot if configured
+    if (happyBot) {
+        await happyBot.start()
+    }
+
+    console.log('')
+    console.log('[Web] Hub listening on :' + config.listenPort)
+    console.log('[Web] Local:  http://localhost:' + config.listenPort)
+
+    // Initialize tunnel AFTER web service is ready
+    let tunnelUrl: string | null = null
+    if (relayFlag.enabled) {
+        try {
+            tunnelManager = new TunnelManager({
+                localPort: config.listenPort,
+                enabled: true,
+                apiDomain: relayApiDomain,
+                authKey: await resolveRelayAuthKey(relayApiDomain, config.settingsFile),
+                refreshAuthKey: rejectedKey => refreshRejectedRelayAuthKey(
+                    relayApiDomain,
+                    config.settingsFile,
+                    rejectedKey
+                ),
+                useRelay: process.env.HAPI_RELAY_FORCE_TCP === 'true' || process.env.HAPI_RELAY_FORCE_TCP === '1'
+            })
+            tunnelUrl = await tunnelManager.start()
+        } catch (error) {
+            console.error('[Tunnel] Failed to start:', error instanceof Error ? error.message : error)
+            console.log('[Tunnel] Hub continuing without tunnel. Restart without --relay to disable.')
+        }
+    }
+
+    if (tunnelUrl && tunnelManager) {
+        const manager = tunnelManager
+        const announceTunnelAccess = async () => {
+            const tlsReady = await waitForTunnelTlsReady(tunnelUrl, manager)
+            if (!tlsReady) {
+                console.log('[Tunnel] Tunnel stopped before TLS was ready.')
+                return
+            }
+
+            console.log('[Web] Public: ' + tunnelUrl)
+
+            // Never print a CLI bearer credential, including inside a URL or QR
+            // code. Launchd captures stdout in hub.log; pairing must happen
+            // through an authenticated UI instead of a startup log.
+            console.log('[Web] Open the public URL and sign in to pair clients.')
+        }
+
+        void announceTunnelAccess()
+    }
+    console.log('')
+    console.log('HAPI Hub is ready!')
+
+    return {
+        stop: async () => {
+            await tunnelManager?.stop()
+            await happyBot?.stop()
+            notificationHub?.stop()
+            syncEngine?.stop()
+            sseManager?.stop()
+            webServer?.stop()
+        }
+    }
+}

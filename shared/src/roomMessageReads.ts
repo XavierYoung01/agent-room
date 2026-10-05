@@ -1,0 +1,14 @@
+import type { RoomEvent } from './rooms'
+
+export type RoomMessageReader = {
+    eventId: string; memberId: string; displayName: string; provider: string;
+    kind: 'manager' | 'worker' | 'human'; readAt: number; source: 'native-input' | 'mcp-result' | 'owner-read'
+}
+export function isRoomConversationMessage(event: Pick<RoomEvent, 'kind' | 'payload'>): boolean {
+    return event.kind === 'message' || event.kind === 'reminder_received'
+}
+export function isRoomSystemNotice(event: Pick<RoomEvent, 'kind' | 'payload'>): boolean {
+    return ['room_created', 'room_deleted', 'room_restored', 'room_renamed', 'member_added',
+        'member_removed', 'member_renamed', 'member_controlled', 'arrangement_amended'].includes(event.kind)
+        || (event.payload.provider === 'room-supervision' && ['created', 'cancelled'].includes(String(event.payload.action)))
+}

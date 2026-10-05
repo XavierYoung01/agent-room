@@ -1,0 +1,66 @@
+import { describe, expect, it, vi } from 'vitest'
+import { PushableAsyncIterable } from '@/utils/PushableAsyncIterable'
+import { AbortError, type SDKMessage } from './types'
+
+const control = vi.hoisted(() => ({ query: vi.fn() }))
+vi.mock('@anthropic-ai/claude-agent-sdk', () => ({ query: control.query }))
+import { nativeRoomQuery } from './nativeRoomQuery'
+
+describe('native Claude context control', () => {
+    it.each([true, false])('maps official SDK cancellation only when the owner signal was aborted (%s)', async ownerAborted => {
+        const incoming = new PushableAsyncIterable<SDKMessage>()
+        control.query.mockReturnValue(Object.assign(incoming, { getContextUsage: vi.fn().mockRejectedValue(Error('unsupported')), close: () => incoming.end() }))
+        const controller = new AbortController()
+        const stream = nativeRoomQuery({ prompt: new PushableAsyncIterable<SDKMessage>(), options: { cwd: '/tmp', abort: controller.signal } }, 'native', Promise.resolve('native'))
+        expect((await stream.next()).value).toMatchObject({ subtype: 'room_session_ready' })
+        if (ownerAborted) controller.abort()
+        const sdkError = Object.assign(new Error('official SDK interrupted'), { name: 'AbortError' })
+        incoming.setError(sdkError)
+        if (ownerAborted) await expect(stream.next()).rejects.toBeInstanceOf(AbortError)
+        else await expect(stream.next()).rejects.toBe(sdkError)
+    })
+    it('publishes metadata while the consumer is still waiting for its first prompt', async () => {
+        const incoming = new PushableAsyncIterable<SDKMessage>()
+        const getContextUsage = vi.fn().mockResolvedValue({totalTokens:1200,rawMaxTokens:200000})
+        control.query.mockReturnValue(Object.assign(incoming, {getContextUsage,close:()=>incoming.end()}))
+        const input = new PushableAsyncIterable<SDKMessage>(), onContext = vi.fn()
+        const stream = nativeRoomQuery({prompt:input,options:{cwd:'/tmp'}},'native',Promise.resolve('native'),onContext)
+        try {
+            // Deliberately do not consume output/room_session_ready or push a prompt.
+            await vi.waitFor(()=>expect(onContext).toHaveBeenCalledOnce())
+            expect(getContextUsage).toHaveBeenCalledWith({detail:'summary'})
+            expect(onContext.mock.calls[0][0]).toMatchObject({type:'system',subtype:'room_context_usage',session_id:'native',context_usage:{totalTokens:1200,rawMaxTokens:200000}})
+        } finally { input.end(); await stream.return?.() }
+    })
+    it('leaves context unknown when the provider rejects summary, without blocking identity', async () => {
+        const incoming = new PushableAsyncIterable<SDKMessage>()
+        const getContextUsage = vi.fn().mockRejectedValue(new Error('unsupported control'))
+        control.query.mockReturnValue(Object.assign(incoming, {getContextUsage,close:()=>incoming.end()}))
+        const input = new PushableAsyncIterable<SDKMessage>(), onContext = vi.fn()
+        const stream = nativeRoomQuery({prompt:input,options:{cwd:'/tmp'}},'native',Promise.resolve('native'),onContext)
+        try {
+            expect((await stream.next()).value).toMatchObject({subtype:'room_session_ready',session_id:'native'})
+            await vi.waitFor(()=>expect(getContextUsage).toHaveBeenCalledOnce())
+            await Promise.resolve()
+            expect(onContext).not.toHaveBeenCalled()
+        } finally { input.end(); await stream.return?.() }
+    })
+})
+
+it.each([undefined,'same-native-session'])('injects Room rules in the system instruction slot on create/resume (%s)',async resume=>{
+    const incoming=new PushableAsyncIterable<SDKMessage>()
+    control.query.mockReturnValue(Object.assign(incoming,{getContextUsage:vi.fn().mockRejectedValue(Error('unsupported')),close:()=>incoming.end()}))
+    const stream=nativeRoomQuery({prompt:new PushableAsyncIterable<SDKMessage>(),options:{cwd:'/tmp',resume,appendSystemPrompt:'User instruction'}},'same-native-session',Promise.resolve('same-native-session'))
+    try{await stream.next();const options=control.query.mock.calls.at(-1)![0].options;expect(options.systemPrompt.append).toContain('User instruction');expect(options.systemPrompt.append).toContain('<agent_room_protocol version="2">');expect(options.systemPrompt.snapshot).toBe(false);expect(options.resume).toBe(resume)}finally{await stream.return?.()}
+})
+
+it.each(['default','auto','bypassPermissions'] as const)('enables SDK Bypass capability without replacing selected mode (%s)',async permissionMode=>{
+    const incoming=new PushableAsyncIterable<SDKMessage>()
+    control.query.mockReturnValue(Object.assign(incoming,{getContextUsage:vi.fn().mockRejectedValue(Error('unsupported')),close:()=>incoming.end()}))
+    const canCallTool=vi.fn()
+    const stream=nativeRoomQuery({prompt:new PushableAsyncIterable<SDKMessage>(),options:{cwd:'/tmp',permissionMode,canCallTool}},'native',Promise.resolve('native'))
+    try {
+        await stream.next()
+        expect(control.query.mock.calls.at(-1)![0].options).toMatchObject({permissionMode,allowDangerouslySkipPermissions:true,canUseTool:canCallTool})
+    } finally {await stream.return?.()}
+})

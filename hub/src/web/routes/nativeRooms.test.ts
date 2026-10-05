@@ -1,0 +1,371 @@
+import { hostname } from 'node:os'
+import { mkdtempSync, mkdirSync, symlinkSync, rmSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, it, expect } from 'bun:test'
+import { Hono } from 'hono'
+import { Database } from 'bun:sqlite'
+import { RoomStore } from '../../rooms/store'
+import type { Store } from '../../store'
+import type { SyncEngine } from '../../sync/syncEngine'
+import type { WebAppEnv } from '../middleware/auth'
+import { createNativeRoomsRoutes } from './nativeRooms'
+
+function fixture(directory='/tmp') {
+    const db = new Database(':memory:')
+    db.exec(`PRAGMA foreign_keys=ON;
+        CREATE TABLE sessions(id TEXT PRIMARY KEY,namespace TEXT,machine_id TEXT,metadata TEXT);
+        CREATE TABLE machines(id TEXT PRIMARY KEY,namespace TEXT,active INTEGER);
+        INSERT INTO machines VALUES ('machine','test',1);`)
+    const rooms = new RoomStore(db)
+    const room = rooms.createRoom('test',1,{commandId:crypto.randomUUID(),name:'Native',directory,arrangement:''}).snapshot.room
+    let launches=0,stops=0
+    let stopOutcome: 'stopped'|'unknown' = 'stopped'
+    const inspections: Array<{operationId:string;hapiSessionId:string;inspectOnly?:true}> = []
+    const configRequests:Array<{sessionId:string;config:unknown}>=[]
+    const pageRequests:Array<{sessionId:string;options:unknown}>=[]
+    const fileRequests:Array<{sessionId:string;path:string}>=[]
+    const savedRequests:Array<{workspace:string}>=[]
+    let nativeSession: { active: boolean; thinking: boolean; thinkingAt: number; activeTurnStartedAt?:number|null; id: string; metadata?:{path:string;flavor?:string;capabilities?:{concurrentClients:boolean}} } | null = null
+    let abortError: Error | null = null
+    let aborts = 0
+    let onInspect = () => {}
+    let defaultReported = true
+    const engine = {
+        getOnlineMachinesByNamespace: (namespace:string) => namespace==='test'?[{id:'machine',namespace:'test',active:true,metadata:{host:hostname(),capabilities:['launch-native-room-task']}}]:[],
+        getMachine: (id:string) => id==='machine' ? { id,active:true,namespace:'test',metadata:{capabilities:['launch-native-room-task']} } : {id,active:true,namespace:'other'},
+        getSessionByNamespace: () => nativeSession,
+        nativeSessionRoomOwner: (sessionId:string,namespace:string) => rooms.nativeSessionRoomOwner(namespace,sessionId),
+        applySessionConfig: async(sessionId:string,config:unknown) => {configRequests.push({sessionId,config})},
+        getMessagesPage: (sessionId:string,options:unknown) => {
+            pageRequests.push({sessionId,options})
+            return {messages:[],hasMore:false,epoch:0}
+        },
+        readSessionFile: async(sessionId:string,path:string) => {
+            fileRequests.push({sessionId,path})
+            return {success:true,content:btoa('hello')}
+        },
+        listCodexModelsForSession: async () => ({success:true,models:[{id:'codex-model',isDefault:defaultReported}]}),
+        readGeneratedImage: async () => ({success:true,content:btoa('media'),mimeType:'image/png',fileName:'image.png'}),
+        inspectNativeRoomEnrollment: async () => { onInspect(); return {} },
+        abortSession: async () => { aborts++; if (abortError) throw abortError },
+        launchNativeRoomTask: async () => { launches++; throw Error('lost launch response') },
+        stopNativeRoomSession: async (request:{operationId:string;hapiSessionId:string;inspectOnly?:true}) => { if(request.inspectOnly)inspections.push(request);else stops++;return {operationId:request.operationId,hapiSessionId:request.hapiSessionId,state:stopOutcome} },
+        listNativeRoomSessions: async (request:{workspace:string}) => {savedRequests.push(request);return {sessions:[],nextOffset:null}},
+        listMachineDirectory: async () => ({success:true,entries:[{name:'project',type:'directory'},{name:'private.txt',type:'file'}]})
+    } as unknown as SyncEngine
+    const app = new Hono<WebAppEnv>()
+    app.use('*',async(c,next) => { c.set('namespace',c.req.header('ns') || 'test'); c.set('userId',Number(c.req.header('uid') || 1)); await next() })
+    app.route('/',createNativeRoomsRoutes({rooms} as Store,()=>engine))
+    const input = { commandId:crypto.randomUUID(),role:'worker',displayName:'Worker',provider:'codex',workspace:'/private/tmp',machineId:'machine' }
+    return {db,rooms,room,app,input,pageRequests,fileRequests,configRequests,savedRequests,launches:()=>launches,stops:()=>stops,
+        setNativeSession: (value: typeof nativeSession) => { nativeSession = value },
+        setDefaultReported:(value:boolean)=>{defaultReported=value},
+        inspections,setStopOutcome:(value:'stopped'|'unknown')=>{stopOutcome=value},
+        aborts:()=>aborts, onInspect:(callback:()=>void)=>{onInspect=callback},
+        setAbortError: (value: Error|null) => { abortError = value }}
+}
+
+describe('native Room owner API',()=> {
+    it('reads only the exact native member conversation through Room-scoped pagination',async()=>{
+        const f=fixture()
+        try {
+            const reservation=f.rooms.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'worker',displayName:'Reader',provider:'codex',workspace:'/tmp',machineId:'machine',contextPolicy:{mode:'off'}}).reservation
+            f.rooms.native.markLaunchStarted(f.room.id,reservation.commandId)
+            const receipt={roomId:f.room.id,commandId:reservation.commandId,memberId:reservation.memberId,launchNonce:reservation.launchNonce,provider:'codex' as const,nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:'a'.repeat(64),hapiSessionId:'read-hapi',machineId:'machine',runnerGeneration:'runner-1'}
+            f.db.prepare('INSERT INTO sessions(id,namespace,machine_id,metadata) VALUES (?,?,?,?)').run(receipt.hapiSessionId,'test','machine',JSON.stringify({startedBy:'runner',machineId:'machine',codexSessionId:receipt.nativeSessionKey,codexStoreFingerprint:receipt.providerStoreFingerprint,capabilities:{concurrentClients:true}}))
+            f.rooms.native.bindTaskSession('test',receipt)
+            const issue=f.rooms.prepareNativeTaskEnrollment('test',f.room.id,reservation.commandId)
+            const member=f.rooms.activateNativeTaskEnrollment('test',f.room.id,reservation.commandId,issue.credentialId,issue.token,issue.hapiSessionId,'runner-1')
+            f.setNativeSession({id:receipt.hapiSessionId,active:true,thinking:false,thinkingAt:0,metadata:{path:'/tmp',flavor:'codex',capabilities:{concurrentClients:true}}})
+            const path=`/rooms/${f.room.id}/native/agents/${member.id}`
+            expect((await f.app.request(path+'/session')).status).toBe(200)
+            const page=await f.app.request(path+'/messages?limit=25&beforeAt=100&beforeSeq=2')
+            expect(page.status).toBe(200)
+            expect(f.pageRequests).toEqual([{sessionId:receipt.hapiSessionId,options:{limit:25,before:{at:100,seq:2},after:null,until:null,epoch:null}}])
+            expect((await f.app.request(path+'/messages?limit=201')).status).toBe(400)
+            const file=await f.app.request(path+'/file?path=docs%2Fguide.md')
+            expect(file.status).toBe(200)
+            expect(await file.json()).toMatchObject({success:true,content:btoa('hello')})
+            expect((await f.app.request(path+'/codex-models')).status).toBe(200)
+            const media=await f.app.request(path+'/generated-images/image-1')
+            expect(media.status).toBe(200)
+            expect(await media.text()).toBe('media')
+            expect(media.headers.get('etag')).toBe('"image-1"')
+            expect((await f.app.request(path+'/generated-images/image-1',{headers:{'if-none-match':'W/"image-1"'}})).status).toBe(304)
+            expect((await f.app.request(path+'/generated-images/image-1',{headers:{uid:'2','if-none-match':'*'}})).status).toBe(403)
+            expect((await f.app.request(path+'/generated-images/image-1',{headers:{ns:'other','if-none-match':'*'}})).status).toBe(404)
+            expect(f.fileRequests).toEqual([{sessionId:receipt.hapiSessionId,path:'docs/guide.md'}])
+            expect((await f.app.request(path+'/file?path=')).status).toBe(400)
+            expect((await f.app.request(path+'/file?path=secret',{headers:{uid:'2'}})).status).toBe(403)
+            expect((await f.app.request(path+'/session',{headers:{uid:'2'}})).status).toBe(403)
+            expect((await f.app.request(path+'/messages',{headers:{ns:'other'}})).status).toBe(404)
+            expect((await f.app.request(`/rooms/${f.room.id}/native/agents/${crypto.randomUUID()}/session`)).status).toBe(404)
+            const other=f.rooms.createRoom('test',1,{commandId:crypto.randomUUID(),name:'Other',directory:'/tmp',arrangement:''}).snapshot.room
+            expect((await f.app.request(`/rooms/${other.id}/native/agents/${member.id}/messages`)).status).toBe(404)
+            const configure=(value:unknown,headers:Record<string,string>={})=>f.app.request(path+'/config',{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(value)})
+            const config={expectedControlEpoch:member.controlEpoch,permissionMode:'yolo'}
+            expect((await configure(config,{uid:'2'})).status).toBe(403)
+            expect((await configure(config,{ns:'other'})).status).toBe(404)
+            expect((await configure({...config,expectedControlEpoch:member.controlEpoch+1})).status).toBe(409)
+            expect((await configure({...config,permissionMode:'auto'})).status).toBe(409)
+            expect((await configure({...config,unknown:true})).status).toBe(422)
+            expect((await configure(config)).status).toBe(200)
+            expect(f.configRequests).toEqual([{sessionId:receipt.hapiSessionId,config:{permissionMode:'yolo'}}])
+            expect((await configure({...config,permissionMode:'yolo',model:null,modelReasoningEffort:'high'})).status).toBe(200)
+            expect(f.configRequests[1]).toEqual({sessionId:receipt.hapiSessionId,config:{permissionMode:'yolo',model:'codex-model',modelReasoningEffort:'high'}})
+            expect((await configure({...config,permissionMode:'safe-yolo'})).status).toBe(409)
+            f.setDefaultReported(false)
+            expect((await configure({...config,model:null})).status).toBe(409)
+            expect(f.configRequests).toHaveLength(2)
+            f.setDefaultReported(true)
+            f.setNativeSession({id:receipt.hapiSessionId,active:false,thinking:false,thinkingAt:0})
+            expect((await configure(config)).status).toBe(409)
+            expect(f.configRequests).toHaveLength(2)
+            const manager=f.rooms.getSnapshot('test',f.room.id).members.find(item=>item.kind==='manager')!
+            f.db.prepare('UPDATE room_members SET session_id=NULL WHERE id=?').run(member.id)
+            f.db.prepare("UPDATE room_members SET execution_backend='native-hapi',session_id=? WHERE id=?").run(receipt.hapiSessionId,manager.id)
+            expect((await f.app.request(`/rooms/${f.room.id}/native/agents/${manager.id}/messages`)).status).toBe(404)
+            expect((await f.app.request(path+'/generated-images/image-1',{headers:{'if-none-match':'*'}})).status).toBe(404)
+            expect(f.pageRequests).toHaveLength(1)
+        }finally{f.db.close()}
+    })
+    it('does not report a native abort as requested when the CLI rejects the exact turn', async () => {
+        const f=fixture()
+        try {
+            const r=f.rooms.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'worker',displayName:'Interrupt',provider:'codex',workspace:'/tmp',machineId:'machine',contextPolicy:{mode:'off'}}).reservation
+            f.rooms.native.markLaunchStarted(f.room.id,r.commandId)
+            const receipt={roomId:f.room.id,commandId:r.commandId,memberId:r.memberId,launchNonce:r.launchNonce,provider:'codex' as const,nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:'a'.repeat(64),hapiSessionId:'abort-hapi',machineId:'machine',runnerGeneration:'runner-1'}
+            f.db.prepare('INSERT INTO sessions(id,namespace,machine_id,metadata) VALUES (?,?,?,?)').run(receipt.hapiSessionId,'test','machine',JSON.stringify({startedBy:'runner',machineId:'machine',codexSessionId:receipt.nativeSessionKey,codexStoreFingerprint:receipt.providerStoreFingerprint,capabilities:{concurrentClients:true}}))
+            f.rooms.native.bindTaskSession('test',receipt)
+            const issue=f.rooms.prepareNativeTaskEnrollment('test',f.room.id,r.commandId)
+            const member=f.rooms.activateNativeTaskEnrollment('test',f.room.id,r.commandId,issue.credentialId,issue.token,issue.hapiSessionId,'runner-1')
+            const held=f.rooms.setNativeOwnerControl('test',f.room.id,1,member.id,member.controlEpoch,true)
+            f.setNativeSession({id:receipt.hapiSessionId,active:true,thinking:true,thinkingAt:123,activeTurnStartedAt:100})
+            f.setAbortError(new Error('No active native Codex turn to interrupt'))
+            const response=await f.app.request(`/rooms/${f.room.id}/native/agents/${member.id}/turn/abort`,{
+                method:'POST',headers:{'content-type':'application/json'},
+                body:JSON.stringify({expectedControlEpoch:held.controlEpoch,expectedThinkingAt:123})
+            })
+            expect(response.status).toBe(409)
+            expect(await response.text()).not.toContain('"state":"requested"')
+            const post=(epoch=held.controlEpoch,uid='1',ns='test')=>f.app.request(`/rooms/${f.room.id}/native/agents/${member.id}/turn/abort`,{
+                method:'POST',headers:{'content-type':'application/json',uid,ns},
+                body:JSON.stringify({expectedControlEpoch:epoch,expectedThinkingAt:123})
+            })
+            f.setAbortError(null)
+            f.setNativeSession({id:receipt.hapiSessionId,active:true,thinking:true,thinkingAt:456,activeTurnStartedAt:100})
+            expect((await post()).status).toBe(200)
+            expect(f.aborts()).toBe(2)
+            expect((await post(held.controlEpoch,'2')).status).toBe(403)
+            expect((await post(held.controlEpoch,'1','other')).status).toBe(404)
+            expect((await post(held.controlEpoch+1)).status).toBe(409)
+            f.setNativeSession({id:receipt.hapiSessionId,active:true,thinking:true,thinkingAt:500,activeTurnStartedAt:457})
+            expect((await post()).status).toBe(409)
+            expect(f.aborts()).toBe(2)
+            f.setNativeSession({id:receipt.hapiSessionId,active:true,thinking:true,thinkingAt:456,activeTurnStartedAt:100})
+            f.onInspect(()=>f.setNativeSession({id:receipt.hapiSessionId,active:true,thinking:true,thinkingAt:500,activeTurnStartedAt:457}))
+            expect((await post()).status).toBe(409)
+            expect(f.aborts()).toBe(2)
+            f.setNativeSession({id:receipt.hapiSessionId,active:true,thinking:true,thinkingAt:456,activeTurnStartedAt:100})
+            f.onInspect(()=>{f.rooms.setNativeOwnerControl('test',f.room.id,1,member.id,held.controlEpoch,false)})
+            expect((await post()).status).toBe(409)
+            expect(f.aborts()).toBe(2)
+        } finally { f.db.close() }
+    })
+    it('archives an exact Agent once, exposes archived state, and restores without provider launch',async()=>{
+        const f=fixture()
+        try {
+            const r=f.rooms.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'worker',displayName:'Archivist',provider:'codex',workspace:'/tmp',machineId:'machine',contextPolicy:{mode:'off'}}).reservation
+            f.rooms.native.markLaunchStarted(f.room.id,r.commandId)
+            const receipt={roomId:f.room.id,commandId:r.commandId,memberId:r.memberId,launchNonce:r.launchNonce,provider:'codex' as const,nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:'a'.repeat(64),hapiSessionId:'archive-hapi',machineId:'machine',runnerGeneration:'runner-1'}
+            f.db.prepare('INSERT INTO sessions(id,namespace,machine_id,metadata) VALUES (?,?,?,?)').run(receipt.hapiSessionId,'test','machine',JSON.stringify({startedBy:'runner',machineId:'machine',codexSessionId:receipt.nativeSessionKey,codexStoreFingerprint:receipt.providerStoreFingerprint,capabilities:{concurrentClients:true}}))
+            f.rooms.native.bindTaskSession('test',receipt)
+            const issue=f.rooms.prepareNativeTaskEnrollment('test',f.room.id,r.commandId)
+            const member=f.rooms.activateNativeTaskEnrollment('test',f.room.id,r.commandId,issue.credentialId,issue.token,issue.hapiSessionId,'runner-1')
+            const root=`/rooms/${f.room.id}/native/agents/${member.id}`
+            const commandId=crypto.randomUUID(),body={commandId,expectedControlEpoch:member.controlEpoch,action:'archive'}
+            const post=(url:string,value:unknown,uid='1')=>f.app.request(url,{method:'POST',headers:{uid,'content-type':'application/json'},body:JSON.stringify(value)})
+            expect((await post(root+'/stop',body,'2')).status).toBe(403)
+            expect((await post(root+'/stop',body)).status).toBe(200)
+            expect((await post(root+'/stop',body)).status).toBe(200)
+            expect(f.stops()).toBe(1)
+            const state=await (await f.app.request(`/rooms/${f.room.id}/native/state`)).json() as {members:Array<{id:string;profile:{archivedAt:number|null}}>} 
+            expect(state.members.find(m=>m.id===member.id)?.profile.archivedAt).toBeNumber()
+            const epoch=member.controlEpoch+1
+            process.env.AGENT_ROOM_NATIVE_FALLBACK='1'
+            try {
+                expect((await f.app.request(`/rooms/${f.room.id}/native/state`)).status).toBe(200)
+                expect((await post(root+'/restore',{commandId:crypto.randomUUID(),expectedControlEpoch:epoch,expectedArchivedAt:f.rooms.native.getAgentProfile('test',f.room.id,member.id)!.archivedAt})).status).toBe(503)
+                expect(f.rooms.native.getAgentProfile('test',f.room.id,member.id)?.archivedAt).toBeNumber()
+            }finally{delete process.env.AGENT_ROOM_NATIVE_FALLBACK}
+            expect((await post(root+'/resume',{commandId:crypto.randomUUID(),expectedControlEpoch:epoch})).status).toBe(409)
+            expect((await post(root+'/restore',{commandId:crypto.randomUUID(),expectedControlEpoch:epoch,expectedArchivedAt:f.rooms.native.getAgentProfile('test',f.room.id,member.id)!.archivedAt})).status).toBe(200)
+            expect(f.stops()).toBe(1)
+            expect(f.launches()).toBe(0)
+        }finally{f.db.close()}
+    })
+    it('inspects an uncertain original stop without replay, then settles the same member once',async()=>{
+        const f=fixture()
+        try {
+            const r=f.rooms.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'worker',displayName:'Check',provider:'codex',workspace:'/tmp',machineId:'machine',contextPolicy:{mode:'off'}}).reservation
+            f.rooms.native.markLaunchStarted(f.room.id,r.commandId)
+            const receipt={roomId:f.room.id,commandId:r.commandId,memberId:r.memberId,launchNonce:r.launchNonce,provider:'codex' as const,nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:'a'.repeat(64),hapiSessionId:'check-hapi',machineId:'machine',runnerGeneration:'runner-1'}
+            f.db.prepare('INSERT INTO sessions(id,namespace,machine_id,metadata) VALUES (?,?,?,?)').run(receipt.hapiSessionId,'test','machine',JSON.stringify({startedBy:'runner',machineId:'machine',codexSessionId:receipt.nativeSessionKey,codexStoreFingerprint:receipt.providerStoreFingerprint,capabilities:{concurrentClients:true}}))
+            f.rooms.native.bindTaskSession('test',receipt)
+            const issue=f.rooms.prepareNativeTaskEnrollment('test',f.room.id,r.commandId)
+            const member=f.rooms.activateNativeTaskEnrollment('test',f.room.id,r.commandId,issue.credentialId,issue.token,issue.hapiSessionId,'runner-1')
+            const root=`/rooms/${f.room.id}/native/agents/${member.id}`,input={commandId:crypto.randomUUID(),expectedControlEpoch:member.controlEpoch}
+            const post=(path:string,body:unknown,headers={})=>f.app.request(path,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(body)})
+            f.setStopOutcome('unknown')
+            expect((await post(root+'/stop',{...input,action:'stop'})).status).toBe(202)
+            expect(f.stops()).toBe(1)
+            expect((await post(root+'/stop/inspect',input,{uid:'2'})).status).toBe(403)
+            expect((await post(root+'/stop/inspect',input,{ns:'other'})).status).toBe(404)
+            expect((await post(root+'/stop/inspect',{...input,expectedControlEpoch:1})).status).toBe(409)
+            expect((await post(root+'/stop/inspect',{...input,commandId:crypto.randomUUID()})).status).toBe(404)
+            expect(f.inspections).toHaveLength(0)
+            const retry = await post(root+'/stop', { ...input, commandId:crypto.randomUUID(), action:'archive' })
+            expect(retry.status).toBe(202)
+            expect(await retry.json()).toMatchObject({operationId:input.commandId, action:'stop', state:'unknown'})
+            expect(f.stops()).toBe(1)
+            expect(f.inspections.pop()).toMatchObject({operationId:input.commandId, inspectOnly:true})
+            expect((await post(root+'/stop',{...input,action:'archive'})).status).toBe(409)
+            expect(await (await post(root+'/stop/inspect',input)).json()).toMatchObject({state:'unknown'})
+            expect(f.inspections).toHaveLength(1)
+            expect(f.inspections[0]).toMatchObject({operationId:input.commandId,hapiSessionId:receipt.hapiSessionId,inspectOnly:true})
+            expect((await post(root+'/resume',{commandId:crypto.randomUUID(),expectedControlEpoch:0})).status).toBe(409)
+            f.setStopOutcome('stopped')
+            expect(await (await post(root+'/stop/inspect',input)).json()).toMatchObject({state:'stopped'})
+            expect(await (await post(root+'/stop/inspect',input)).json()).toMatchObject({state:'stopped'})
+            expect(f.inspections).toHaveLength(2)
+            expect(f.stops()).toBe(1)
+            expect(f.rooms.getSnapshot('test',f.room.id).members.find(m=>m.id===member.id)).toMatchObject({state:'offline',controlEpoch:1})
+            f.db.prepare('UPDATE room_members SET control_epoch=2 WHERE id=?').run(member.id)
+            expect((await post(root+'/stop/inspect',input)).status).toBe(409)
+            expect(f.inspections).toHaveLength(2)
+            expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+        } finally {f.db.close()}
+    })
+    it('blocks cross-room namespace, non-owner and cross-origin before listing or spawning',async()=> {
+        const f=fixture()
+        try {
+            const root=`/rooms/${f.room.id}/native`
+            expect((await f.app.request(root+'/state',{headers:{uid:'2'}})).status).toBe(403)
+            expect((await f.app.request(root+'/state',{headers:{ns:'other'}})).status).toBe(404)
+            expect((await f.app.request(root+'/agents',{method:'POST',headers:{origin:'https://evil.example','content-type':'application/json'},body:JSON.stringify(f.input)})).status).toBe(403)
+            expect((await f.app.request(root+'/saved-sessions',{method:'POST',headers:{uid:'2','content-type':'application/json'},body:'{}'})).status).toBe(403)
+            expect(f.launches()).toBe(0)
+        } finally {f.db.close()}
+    })
+    it('publishes a failed launch as inspectable unknown and never retries the paid launch',async()=> {
+        const f=fixture()
+        try {
+            const request=()=>f.app.request(`/rooms/${f.room.id}/native/agents`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(f.input)})
+            expect((await request()).status).toBe(503)
+            const retry=await request()
+            expect(retry.status).toBe(200)
+            expect(await retry.json()).toMatchObject({reservation:{state:'unknown_attempt'},inspectionRequired:true})
+            expect(f.launches()).toBe(1)
+            const state=await (await f.app.request(`/rooms/${f.room.id}/native/state`)).json() as {launches:Array<{state:string}>}
+            expect(state.launches[0]?.state).toBe('unknown_attempt')
+        } finally {f.db.close()}
+    })
+    it('forbids a second Manager and lets the owner browse outside Manager root',async()=>{
+        const f=fixture()
+        try {
+            const root=`/rooms/${f.room.id}/native`
+            const manager=await f.app.request(root+'/agents',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...f.input,role:'manager'})})
+            expect(manager.status).toBe(409)
+            expect(f.launches()).toBe(0)
+            expect((await f.app.request(root+'/directories?machineId=machine&path=%2Ftmp',{headers:{uid:'2'}})).status).toBe(403)
+            expect((await f.app.request(root+'/directories?machineId=machine&path=%2FUsers')).status).toBe(200)
+            const response=await f.app.request(root+'/directories?machineId=machine&path=%2Ftmp')
+            expect(response.status).toBe(200)
+            expect(await response.json()).toMatchObject({directories:['project']})
+        }finally{f.db.close()}
+    })
+    it('browses independent sibling and canonical symlink directories with owner and namespace checks',async()=>{
+        const privateRoot=mkdtempSync(join(tmpdir(),'room-tree-boundary-'))
+        const root=join(privateRoot,'room'),grandchild=join(root,'child','grandchild'),outside=join(privateRoot,'outside')
+        mkdirSync(grandchild,{recursive:true});mkdirSync(outside);symlinkSync(outside,join(root,'escape'))
+        const f=fixture(root),prefix=`/rooms/${f.room.id}/native/directories?machineId=machine&path=`
+        try {
+            expect((await f.app.request(prefix+encodeURIComponent(grandchild))).status).toBe(200)
+            expect((await f.app.request(prefix+encodeURIComponent(outside))).status).toBe(200)
+            expect((await f.app.request(prefix+encodeURIComponent(join(privateRoot,'missing')))).status).toBe(409)
+            expect((await f.app.request(prefix+encodeURIComponent(join(root,'escape')))).status).toBe(200)
+            expect((await f.app.request(prefix+encodeURIComponent(grandchild),{headers:{uid:'2'}})).status).toBe(403)
+            expect((await f.app.request(prefix+encodeURIComponent(grandchild),{headers:{ns:'other'}})).status).toBe(404)
+            const saved=(workspace:string,headers={})=>f.app.request(`/rooms/${f.room.id}/native/saved-sessions`,{
+                method:'POST',headers:{'content-type':'application/json',...headers},
+                body:JSON.stringify({machineId:'machine',provider:'codex',workspace,offset:0})})
+            expect((await saved(grandchild)).status).toBe(200)
+            expect(f.savedRequests).toHaveLength(1)
+            expect(f.savedRequests[0]!.workspace).toBe(realpathSync(grandchild))
+            expect((await saved(outside)).status).toBe(200)
+            expect((await saved(join(root,'escape'))).status).toBe(200)
+            expect((await saved(grandchild,{uid:'2'})).status).toBe(403)
+            expect((await saved(grandchild,{ns:'other'})).status).toBe(404)
+            expect(f.savedRequests).toHaveLength(3)
+            expect(f.savedRequests[2]!.workspace).toBe(realpathSync(outside))
+            expect((await f.app.request(prefix.replace('machineId=machine','machineId=other')+encodeURIComponent(outside))).status).toBe(409)
+            expect(f.launches()).toBe(0)
+        } finally {f.db.close();rmSync(privateRoot,{recursive:true,force:true})}
+    })
+    it('lets the owner reserve a one-time Agent without Manager delegation and never repeats an uncertain launch',async()=>{
+        const f=fixture()
+        try {
+            const root=`/rooms/${f.room.id}/native/task-agents`
+            const input={commandId:crypto.randomUUID(),displayName:'One task',provider:'codex',workspace:'/tmp',machineId:'machine',objective:'Inspect a private fixture'}
+            const send=(value:unknown)=>f.app.request(root,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(value)})
+            expect((await send(input)).status).toBe(503)
+            expect((await send(input)).status).toBe(200)
+            expect((await send({...input,objective:'Different objective'})).status).toBe(409)
+            expect((await send({...input,commandId:crypto.randomUUID(),workspace:'/does-not-exist-private'})).status).toBe(409)
+            expect(f.launches()).toBe(1)
+            const state=await (await f.app.request(`/rooms/${f.room.id}/native/state`)).json() as {launches:Array<{lifecycle:string;objective:string}>}
+            expect(state.launches[0]).toMatchObject({lifecycle:'task',objective:input.objective})
+        }finally{f.db.close()}
+    })
+})
+
+it('keeps schema11 data readable in fallback and rejects mutation before a paid RPC',async()=>{
+ const f=fixture();const before=f.rooms.getSnapshot('test',f.room.id)
+ process.env.AGENT_ROOM_NATIVE_FALLBACK='1'
+ try{
+  expect((await f.app.request(`/rooms/${f.room.id}/native/state`)).status).toBe(200)
+  expect((await f.app.request(`/rooms/${f.room.id}/native/agents`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(f.input)})).status).toBe(503)
+  expect(f.launches()).toBe(0);expect(f.rooms.getSnapshot('test',f.room.id)).toEqual(before)
+ }finally{delete process.env.AGENT_ROOM_NATIVE_FALLBACK;f.db.close()}
+})
+
+it('archives a running Task without stop RPC, preserves owner chat/control, and rejects stale restore/foreign access',async()=>{
+    const f=fixture()
+    try {
+        const r=f.rooms.native.reserveOwnerTaskAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),displayName:'Task',provider:'codex',workspace:'/tmp',machineId:'machine',objective:'Bounded task'}).reservation
+        f.rooms.native.markLaunchStarted(f.room.id,r.commandId)
+        const receipt={roomId:f.room.id,commandId:r.commandId,memberId:r.memberId,launchNonce:r.launchNonce,provider:'codex' as const,nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:'a'.repeat(64),hapiSessionId:'task-archive-hapi',machineId:'machine',runnerGeneration:'runner-1'}
+        f.db.prepare('INSERT INTO sessions VALUES (?,?,?,?)').run(receipt.hapiSessionId,'test','machine',JSON.stringify({startedBy:'runner',machineId:'machine',codexSessionId:receipt.nativeSessionKey,codexStoreFingerprint:receipt.providerStoreFingerprint,capabilities:{concurrentClients:true}}))
+        f.rooms.native.bindTaskSession('test',receipt)
+        const issue=f.rooms.prepareNativeTaskEnrollment('test',f.room.id,r.commandId)
+        const m=f.rooms.activateNativeTaskEnrollment('test',f.room.id,r.commandId,issue.credentialId,issue.token,issue.hapiSessionId,'runner-1')
+        f.setNativeSession({id:m.sessionId!,active:true,thinking:false,thinkingAt:0})
+        const root=`/rooms/${f.room.id}/native/agents/${m.id}`
+        const post=(suffix:string,data:unknown,headers={})=>f.app.request(root+suffix,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(data)})
+        const data={commandId:crypto.randomUUID(),expectedControlEpoch:0}
+        expect((await post('/archive',data,{uid:'2'})).status).toBe(403)
+        expect((await post('/archive',data,{ns:'other'})).status).toBe(404)
+        expect((await post('/archive',data)).status).toBe(200)
+        expect(f.stops()).toBe(0)
+        expect((await f.app.request(root+'/session')).status).toBe(200)
+        expect((await f.app.request(root+'/messages?limit=1')).status).toBe(200)
+        const at=f.rooms.native.getAgentProfile('test',f.room.id,m.id)!.archivedAt!
+        expect((await post('/restore',{...data,commandId:crypto.randomUUID(),expectedArchivedAt:at+1})).status).toBe(409)
+        expect((await post('/restore',{...data,commandId:crypto.randomUUID(),expectedArchivedAt:at})).status).toBe(200)
+        expect((await post('/archive',{...data,commandId:crypto.randomUUID()})).status).toBe(200)
+        expect((await post('/restore',{...data,commandId:crypto.randomUUID(),expectedArchivedAt:at})).status).toBe(409)
+        expect(f.stops()).toBe(0);expect(f.launches()).toBe(0)
+        expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+    } finally {f.db.close()}
+})

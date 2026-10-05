@@ -1,0 +1,46 @@
+node_modules/
+**/node_modules/
+**/dist/
+**/.vite/
+**/test-results/
+**/playwright-report/
+
+# Credentials and machine-local configuration (commit templates only).
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+settings.local.json
+.DS_Store
+
+# Runtime state, media and private verification evidence.
+**/dist-exe/
+**/coverage/
+**/__pycache__/
+*.pyc
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.log
+*.har
+/data/
+/state/
+/backups/
+/releases/
+/evidence/
+/screenshots/
+/private/
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+!cli/tools/archives/*.tar.gz
+
+# Generated asset imports are recreated by the documented build.
+/hub/src/web/embeddedAssets.generated.ts

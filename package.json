@@ -1,0 +1,34 @@
+{
+    "name": "agent-room",
+    "private": true,
+    "workspaces": [
+        "cli",
+        "shared",
+        "hub",
+        "web"
+    ],
+    "packageManager": "bun@1.4.0",
+    "scripts": {
+        "build": "node scripts/project.mjs build all",
+        "build:web": "node scripts/project.mjs build web",
+        "build:hub": "node scripts/project.mjs build hub",
+        "build:single-exe": "node scripts/project.mjs build exe",
+        "typecheck": "node scripts/project.mjs typecheck all",
+        "typecheck:cli": "node scripts/project.mjs typecheck cli",
+        "typecheck:hub": "node scripts/project.mjs typecheck hub",
+        "typecheck:web": "node scripts/project.mjs typecheck web",
+        "dev:hub": "node scripts/project.mjs dev hub",
+        "dev:web": "node scripts/project.mjs dev web",
+        "test": "node scripts/project.mjs test",
+        "test:cli": "node scripts/project.mjs test cli",
+        "test:hub": "node scripts/project.mjs test hub",
+        "test:web": "node scripts/project.mjs test web",
+        "test:shared": "node scripts/project.mjs test shared"
+    },
+    "devDependencies": {
+        "@playwright/test": "^1.61.0",
+        "playwright": "1.61.0",
+        "react-devtools-core": "^7.0.1",
+        "vite-plugin-pwa": "^1.2.0"
+    }
+}

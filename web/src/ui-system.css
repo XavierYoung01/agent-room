@@ -1,0 +1,189 @@
+/* Agent Room's shared presentation contract. See docs/agent/UI-SYSTEM.md.
+ * Components own appearance; utility classes only own local layout. */
+@theme {
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+}
+
+:root {
+    --ui-brand: #526b78;
+    --ui-text-meta: .75rem;
+    --ui-text-control: .8125rem;
+    --ui-text-body: .875rem;
+    --ui-text-chat: .9375rem;
+    --ui-text-section: 1rem;
+    --ui-text-title: 1.25rem;
+    --ui-control-height: 2.25rem;
+    --ui-radius-control: .5rem;
+    --ui-radius-panel: .75rem;
+    --ui-space-1: .25rem;
+    --ui-space-2: .5rem;
+    --ui-space-3: .75rem;
+    --ui-space-4: 1rem;
+    --ui-space-6: 1.5rem;
+    --ui-outline: var(--app-link);
+    --ui-success: var(--app-badge-success-text);
+    --ui-warning: var(--app-badge-warning-text);
+    --ui-danger: var(--app-badge-error-text);
+    --ui-danger-fill: #dc2626;
+    --ui-surface: var(--app-bg);
+    --ui-surface-raised: var(--app-dialog-bg);
+    --ui-surface-hover: var(--app-subtle-bg);
+    --ui-border: var(--app-border);
+    --ui-panel-shadow: 0 12px 40px rgb(0 0 0 / .15);
+}
+
+@media (any-pointer: coarse) {
+    :root { --ui-control-height: 2.75rem; }
+}
+
+@layer base {
+    body { font-family: var(--font-sans); font-size: var(--ui-text-body); line-height: 1.5; }
+    input, textarea, select, button { font-family: inherit; }
+    input::placeholder, textarea::placeholder { color: var(--app-hint); opacity: .8; }
+}
+
+@layer components {
+    .ui-button, .ui-icon-button, .ui-menu-item {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: var(--ui-space-2);
+        min-height: var(--ui-control-height);
+        padding: .375rem .75rem;
+        border: 1px solid var(--ui-border);
+        border-radius: var(--ui-radius-control);
+        background: var(--ui-surface);
+        color: var(--app-fg);
+        font-size: var(--ui-text-control);
+        font-weight: 500;
+        line-height: 1.4;
+        transition: background-color 120ms, border-color 120ms;
+    }
+    .ui-button:hover, .ui-icon-button:hover, .ui-menu-item:hover { background: var(--ui-surface-hover); }
+    .ui-button:focus-visible, .ui-icon-button:focus-visible, .ui-menu-item:focus-visible,
+    .ui-field:focus-visible, .ui-nav-row:focus-visible {
+        outline: 2px solid var(--ui-outline);
+        outline-offset: 2px;
+    }
+    .ui-button:disabled, .ui-icon-button:disabled, .ui-menu-item:disabled, .ui-field:disabled {
+        opacity: .45;
+        cursor: not-allowed;
+    }
+    .ui-button-primary { background: var(--app-button); border-color: transparent; color: var(--app-button-text); }
+    .ui-button-primary:hover { background: var(--app-button); filter: brightness(.92); }
+    .ui-button-secondary { background: var(--app-secondary-bg); border-color: transparent; }
+    .ui-button-ghost { border-color: transparent; background: transparent; }
+    .ui-button-danger { color: var(--ui-danger); }
+    .ui-button-danger-fill { background: var(--ui-danger-fill); color: white; border-color: transparent; }
+    .ui-button-danger-fill:hover { background: var(--ui-danger-fill); filter: brightness(.92); }
+    .ui-icon-button { width: var(--ui-control-height); padding: 0; flex-shrink: 0; border-color: transparent; background: transparent; }
+    .ui-icon-button > svg { width: 1rem; height: 1rem; }
+    .ui-menu-item { justify-content: flex-start; width: 100%; border-color: transparent; background: transparent; text-align: left; }
+    .ui-action-menu {
+        width: 10rem; max-width: calc(100vw - 1rem); padding: .25rem;
+        border: 1px solid var(--ui-border); border-radius: var(--ui-radius-control);
+        background: var(--ui-surface-raised); color: var(--app-fg); box-shadow: var(--ui-panel-shadow);
+    }
+    .ui-choice-menu { width: var(--radix-popover-trigger-width); max-width: min(20rem, calc(100vw - 2rem)); padding: .25rem; border: 1px solid var(--ui-border); border-radius: var(--ui-radius-control); background: var(--ui-surface-raised); box-shadow: var(--ui-panel-shadow); }
+    .ui-choice-menu .ui-menu-item { white-space: normal; overflow-wrap: anywhere; }
+    .ui-action-menu .ui-menu-item { white-space: normal; overflow-wrap: anywhere; }
+    .ui-field, .ui-form input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+    .ui-form select, .ui-form textarea {
+        display: block;
+        width: 100%;
+        min-width: 0;
+        min-height: var(--ui-control-height);
+        padding: .5rem .75rem;
+        border: 1px solid var(--ui-border);
+        border-radius: var(--ui-radius-control);
+        background-color: var(--ui-surface);
+        color: var(--app-fg);
+        font-size: var(--ui-text-body);
+        line-height: 1.4;
+        font-weight: 400;
+    }
+    .ui-field:hover:not(:disabled) { border-color: var(--app-hint); }
+    .ui-form label { font-size: var(--ui-text-control); font-weight: 500; }
+    .ui-form label > .ui-field { margin-top: var(--ui-space-2); }
+    .ui-form input[type="checkbox"], .ui-form input[type="radio"] {
+        appearance: none; display: inline-grid; place-content: center;
+        width: 1rem; height: 1rem; vertical-align: middle; border: 1px solid var(--app-hint);
+        background: var(--ui-surface); border-radius: .25rem;
+    }
+    .ui-form input[type="radio"] { border-radius: 50%; }
+    .ui-form input[type="checkbox"]:checked, .ui-form input[type="radio"]:checked { background: var(--app-button); border-color: var(--app-button); }
+    .ui-form input[type="checkbox"]::before { content: ""; width: .3rem; height: .55rem; border-right: 2px solid var(--app-button-text); border-bottom: 2px solid var(--app-button-text); transform: translateY(-1px) rotate(45deg) scale(0); }
+    .ui-form input[type="checkbox"]:checked::before { transform: translateY(-1px) rotate(45deg) scale(1); }
+    .ui-form input[type="radio"]::before { content: ""; width: .4rem; height: .4rem; border-radius: 50%; background: var(--app-button-text); transform: scale(0); }
+    .ui-form input[type="radio"]:checked::before { transform: scale(1); }
+    .ui-form input[type="checkbox"]:focus-visible, .ui-form input[type="radio"]:focus-visible { outline: 2px solid var(--ui-outline); outline-offset: 2px;
+    }
+    .ui-dialog {
+        border: 1px solid var(--ui-border);
+        border-radius: var(--ui-radius-panel);
+        background: var(--ui-surface-raised);
+        color: var(--app-fg);
+        box-shadow: var(--ui-panel-shadow);
+        font-size: var(--ui-text-body);
+    }
+    .ui-dialog-title { font-size: var(--ui-text-section); font-weight: 600; line-height: 1.5; }
+    .ui-section-title { font-size: var(--ui-text-control); font-weight: 600; color: var(--app-hint); line-height: 1.5; }
+    .ui-chat-copy { font-size: var(--app-chat-font-size); line-height: var(--app-chat-line-height); }
+    .ui-page-title { font-size: var(--ui-text-title); font-weight: 600; line-height: 1.4; }
+    .ui-panel-header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; min-height: 3rem; padding-bottom: .75rem; }
+    .ui-panel-header h2 { font-size: var(--ui-text-body); font-weight: 600; }
+    .ui-nav-row { min-height: var(--ui-control-height); padding: .5rem .75rem; font-size: var(--ui-text-control); }
+    .ui-agent-card {
+        width: 100%; min-width: 0; padding: .5rem;
+        border: 1px solid var(--ui-border); border-radius: var(--ui-radius-panel);
+        background: var(--ui-surface); box-shadow: none;
+    }
+    .ui-agent-name { font-size: var(--ui-text-body); font-weight: 600; line-height: 1.5; }
+    .ui-agent-state { font-size: var(--ui-text-meta); line-height: 1.5; color: var(--app-hint); }
+    .ui-room-header { min-height: 3.25rem; }
+    .ui-room-brand { font-size: var(--ui-text-meta); font-weight: 600; }
+    .ui-sidebar { background: var(--app-bg); padding: .75rem; }
+    .ui-sidebar-scroll { padding-right: 0; }
+}
+
+/* Prevent iOS focus zoom while keeping the surrounding chrome compact. */
+@media (any-pointer: coarse) {
+    .ui-field, .ui-form input:not([type="checkbox"]):not([type="radio"]), .ui-form select,
+    .ui-form textarea { font-size: max(1rem, var(--ui-text-body)); }
+}
+@media (prefers-reduced-motion: reduce) {
+    .ui-button, .ui-icon-button, .ui-menu-item { transition: none; }
+}
+
+/* Quiet actor surfaces: retain the current theme's background and readable text. */
+.room-message-manager { background: color-mix(in srgb, #526b78 9%, var(--app-bg)); }
+.room-message-agent { background: color-mix(in srgb, #608473 8%, var(--app-bg)); }
+.room-message-supervision, .room-supervision-avatar { background: color-mix(in srgb, #807299 9%, var(--app-bg)); }
+.room-supervision-avatar { color: var(--app-fg); }
+.room-message-system { background: color-mix(in srgb, var(--app-hint) 6%, var(--app-bg)); }
+
+.room-working-avatar { position: relative; display: inline-flex; }
+.room-working-avatar::after { content: ''; position: absolute; inset: -3px; border: 2px solid var(--ui-success); border-radius: 50%; pointer-events: none; animation: room-working-pulse 1.6s ease-in-out infinite; }
+.room-working-dot { animation: room-working-pulse 1.6s ease-in-out infinite; }
+@keyframes room-working-pulse { 0%, 100% { opacity: .55; transform: scale(1); } 50% { opacity: 1; transform: scale(1.18); } }
+@media (prefers-reduced-motion: reduce) { .room-working-avatar::after, .room-working-dot { animation: none; } }
+
+/* One composer appearance for Room, native Agent chat and settings previews. */
+.chat-composer-surface { position: relative; border-radius: 20px; background: var(--app-secondary-bg); }
+.chat-composer-editor-row { display: flex; padding: .75rem 1rem; }
+.chat-composer-editor { min-width: 0; width: 100%; min-height: 1.5rem; max-height: 7.5rem; resize: none; background: transparent; color: var(--app-fg); font-size: max(1rem, var(--app-chat-font-size)); line-height: 1.375; outline: none; }
+.chat-composer-editor::placeholder { color: var(--app-hint); }
+.chat-composer-editor:disabled { cursor: not-allowed; opacity: .5; }
+.chat-composer-toolbar { display: flex; flex-shrink: 0; align-items: center; gap: .25rem; padding: 0 .5rem .5rem; }
+.chat-composer-tool { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; height: 2rem; width: 2rem; border-radius: 9999px; color: color-mix(in srgb, var(--app-fg) 60%, transparent); transition: background-color .15s, color .15s; }
+.chat-composer-tool:hover { background: var(--app-bg); color: var(--app-fg); }
+.chat-composer-send { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; height: 2rem; width: 2rem; border-radius: 9999px; background: var(--app-button); color: var(--app-button-text); }
+.chat-composer-tool:focus-visible, .chat-composer-send:focus-visible { outline: 2px solid var(--app-link); outline-offset: 2px; }
+.chat-composer-tool:disabled, .chat-composer-send:disabled { cursor: not-allowed; opacity: .5; }
+@media (any-pointer: coarse) { .chat-composer-tool, .chat-composer-send { height: 2.75rem; width: 2.75rem; } }
+@media (prefers-reduced-motion: reduce) { .chat-composer-tool { transition: none; } }
+
+.chat-composer-tool svg { width: 1.125rem; height: 1.125rem; }
+.chat-composer-send svg { width: 1rem; height: 1rem; }
+@media (any-pointer: coarse) { .chat-composer-toolbar button { min-height: 2.75rem; min-width: 2.75rem; } }
