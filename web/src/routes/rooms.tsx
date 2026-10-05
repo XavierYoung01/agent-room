@@ -1,4 +1,4 @@
-import { ChatComposerSurface, composerEditorClass, composerToolClass, composerSendClass } from '@/components/ChatInput/ChatComposerSurface'
+import { ChatComposerSurface, composerEditorClass, composerToolClass } from '@/components/ChatInput/ChatComposerSurface'
 import { useRoomText } from '@/lib/room-ui'
 import { useComposerEnterBehavior } from '@/hooks/useComposerEnterBehavior'
 import { RoomComposerToolbar } from './RoomComposerToolbar'
@@ -746,13 +746,13 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
                         }} placeholder={rt("Message Manager or type @ to choose an Agent")} className={composerEditorClass} /></div>
                         <div className="chat-composer-toolbar">
                             <input ref={imagePicker} type="file" accept="image/png,image/jpeg,image/webp" multiple className="sr-only" aria-label={rt("Choose room images")} onChange={e => { if (e.target.files) addFiles(e.target.files) }} />
-                            <RoomComposerToolbar attachment={<button type="button" onClick={() => imagePicker.current?.click()} disabled={attachments.length >= 4} aria-label={rt("Attach images")} title={rt("Attach PNG, JPEG or WebP images")} className={composerToolClass}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-5 w-5" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" d="M20 11.5 11.5 20a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8" /></svg></button>} settings={<RoomComposerControls roomId={props.roomId} recipientIds={deliveryTargets.map(member=>member.id)} owner={Boolean(props.canUpdateProcessing)}/>} voiceMic={<RoomDictationInput key={props.roomId} api={api} roomId={props.roomId} getCurrentText={() => textRef.current} onTextChange={next => { if (currentRoomId.current === props.roomId) { setText(next); setMentionQuery(null); requestAnimationFrame(() => textarea.current?.focus()) } }} />}/>
-                            <div className="relative flex shrink-0 items-center justify-center">
-                                <button type="submit" aria-label={rt("Send message")} title={rt("Send")} disabled={(!text.trim() && !images.length) || mutation.isPending || uploading || attachments.some(item => item.status === 'failed')} className={`${composerSendClass} ml-1 ${mutation.isPending ? 'disabled:cursor-wait' : ''}`}>
-                                    {mutation.isPending ? <Spinner size="md" label={null} className="text-[var(--app-button-text)]" /> : <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" className="h-5 w-5" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5" /><polyline points="5 12 12 5 19 12" /></svg>}
-                                </button>
-                                <span role="status" aria-live="polite" className="sr-only">{mutation.isPending ? rt("Sending message") : ''}</span>
-                            </div>
+                            <RoomComposerToolbar attachment={<button type="button" onClick={() => imagePicker.current?.click()} disabled={attachments.length >= 4} aria-label={rt("Attach images")} title={rt("Attach PNG, JPEG or WebP images")} className={composerToolClass}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-5 w-5" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" d="M20 11.5 11.5 20a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8" /></svg></button>} settings={<RoomComposerControls roomId={props.roomId} recipientIds={deliveryTargets.map(member=>member.id)} owner={Boolean(props.canUpdateProcessing)}/>}/>
+                            <RoomDictationInput key={props.roomId} api={api} roomId={props.roomId}
+                                canSend={Boolean(text.trim() || attachments.length)}
+                                sendDisabled={(!text.trim() && !images.length) || uploading || attachments.some(item => item.status === 'failed')}
+                                isSending={mutation.isPending} onSend={() => composerForm.current?.requestSubmit()}
+                                getCurrentText={() => textRef.current}
+                                onTextChange={next => { if (currentRoomId.current === props.roomId) { setText(next); setMentionQuery(null); requestAnimationFrame(() => textarea.current?.focus()) } }} />
                         </div>
                     </ChatComposerSurface>
                     {uploading ? <p role="status" className="mt-1 text-xs text-[var(--app-hint)]">{rt("Uploading and checking image…")}</p> : null}

@@ -21,7 +21,7 @@ function Preferences() {
 function RoomConsumer() {
     const { composerEnterBehavior } = useComposerEnterBehavior(), rt = useRoomText()
     return <><output>{composerEnterBehavior}</output><h1>{rt('Standing Agents')}</h1>
-        <RoomComposerToolbar attachment={<button>Attach</button>} settings={<button>Configure</button>} voiceMic={<button>Dictate</button>}/>
+        <RoomComposerToolbar attachment={<button>Attach</button>} settings={<button>Configure</button>}/>
         <RoomMarkdown text="[Original 中文 content](https://example.test/)"/></>
 }
 function Language() {
@@ -44,7 +44,7 @@ describe('shared settings used by Room', () => {
         const view = render(<I18nProvider><Preferences/><RoomConsumer/></I18nProvider>)
         fireEvent.click(screen.getByText('Move tools'))
         expect(screen.queryByText('Attach')).toBeNull()
-        expect([...view.container.querySelectorAll('[data-room-tool]')].map(n => n.getAttribute('data-room-tool'))).toEqual(['voiceMic','settings'])
+        expect([...view.container.querySelectorAll('[data-room-tool]')].map(n => n.getAttribute('data-room-tool'))).toEqual(['settings'])
         expect(view.container.querySelector('[data-room-toolbar-mode]')?.getAttribute('data-room-toolbar-mode')).toBe('split')
         fireEvent.click(screen.getByText('New tab'))
         expect(screen.getByRole('link').getAttribute('target')).toBe('_blank')

@@ -1,10 +1,12 @@
-import { composerToolClass } from '@/components/ChatInput/ChatComposerSurface'
+import { DictationButton, UnifiedButton } from '@/components/AssistantChat/ComposerButtons'
 import { useRoomText } from '@/lib/room-ui'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import type { ApiClient } from '@/api/client'
 import { useDictation } from '@/hooks/useDictation'
 import { useVoiceInputPreferences } from '@/hooks/useVoiceInputPreferences'
+import { useTranslation } from '@/lib/use-translation'
+import { isDictateToggleHotkey } from '@/lib/composerDictateShortcut'
 import type { TranscriptionMode, TranscriptionProvider } from '@hapi/protocol/voice'
 
 interface RoomDictationInputProps {
@@ -12,6 +14,10 @@ interface RoomDictationInputProps {
     roomId: string
     getCurrentText: () => string
     onTextChange: (text: string) => void
+    canSend: boolean
+    sendDisabled: boolean
+    isSending: boolean
+    onSend: () => void
 }
 
 function RoomDictationSession(props: RoomDictationInputProps & {
@@ -21,27 +27,48 @@ function RoomDictationSession(props: RoomDictationInputProps & {
     onConfigure: () => void
 }) {
     const rt = useRoomText()
+    const { t } = useTranslation()
     const navigate = useNavigate()
     const dictation = useDictation(props)
+    const action = useRef<HTMLDivElement>(null)
     const recording = dictation.status === 'connected'
     const busy = dictation.status === 'connecting'
 
-    return <div className="flex min-w-0 items-center gap-1">
-        {dictation.supported ? <>
-            <button type="button" onClick={() => void dictation.toggle()} disabled={busy}
-                aria-label={recording ? rt("Finish voice input") : rt("Start voice input")}
-                title={recording ? rt("Finish recording and add text to draft") : rt("Dictate a room message")}
-                className={composerToolClass}>
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" className="h-5 w-5" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3" /><path d="M5 10a7 7 0 0 0 14 0M12 17v5m-4 0h8" /></svg>
-            </button>
-            {recording || busy ? <button type="button" onClick={props.onCancel} aria-label={rt("Cancel voice input")} className="min-h-11 rounded-lg px-2 text-xs font-semibold text-[var(--app-link)] focus-visible:ring-2 focus-visible:ring-[var(--app-link)]">{rt("Cancel")}</button> : null}
-            {recording ? <span role="status" className="text-xs text-[var(--app-hint)]">{rt("Recording")}</span> : null}
-            {busy ? <span role="status" className="text-xs text-[var(--app-hint)]">{rt("Processing voice…")}</span> : null}
-            {dictation.partialTranscript ? <span role="status" className="max-w-32 truncate text-xs text-[var(--app-hint)]">{dictation.partialTranscript}</span> : null}
-        </> : !props.provider ? <button type="button" onClick={() => { props.onConfigure(); void navigate({ to: '/settings/voice', search: { returnRoom: props.roomId } }) }}
-            className="min-h-11 rounded-lg px-2 text-xs font-semibold text-[var(--app-link)] focus-visible:ring-2 focus-visible:ring-[var(--app-link)]">{rt("Set up voice input")}</button>
-        : <span role="status" className="text-xs text-[var(--app-hint)]">{rt("Voice input is unavailable in this browser.")}</span>}
-        {dictation.error ? <span role="alert" className="max-w-48 break-words text-xs text-red-600">{dictation.error}</span> : null}
+    const active = recording || busy
+    const unavailable = Boolean(props.provider) && !dictation.supported
+    const toggle = () => {
+        if (!props.provider) {
+            props.onConfigure()
+            void navigate({ to: '/settings/voice', search: { returnRoom: props.roomId } })
+        } else {
+            void dictation.toggle()
+        }
+    }
+
+    useEffect(() => {
+        const onKeyDown = (event: KeyboardEvent) => {
+            const form = action.current?.closest('form')
+            if (event.repeat || event.isComposing || !isDictateToggleHotkey(event)
+                || !(event.target instanceof HTMLElement) || !form?.contains(event.target)
+                || props.isSending || busy || !dictation.supported) return
+            event.preventDefault()
+            void dictation.toggle()
+        }
+        window.addEventListener('keydown', onKeyDown)
+        return () => window.removeEventListener('keydown', onKeyDown)
+    }, [props.isSending, busy, dictation.supported, dictation.toggle])
+
+    return <div ref={action} className="relative flex min-w-0 shrink-0 items-center gap-1" data-room-composer-action>
+        {active ? <button type="button" onClick={props.onCancel} aria-label={rt("Cancel voice input")} className="min-h-11 rounded-lg px-2 text-xs font-semibold text-[var(--app-link)] focus-visible:ring-2 focus-visible:ring-[var(--app-link)]">{rt("Cancel")}</button> : null}
+        <DictationButton enabled={dictation.supported} canSend={props.canSend}
+            voiceEnabled={dictation.supported} voiceStatus={dictation.status}
+            controlsDisabled={props.isSending} onVoiceToggle={toggle} />
+        <UnifiedButton canSend={props.canSend} voiceStatus={dictation.status} voiceEnabled
+            controlsDisabled={props.isSending || busy || (!active && (props.canSend ? props.sendDisabled : unavailable))}
+            onSend={props.onSend} onVoiceToggle={toggle}
+            voiceLabel={unavailable ? rt("Voice input is unavailable in this browser.") : !props.provider ? rt("Set up voice input") : t('composer.dictate')} />
+        <span role="status" aria-live="polite" className="sr-only">{props.isSending ? rt("Sending message") : busy ? rt("Processing voice…") : recording ? rt("Recording") : ''}</span>
+        {dictation.error ? <span role="alert" className="absolute bottom-full right-0 mb-2 w-max max-w-[min(20rem,calc(100vw-2rem))] rounded-lg border border-[var(--app-border)] bg-[var(--app-bg)] px-3 py-2 text-xs text-red-600 shadow-sm">{dictation.error}</span> : null}
     </div>
 }
 
