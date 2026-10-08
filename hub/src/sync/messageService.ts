@@ -1,3 +1,4 @@
+import { passiveNoticesEnabled } from '../rooms/passiveNoticePolicy'
 import {
     HAPI_SESSION_EXPORT_SCHEMA_VERSION,
     SESSION_EXPORT_MAX_BYTES,
@@ -847,6 +848,7 @@ export class MessageService {
             sentFrom?: 'telegram-bot' | 'webapp'
             scheduledAt?: number | null
             deliveryMode?: MessageDeliveryMode
+            nativeRoomNotice?: boolean
             nativeRoomCredentialId?: string
         }
     ): Promise<{ actualSessionId: string; createdAt: number }> {
@@ -862,6 +864,15 @@ export class MessageService {
             throw new Error('sendMessage: scheduled messages with attachments are not supported')
         }
 
+        // Capability negotiation is mandatory: old wrappers see only ordinary
+        // input, and passive notices ride an independently triggered prompt.
+        const localId = payload.localId ?? crypto.randomUUID();
+        const metadata = this.store.sessions.getSession(sessionId)?.metadata as { nativeRoomNoticeProtocolVersion?: number; supersededBySessionId?: string; opencodeClearOperation?: unknown } | null;
+        const legacy = passiveNoticesEnabled() && !metadata?.supersededBySessionId && !metadata?.opencodeClearOperation && !payload.nativeRoomNotice && metadata?.nativeRoomNoticeProtocolVersion !== 1
+            && this.store.messages.lookupQueuedMessage(sessionId, localId).status === 'absent'
+            && (payload.scheduledAt == null || payload.scheduledAt <= Date.now());
+        const notices = legacy ? this.store.rooms.reserveLegacyNotices(sessionId, localId) : { ids: [], text: '' };
+        const text = notices.ids.length ? notices.text + '\n\n' + payload.text : payload.text;
         const sentFrom = payload.sentFrom ?? 'webapp'
         const deliveryMode = getNormalizedDeliveryMode(
             this.store.sessions.getSession(sessionId)?.metadata,
@@ -873,22 +884,25 @@ export class MessageService {
             role: 'user',
             content: {
                 type: 'text',
-                text: payload.text,
+                text,
                 attachments: payload.attachments
             },
             meta: {
                 sentFrom,
                 deliveryMode,
+                ...(payload.nativeRoomNotice ? { nativeRoomNotice: true } : {}),
                 ...(payload.nativeRoomCredentialId ? { nativeRoomCredentialId: payload.nativeRoomCredentialId } : {})
             }
         }
 
-        const inserted = this.store.addMessageForCurrentSession(
-            sessionId,
-            content,
-            payload.localId ?? undefined,
-            payload.scheduledAt ?? null
-        )
+        let inserted: ReturnType<Store['addMessageForCurrentSession']>;
+        try {
+            inserted = this.store.addMessageForCurrentSession(sessionId, content, payload.localId ?? (notices.ids.length ? localId : undefined), payload.scheduledAt ?? null);
+            this.store.rooms.settleLegacyNotices(localId, true);
+        } catch (error) {
+            this.store.rooms.settleLegacyNotices(localId, false);
+            throw error;
+        }
         const actualSessionId = inserted.sessionId
         const msg = inserted.message
         // A duplicate localId is an idempotent retry, not proof that the
@@ -968,6 +982,8 @@ export class MessageService {
     ): { localIds: string[]; invokedAt: number } | null {
         const queued = this.store.messages.getImmediateQueuedLocalMessages(sessionId)
         const localIds = queued
+            .filter(m => !(m.content && typeof m.content === 'object' && 'meta' in m.content
+                && (m.content.meta as { nativeRoomNotice?: boolean } | null)?.nativeRoomNotice))
             .map((m) => m.localId)
             .filter((id): id is string => typeof id === 'string')
         if (localIds.length === 0) return null

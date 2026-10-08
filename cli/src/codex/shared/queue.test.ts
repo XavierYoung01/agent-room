@@ -128,3 +128,31 @@ describe('shared native queue', () => {
         expect(queue.state('local')).toBe('queued');
     });
 });
+
+describe('passive shared Codex context', () => {
+    it('persists idle notices, merges once with the next input, and proves their read only through native history', async () => {
+        const { queue, rpc, client, dir, consumed, uncertain } = await fixture();
+        await queue.notice('notice', input); await queue.notice('notice', input); expect(rpc).not.toHaveBeenCalled();
+        const observed = vi.fn(); const restarted = new SharedCodexQueue(client, 'thread', join(dir, 'ledger.json'), consumed, uncertain, undefined, undefined, observed); await restarted.load();
+        const action = [{ type: 'text', text: 'action' }];
+        rpc.mockResolvedValue({ queuedSubmission: { id: 'native', input: [...input, ...action], clientUserMessageId: 'action' } });
+        await restarted.enqueue('action', action); expect(rpc).toHaveBeenCalledExactlyOnceWith('thread/queue/add', {threadId:'thread',input:[...input,...action],clientUserMessageId:'action'});
+        expect(observed).not.toHaveBeenCalled(); await restarted.committed('action');
+        expect(observed).toHaveBeenCalledWith(['action', 'notice']); expect(restarted.state('notice')).toBe('consumed');
+    });
+    it('pins active notice steer and a definite end race never starts another turn', async () => {
+        const { queue, rpc } = await fixture(); rpc.mockRejectedValue(new Error('turn ended'));
+        await queue.notice('notice', input, 'exact-turn');
+        expect(rpc).toHaveBeenCalledExactlyOnceWith('turn/steer', {threadId:'thread',expectedTurnId:'exact-turn',input,clientUserMessageId:'notice'});
+        expect(queue.state('notice')).toBe('passive');
+    });
+    it('lost steer response survives restart as unknown and never goes to queue/add', async () => {
+        const { queue, rpc, client, dir, consumed, uncertain } = await fixture();
+        const { INDETERMINATE_SYMBOL } = await import('../codexAppServerClient');
+        rpc.mockRejectedValue(Object.assign(new Error('lost'), {[INDETERMINATE_SYMBOL]:true})); await queue.notice('notice',input,'turn');
+        const restarted = new SharedCodexQueue(client,'thread',join(dir,'ledger.json'),consumed,uncertain); await restarted.load();
+        await restarted.notice('notice',input,'later'); expect(queue.state('notice')).toBe('unknown'); expect(rpc).toHaveBeenCalledOnce();
+        rpc.mockResolvedValue({queuedSubmission:{id:'native',input,clientUserMessageId:'action'}}); await restarted.enqueue('action',input);
+        expect(rpc.mock.calls.at(-1)?.[1]).toEqual({threadId:'thread',input,clientUserMessageId:'action'});
+    });
+});

@@ -81,6 +81,8 @@ export const MessageMetaSchema = z.object({
     deliveryMode: z.enum(['queue', 'steer']).optional(),
     /** Nonsecret exact Room credential generation for native child intake. */
     nativeRoomCredentialId: z.string().uuid().optional(),
+    /** Passive Room context: never independently starts a native turn. */
+    nativeRoomNotice: z.boolean().optional(),
     fallbackModel: z.string().nullable().optional(),
     customSystemPrompt: z.string().nullable().optional(),
     appendSystemPrompt: z.string().nullable().optional(),

@@ -206,6 +206,7 @@ export interface QueryOptions {
     settingsPath?: string
     strictMcpConfig?: boolean
     canCallTool?: CanCallToolCallback
+    roomNoticeContext?: () => Promise<string | undefined>
     promptFailureCleanupTimeoutMs?: number
 }
 

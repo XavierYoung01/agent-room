@@ -8,6 +8,7 @@ import {
     consumeComposerSendIntent,
     type ComposerSendIntent,
 } from '@/lib/messageDelivery'
+import { roomNoticeState } from './messages'
 import { safeStringify } from '@hapi/protocol'
 import { renderEventLabel } from '@/chat/presentation'
 import type { ChatBlock, CliOutputBlock, CodexReview, RoundSummary, UsageData } from '@/chat/types'
@@ -41,6 +42,7 @@ export type HappyChatMessageMetadata = {
     source?: CliOutputBlock['source']
     attachments?: AttachmentMetadata[]
     invokedAt?: number | null
+    noticeState?: 'waiting' | 'unknown' | 'received'
     steered?: boolean
     durationMs?: number
     usage?: UsageData
@@ -509,6 +511,7 @@ function toThreadMessageLike(
                     originalText: block.originalText,
                     attachments: block.attachments,
                     invokedAt: block.invokedAt,
+                    noticeState: roomNoticeState(block.meta, block.invokedAt),
                     steered: block.steered
                 } satisfies HappyChatMessageMetadata
             }

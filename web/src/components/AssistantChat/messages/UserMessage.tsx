@@ -38,6 +38,7 @@ export function HappyUserMessage() {
         const custom = s.message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined
         return custom?.kind === 'cli-output'
     })
+    const noticeState = useAuiState(({ message }) => (message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined)?.noticeState)
     const steered = useAuiState(({ message }) => (
         message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined
     )?.steered === true)
@@ -113,6 +114,9 @@ export function HappyUserMessage() {
                         </div>
                     )}
                 </div>
+                {noticeState ? <span className="mt-1 block text-xs text-[var(--app-hint)]">
+                    {t(`roomNotice.${noticeState}`)}
+                </span> : null}
                 {steered ? (
                     <span
                         title={t('queuedMessages.steeredBadgeTitle')}

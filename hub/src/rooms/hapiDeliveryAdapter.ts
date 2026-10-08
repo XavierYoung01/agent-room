@@ -1,3 +1,4 @@
+import { passiveNoticesEnabled } from './passiveNoticePolicy'
 import type { SyncEngine } from '../sync/syncEngine'
 import type { RoomStore } from './store'
 import { RoomDeliveryDispatcher, type NativeDeliveryResult, type RoomDeliveryAdapter } from './dispatcher'
@@ -24,6 +25,10 @@ export class HapiRoomDeliveryAdapter implements RoomDeliveryAdapter {
         if (!engine) return { status: 'deferred', reason: 'Runner is not connected', retryAfterMs: 5_000 }
         const session = engine.getSessionByNamespace(delivery.sessionId, envelope.namespace)
         if (!session) return { status: 'deferred', reason: 'Target HAPI session is unavailable in this namespace', retryAfterMs: 5_000 }
+        if (envelope.notice && !passiveNoticesEnabled())
+            return { status: 'deferred', reason: 'Passive context delivery is disabled; notice retained without replay', retryAfterMs: 60_000 }
+        if (envelope.notice && session.metadata?.nativeRoomNoticeProtocolVersion !== 1)
+            return { status: 'deferred', reason: 'Notice waits for a notice-capable session; legacy input must not wake the Agent', retryAfterMs: 60_000 }
         const nativeImageReferences = envelope.images.length ? '\nRoom images: ' + envelope.images.map(image => JSON.stringify({
             ...(session.metadata?.nativeRoomProtocolVersion === 2 ? {} : {roomId:delivery.roomId}), imageId:image.id, sha256:image.sha256
         })).join(' ') : ''
@@ -46,7 +51,7 @@ export class HapiRoomDeliveryAdapter implements RoomDeliveryAdapter {
                     retryAfterMs: 5_000 }
         }
         await engine.sendMessage(session.id, { text: envelope.text+nativeImageReferences, localId: delivery.id, sentFrom: 'webapp',
-            deliveryMode: 'queue', ...(inspection ? { nativeRoomCredentialId: inspection.credentialId } : {}) })
+            deliveryMode: 'queue', ...(envelope.notice ? { nativeRoomNotice: true } : {}), ...(inspection ? { nativeRoomCredentialId: inspection.credentialId } : {}) })
         return { status: 'accepted', receipt: delivery.id, rosterVersion: envelope.rosterVersion }
     }
 }

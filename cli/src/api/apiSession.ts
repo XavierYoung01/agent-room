@@ -309,6 +309,7 @@ export class ApiSessionClient extends EventEmitter {
             () => this.getMetadata())
         this.roomMessageReads = new RoomMessageReadTracker(() => this.nativeRoomEnrollment?.readIdentity() ?? null,
             async (credential, evidence) => {
+                if (evidence.deliveryIds?.length) this.emitMessagesConsumed(evidence.deliveryIds);
                 const response = await fetch(`${configuration.apiUrl}/api/room-tools/read-confirmation`, {
                     method: 'POST', headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' },
                     body: JSON.stringify(evidence), signal: AbortSignal.timeout(2_000)

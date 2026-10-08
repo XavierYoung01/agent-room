@@ -476,7 +476,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
             allowedTools: messageAllowedTools,
             disallowedTools: messageDisallowedTools
         };
-        messageQueue.push(formattedText, enhancedMode, localId);
+        if (message.meta?.nativeRoomNotice) messageQueue.pushPassive(formattedText, enhancedMode, localId);
+        else messageQueue.push(formattedText, enhancedMode, localId);
         logger.debugLargeJson('User message pushed to queue:', message)
     };
     session.onUserMessage((...args) => {

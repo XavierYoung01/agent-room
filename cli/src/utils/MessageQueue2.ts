@@ -5,6 +5,7 @@ export interface QueueItem<T> {
     mode: T;
     modeHash: string;
     localId?: string;
+    passive?: boolean;
     isolate?: boolean; // If true, this message must be processed alone
     /** Stable FIFO key used when an async reservation is restored later. */
     enqueueOrder?: number;
@@ -89,6 +90,30 @@ export class MessageQueue2<T> {
         }
 
         logger.debug(`[MessageQueue2] push() completed. Queue size: ${this.queue.length}`);
+    }
+
+    /** Passive context stays queued without resolving the input waiter. */
+    pushPassive(message: string, mode: T, localId?: string, front = false): void {
+        if (this.closed) throw new Error('Cannot push to closed queue');
+        if (localId && (this.peekByLocalId(localId) || this.reservations.has(localId) || this.consumedReservations.has(localId))) return;
+        const item: QueueItem<T> = { message, mode, modeHash: this.modeHasher(mode), localId, passive: true,
+            enqueueOrder: front ? this.previousEnqueueOrder-- : this.nextEnqueueOrder++ };
+        if (front) this.queue.unshift(item); else this.queue.push(item);
+    }
+
+    wakeableSize(): number { return this.queue.filter(item => !item.passive).length; }
+
+    /** One bounded safe-hook batch. Reservations are never normal input. */
+    reservePassive(maxItems = 20, maxChars = 48_000): QueueReservation<T>[] {
+        const result: QueueReservation<T>[] = [];
+        let chars = 0;
+        for (const item of [...this.queue]) {
+            if (!item.passive || !item.localId) continue;
+            if (result.length >= maxItems || chars + item.message.length > maxChars) break;
+            const reservation = this.takeByLocalId(item.localId);
+            if (reservation) { result.push(reservation); chars += item.message.length; }
+        }
+        return result;
     }
 
     /**
@@ -412,7 +437,7 @@ export class MessageQueue2<T> {
                     ? previousIndex + 1
                     : this.queue.length;
         this.queue.splice(idx, 0, reservation.item);
-        if (this.waiter) {
+        if (this.waiter && this.wakeableSize() > 0) {
             const waiter = this.waiter;
             this.waiter = null;
             waiter(true);
@@ -551,9 +576,9 @@ export class MessageQueue2<T> {
      * Wait for messages and return all messages with the same mode as a single string
      * Returns { message: string, mode: T } or null if aborted/closed
      */
-    async waitForMessagesAndGetAsString(abortSignal?: AbortSignal): Promise<{ message: string, mode: T, isolate: boolean, hash: string, items: Array<{ message: string, localId?: string }> } | null> {
+    async waitForMessagesAndGetAsString(abortSignal?: AbortSignal): Promise<{ message: string, mode: T, isolate: boolean, hash: string, items: Array<{ message: string, localId?: string, passive?: boolean }> } | null> {
         // If we have messages, return them immediately
-        if (this.queue.length > 0) {
+        if (this.wakeableSize() > 0) {
             return this.collectBatch();
         }
 
@@ -575,42 +600,34 @@ export class MessageQueue2<T> {
     /**
      * Collect a batch of messages with the same mode, respecting isolation requirements
      */
-    private collectBatch(): { message: string, mode: T, hash: string, isolate: boolean, items: Array<{ message: string, localId?: string }> } | null {
-        if (this.queue.length === 0) {
-            return null;
+    private collectBatch(): { message: string, mode: T, hash: string, isolate: boolean, items: Array<{ message: string, localId?: string, passive?: boolean }> } | null {
+        const triggerIndex = this.queue.findIndex(item => !item.passive);
+        if (triggerIndex < 0) return null;
+        const firstItem = this.queue[triggerIndex];
+        const mode = firstItem.mode, isolate = firstItem.isolate ?? false, targetModeHash = firstItem.modeHash;
+        const sameModeMessages: string[] = [], consumedLocalIds: string[] = [];
+        const items: Array<{ message: string, localId?: string, passive?: boolean }> = [];
+        const selected = new Set<QueueItem<T>>();
+        let notices = 0, chars = 0;
+        // Modes of passive context must never select a model/permission mode or
+        // create a separate turn. Commands remain isolated; context waits.
+        if (!isolate) for (const item of this.queue.slice(0, triggerIndex)) {
+            if (notices >= 20 || chars + item.message.length > 48_000) break;
+            selected.add(item); notices++; chars += item.message.length;
         }
-
-        const firstItem = this.queue[0];
-        const sameModeMessages: string[] = [];
-        const consumedLocalIds: string[] = [];
-        // Per-item breakdown of this batch, preserved alongside the joined
-        // `message` string below so callers that need to requeue individual
-        // messages (e.g. restoring a failed batch with each item's own
-        // localId intact) don't have to re-split an already-joined string.
-        const items: Array<{ message: string, localId?: string }> = [];
-        let mode = firstItem.mode;
-        let isolate = firstItem.isolate ?? false;
-        const targetModeHash = firstItem.modeHash;
-
-        // If the first message requires isolation, only process it alone
-        if (firstItem.isolate) {
-            const item = this.queue.shift()!;
+        selected.add(firstItem);
+        if (!isolate) for (const item of this.queue.slice(triggerIndex + 1)) {
+            if (item.isolate || (!item.passive && item.modeHash !== targetModeHash)) break;
+            if (item.passive && (notices >= 20 || chars + item.message.length > 48_000)) break;
+            selected.add(item);
+            if (item.passive) { notices++; chars += item.message.length; }
+        }
+        for (const item of this.queue) if (selected.has(item)) {
             sameModeMessages.push(item.message);
-            items.push({ message: item.message, localId: item.localId });
-            if (item.localId) consumedLocalIds.push(item.localId);
-            logger.debug(`[MessageQueue2] Collected isolated message with mode hash: ${targetModeHash}`);
-        } else {
-            // Collect all messages with the same mode until we hit an isolated message
-            while (this.queue.length > 0 &&
-                this.queue[0].modeHash === targetModeHash &&
-                !this.queue[0].isolate) {
-                const item = this.queue.shift()!;
-                sameModeMessages.push(item.message);
-                items.push({ message: item.message, localId: item.localId });
-                if (item.localId) consumedLocalIds.push(item.localId);
-            }
-            logger.debug(`[MessageQueue2] Collected batch of ${sameModeMessages.length} messages with mode hash: ${targetModeHash}`);
+            items.push({ message: item.message, localId: item.localId, ...(item.passive ? { passive: true } : {}) });
+            if (item.localId && !item.passive) consumedLocalIds.push(item.localId);
         }
+        this.queue = this.queue.filter(item => !selected.has(item));
 
         // Join all messages with newlines
         const combinedMessage = sameModeMessages.join('\n');
@@ -669,7 +686,7 @@ export class MessageQueue2<T> {
             this.waiter = waiterFunc;
 
             // Check again in case messages arrived or queue closed while setting up
-            if (this.queue.length > 0) {
+            if (this.wakeableSize() > 0) {
                 finish(true);
                 return;
             }

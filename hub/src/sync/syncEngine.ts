@@ -1047,6 +1047,7 @@ export class SyncEngine {
             sentFrom?: 'telegram-bot' | 'webapp'
             scheduledAt?: number | null
             deliveryMode?: MessageDeliveryMode
+            nativeRoomNotice?: boolean
             nativeRoomCredentialId?: string
         }
     ): Promise<void> {
@@ -1054,7 +1055,7 @@ export class SyncEngine {
             throw new Error('Conversation history action already in progress')
         }
         const { actualSessionId, createdAt: activeTurnStartedAt } = await this.messageService.sendMessage(sessionId, payload)
-        this.sessionCache.markMessageQueued(actualSessionId, Date.now(), activeTurnStartedAt)
+        if (!payload.nativeRoomNotice) this.sessionCache.markMessageQueued(actualSessionId, Date.now(), activeTurnStartedAt)
         this.sessionCache.recordSessionActivity(actualSessionId, Date.now())
     }
 

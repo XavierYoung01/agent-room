@@ -2661,7 +2661,19 @@ export class RoomStore {
                 eventIds = p.eventIds; source = 'mcp-result'
             } else {
                 if (!input.deliveryIds?.length || input.deliveryIds.length > 200) throw new RoomValidationError('Missing native input evidence')
-                eventIds = input.deliveryIds.map(id => {
+                const expanded = new Set(input.deliveryIds);
+                for (const id of input.deliveryIds) {
+                    const included = this.db.prepare(`SELECT id FROM room_deliveries WHERE room_id=? AND member_id=? AND session_id=?
+                        AND control_epoch=? AND native_receipt=? AND state IN ('sending','accepted','unknown')`)
+                        .all(room.id,member.id,member.session_id,member.control_epoch,'notice-input:' + id) as {id:string}[];
+                    for (const child of included) expanded.add(child.id);
+                    // A direct owner native-chat input has no Room delivery row.
+                    // It is only a carrier when server linkage names this exact
+                    // bound reader; arbitrary HAPI IDs remain unauthorized.
+                    if (included.length && !this.db.prepare('SELECT 1 FROM room_deliveries WHERE id=?').get(id)) expanded.delete(id);
+                }
+                if (expanded.size > 200) throw new RoomValidationError('Reader batch too large');
+                eventIds = [...expanded].map(id => {
                     const delivery = this.db.prepare(`SELECT event_id FROM room_deliveries WHERE id=? AND room_id=? AND member_id=?
                         AND control_epoch=? AND session_id=? AND state IN ('sending','accepted','unknown')`)
                         .get(id, room.id, member.id, member.control_epoch, member.session_id) as { event_id: string } | undefined
@@ -3456,7 +3468,7 @@ export class RoomStore {
             const event = this.insertEvent(room.id, input.commandId, { id: member.id, kind: member.kind === 'manager' ? 'manager' : 'worker', displayName: member.display_name }, 'message',
                 { text, ...(text !== input.text ? { ownerAddressAdded: true } : {}), replyToEventId }, recipients, { externalEventId: input.externalEventId, assignmentId: input.assignmentId ?? undefined, causeEventId: replyToEventId ?? undefined })
             const now = Date.now()
-            for (const recipientId of /\[仅通知\]\s*$/.test(input.text) ? [] : recipients) {
+            for (const recipientId of recipients) {
                 const recipient = this.db.prepare("SELECT * FROM room_members WHERE id=? AND room_id=? AND state!='removed'").get(recipientId, room.id) as MemberRow | undefined
                 if (!recipient || (recipient.automation_held === 1 && recipient.execution_backend !== 'native-hapi') || (!recipient.session_id && !recipient.machine_id?.startsWith('web-terminal:'))) continue
                 this.db.prepare(`INSERT INTO room_deliveries
@@ -3945,7 +3957,7 @@ export class RoomStore {
         return (this.db.prepare('SELECT * FROM room_deliveries WHERE event_id=? ORDER BY created_at').all(eventId) as DeliveryRow[]).map(mapDelivery)
     }
 
-    getDeliveryEnvelope(deliveryId: string): { delivery: RoomDelivery; namespace: string; text: string; images: RoomImage[]; assignmentId: string | null; rosterVersion: number } {
+    getDeliveryEnvelope(deliveryId: string): { delivery: RoomDelivery; namespace: string; text: string; notice: boolean; images: RoomImage[]; assignmentId: string | null; rosterVersion: number } {
         const row = this.db.prepare(`SELECT d.*, r.namespace, r.roster_version, e.seq event_seq, e.actor_display_name, e.actor_kind, e.payload_json, e.assignment_id, e.cause_event_id,
                 COALESCE(s.delivered_roster_version, 0) delivered_roster_version
             FROM room_deliveries d JOIN room_rooms r ON r.id=d.room_id JOIN room_events e ON e.id=d.event_id
@@ -3963,6 +3975,7 @@ export class RoomStore {
             if (!image) throw new RoomNotFoundError('Attached Room image is missing')
             return mapImage(image)
         })
+        const notice = row.actor_kind !== 'human' && typeof payload.text === 'string' && /\[仅通知\]\s*$/.test(payload.text)
         const raw = typeof payload.instruction === 'string' ? payload.instruction : typeof payload.text === 'string' ? payload.text : JSON.stringify(payload)
         const recipient = this.db.prepare('SELECT kind,execution_backend,session_id FROM room_members WHERE id=? AND room_id=?')
             .get(row.member_id,row.room_id) as Pick<MemberRow,'kind'|'execution_backend'|'session_id'> | undefined
@@ -3976,7 +3989,7 @@ export class RoomStore {
             const body = payload.provider === 'room-supervision' && typeof payload.supervisionId === 'string'
                 ? raw.split('\n').filter(line => !line.startsWith('Read room_read and room_status,') && !line.startsWith('When no further supervision is needed,')).join('\n') + `\nSupervision ID: ${payload.supervisionId}`
                 : raw
-            return {delivery:mapDelivery(row),namespace:row.namespace,images,assignmentId:row.assignment_id,rosterVersion:row.roster_version,
+            return {delivery:mapDelivery(row),namespace:row.namespace,notice,images,assignmentId:row.assignment_id,rosterVersion:row.roster_version,
                 text:`Room #${row.event_seq} · ${row.actor_display_name}${assignment}${reference}\n\n${body}`}
         }
         const contract = row.assignment_id
@@ -3989,9 +4002,47 @@ export class RoomStore {
         const reply = recipient?.execution_backend === 'native-hapi'
             ? `\nMessage ID: ${row.event_id}\nReply: hapi.room_post(replyToEventId="${row.event_id}", fresh commandId). Only @ recipients; end [需处理] or [仅通知].`
             : `\nThis is a retained legacy member. Native Room delivery does not use a terminal.`
-        return { delivery: mapDelivery(row), namespace: row.namespace, images,
+        return { delivery: mapDelivery(row), namespace: row.namespace, notice, images,
             text: `Room #${row.event_seq} · ${row.actor_display_name}${reference}\n\n${raw}${contract}\n${roster}${reply}`,
             assignmentId: row.assignment_id, rosterVersion: row.roster_version }
+    }
+
+    /** Legacy wrappers cannot understand a passive socket message. Only an
+     * independently submitted input may carry these notices. Reserve before
+     * persisting that input; crash/unknown stays fenced across Hub restart. */
+    reserveLegacyNotices(sessionId: string, inputId: string): { ids: string[]; text: string } {
+        return this.db.transaction(() => {
+            const rows = this.db.prepare(`SELECT d.* FROM room_deliveries d
+                JOIN room_members m ON m.id=d.member_id JOIN room_rooms r ON r.id=d.room_id
+                JOIN room_events e ON e.id=d.event_id
+                WHERE d.session_id=? AND d.state='pending' AND r.lifecycle_state='active'
+                AND m.session_id=d.session_id AND m.control_epoch=d.control_epoch AND m.automation_held=0
+                AND e.actor_kind!='human' AND trim(json_extract(e.payload_json,'$.text')) LIKE '%[仅通知]'
+                AND NOT EXISTS (SELECT 1 FROM room_native_agent_profiles p WHERE p.member_id=m.id AND p.archived_at IS NOT NULL)
+                AND NOT EXISTS (SELECT 1 FROM room_reach_limit_signals l WHERE l.member_id=m.id AND l.control_epoch=m.control_epoch AND l.phase='limited')
+                ORDER BY e.seq LIMIT 20`).all(sessionId) as DeliveryRow[];
+            const ids: string[] = [], parts: string[] = [];
+            let chars = 0;
+            for (const row of rows) {
+                const delivery = mapDelivery(row);
+                if (!this.nativeDeliveryBindingValid(delivery)) continue;
+                const envelope = this.getDeliveryEnvelope(row.id);
+                if (chars + envelope.text.length > 48_000) break;
+                // Each delivery keeps its own event and bound identity. The
+                // durable association permits proof expansion, never replay.
+                this.db.prepare(`UPDATE room_deliveries SET state='sending', attempt_id=?, native_receipt=?,updated_at=? WHERE id=? AND state='pending'`)
+                    .run('notice-input:' + inputId, 'notice-input:' + inputId, Date.now(), row.id);
+                ids.push(row.id); parts.push(envelope.text); chars += envelope.text.length;
+            }
+            return { ids, text: parts.join('\n\n') };
+        })();
+    }
+
+    settleLegacyNotices(inputId: string, accepted: boolean): void {
+        this.db.prepare(`UPDATE room_deliveries SET state=?, uncertainty_reason=?,updated_at=?
+            WHERE state='sending' AND native_receipt=? AND attempt_id=?`)
+            .run(accepted ? 'accepted' : 'unknown', accepted ? null : 'Native input persistence outcome is unknown',
+                Date.now(), 'notice-input:' + inputId, 'notice-input:' + inputId);
     }
 
     nextEligibleDeliveryAt(terminalOnly = false): number | null {

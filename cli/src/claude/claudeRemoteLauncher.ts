@@ -1,3 +1,4 @@
+import { PassiveNoticeContext } from './passiveNoticeContext'
 import { NATIVE_ROOM_PROTOCOL_VERSION } from '@/rooms/nativeInstructions'
 import { ClaudeNativeContext } from '@/rooms/nativeContext';
 import { createHash, randomUUID } from 'node:crypto';
@@ -167,8 +168,19 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
         let planModeToolCalls = new Set<string>();
         let ongoingToolCalls = new Map<string, { parentToolCallId: string | null }>();
 
+        const notices = new PassiveNoticeContext(session.queue,
+            ids => session.client.setSteerDeliveryState(ids, 'dispatching'), ids => {
+                session.client.emitMessagesConsumed(ids);
+                session.client.roomMessageReads.confirmNativeInput(ids);
+            });
+        const fencePassiveInput = async (items: Array<{localId?: string; passive?: boolean}>) => {
+            const ids = items.filter(item => item.passive && item.localId).map(item => item.localId!);
+            if (ids.length && !await session.client.setSteerDeliveryState(ids, 'dispatching'))
+                throw new Error('Passive context dispatch was not durably acknowledged; input held, no replay');
+        };
         const contextMeter=new ClaudeNativeContext();
         function onMessage(message: SDKMessage) {
+            notices.observe(session.sessionId, message);
             session.client.roomMessageReads?.observeClaude(message);
             if(session.client.nativeRoomEnrollment && session.sessionId) {
                 const context=contextMeter.observe(session.sessionId,message);
@@ -331,7 +343,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                 mode: EnhancedMode;
                 isolate: boolean;
                 hash: string;
-                items: Array<{ message: string; localId?: string }>;
+                items: Array<{ message: string; localId?: string; passive?: boolean }>;
             } | null = null;
 
             let previousSessionId: string | null = null;
@@ -381,7 +393,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                 // (per original item, preserving each item's localId) so it is
                 // not silently dropped.
                 type InFlightMessage = {
-                    items: Array<{ message: string; localId?: string }>;
+                    items: Array<{ message: string; localId?: string; passive?: boolean }>;
                     mode: EnhancedMode;
                     isolate: boolean;
                     deliveredText: string;
@@ -403,6 +415,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                 try {
                     await claudeRemote({
                         nativeIdentity,
+                        ...(session.client.nativeRoomEnrollment ? { roomNoticeContext: () => notices.context() } : {}),
                         sessionId: session.sessionId,
                         path: session.path,
                         allowedTools: session.allowedTools ?? [],
@@ -447,6 +460,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                                 // would go stale. See SDKToLogConverter.updateSelectedModel.
                                 sdkToLogConverter.updateSelectedModel(p.mode.model ?? null);
                                 deliveredMessageThisAttempt = true;
+                                await fencePassiveInput(p.items);
                                 const deliveredText = session.expandSkillReference(p.message)
                                 inFlightMessage = { items: p.items, mode: p.mode, isolate: p.isolate, deliveredText };
                                 const nativePromptUuid = randomUUID();
@@ -483,6 +497,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                                 permissionHandler.handleModeChange(mode.permissionMode);
                                 sdkToLogConverter.updateSelectedModel(mode.model ?? null);
                                 deliveredMessageThisAttempt = true;
+                                await fencePassiveInput(msg.items);
                                 const deliveredText = session.expandSkillReference(msg.message)
                                 inFlightMessage = { items: msg.items, mode: msg.mode, isolate: msg.isolate, deliveredText };
                                 const nativePromptUuid = randomUUID();
@@ -509,7 +524,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                                     claudeNativeIdentitySource: 'sdk-session-start',
                                     // nativeRoomQuery has installed the system rules. Pin
                                     // them before Runner enrollment allows any delivery.
-                                    nativeRoomProtocolVersion: NATIVE_ROOM_PROTOCOL_VERSION }));
+                                    nativeRoomProtocolVersion: NATIVE_ROOM_PROTOCOL_VERSION, nativeRoomNoticeProtocolVersion: 1 }));
                                 if (!await session.client.flush()) throw new Error('Native Claude metadata was not acknowledged');
                                 const receipt = await notifyRunnerSessionStarted(session.client.sessionId, session.client.getMetadata()!);
                                 if (receipt.error) throw new Error(`Native Runner identity registration failed: ${receipt.error}`);
@@ -563,7 +578,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                                 `[claudeRemoteLauncher][async-debug] onReady callback ` +
                                 `(hasPending=${Boolean(pending)}, queueSize=${session.queue.size()})`
                             );
-                            if (!pending && session.queue.size() === 0) {
+                            if (!pending && session.queue.wakeableSize() === 0) {
                                 session.client.sendSessionEvent({ type: 'ready' });
                                 logger.debug('[claudeRemoteLauncher][async-debug] ready event sent to hub');
                             } else {
@@ -599,10 +614,12 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                     // while the underlying deterministic failure keeps
                     // recurring on alternating attempts, and the cap would
                     // never fire (livelock).
+                    notices.abandon();
                     if (reachedReadyThisAttempt || deliveredMessageThisAttempt) {
                         immediateFailureCount = 0;
                     }
                 } catch (e) {
+                    notices.abandon();
                     logger.debug('[remote]: launch error', e);
                     if (process.env.HAPI_NATIVE_ROOM_BINDING) {
                         // A provider may have consumed a prompt before its transport
@@ -631,7 +648,9 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                         if (!inFlightMessage) return;
                         const { items, mode, isolate } = inFlightMessage;
                         for (const item of [...items].reverse()) {
-                            if (isolate) {
+                            if (item.passive) {
+                                session.queue.pushPassive(item.message, mode, item.localId, true);
+                            } else if (isolate) {
                                 session.queue.unshiftIsolated(item.message, mode, item.localId);
                             } else {
                                 session.queue.unshift(item.message, mode, item.localId);

@@ -8,7 +8,7 @@ import { isIndeterminateError } from '../codexAppServerClient';
 const InputSchema = z.array(z.object({ type: z.string() }).passthrough());
 export const SubmissionSchema = z.object({ id: z.string(), input: InputSchema, clientUserMessageId: z.string() });
 const LedgerSchema = z.record(z.string(), z.object({
-    input: InputSchema, state: z.enum(['unknown', 'queued', 'consumed', 'canceled', 'rejected', 'released']), nativeId: z.string().optional()
+    input: InputSchema, state: z.enum(['unknown', 'queued', 'consumed', 'canceled', 'rejected', 'released', 'passive']), included: z.array(z.string()).optional(), parent: z.string().optional(), nativeId: z.string().optional()
 }));
 export type QueueInput = z.infer<typeof InputSchema>;
 type Entry = z.infer<typeof LedgerSchema>[string];
@@ -22,7 +22,8 @@ export class SharedCodexQueue {
         private readonly file: string, private readonly consumed: (ids: string[], steered?: boolean) => void,
         private readonly uncertain: (ids: string[]) => void,
         private readonly mirror?: (id: string, input: QueueInput | null) => void,
-        private readonly requeued?: (ids: string[]) => Promise<unknown>) {}
+        private readonly requeued?: (ids: string[]) => Promise<unknown>,
+        private readonly observed?: (ids: string[]) => void) {}
 
     async load(): Promise<void> {
         try { this.entries = LedgerSchema.parse(JSON.parse(await readFile(this.file, 'utf8'))); }
@@ -67,7 +68,9 @@ export class SharedCodexQueue {
         // redelivery. Remember it even when this generation did not enqueue it.
         const entry = this.entries[id] ??= { state: 'consumed', input: [] };
         entry.state = 'consumed';
-        await this.save(); this.consumed([id]);
+        const ids = [id, ...(entry.included ?? [])];
+        for (const child of ids.slice(1)) if (this.entries[child]?.parent === id) this.entries[child].state = 'consumed';
+        await this.save(); this.consumed(ids); this.observed?.(ids);
     }
 
     async list(): Promise<Array<z.infer<typeof SubmissionSchema>>> {
@@ -162,6 +165,26 @@ export class SharedCodexQueue {
         }
     }
 
+    notice(id: string, input: QueueInput, expectedTurnId?: string): Promise<void> {
+        return this.serial(async () => {
+            if (this.entries[id]) return; // Durable duplicate/unknown never dispatches again.
+            const entry: Entry = { input, state: 'passive' };
+            this.entries[id] = entry; await this.save();
+            if (!expectedTurnId) return;
+            entry.state = 'unknown'; await this.save();
+            try {
+                await this.client.request('turn/steer', { threadId: this.threadId, expectedTurnId, input, clientUserMessageId: id });
+                // Wait for native user-item history before declaring it read.
+            } catch (error) {
+                if (this.state(id) === 'consumed') return;
+                entry.state = isIndeterminateError(error) ? 'unknown' : 'passive';
+                await this.save();
+                if (entry.state === 'unknown') this.uncertain([id]);
+                // A definitely rejected end-of-turn race remains passive. Never queue/add.
+            }
+        });
+    }
+
     enqueue(id: string, input: QueueInput, resumeInterrupted = false): Promise<void> {
         return this.serial(async () => {
             const existing = this.entries[id];
@@ -172,7 +195,18 @@ export class SharedCodexQueue {
             }
             // Preserve native edits and non-text input when the hub redelivers.
             if (existing?.state === 'released') input = existing.input;
-            const entry: Entry = { state: 'unknown', input };
+            const included: string[] = [];
+            let chars = 0;
+            const prefix: QueueInput = [];
+            for (const [noticeId, notice] of Object.entries(this.entries)) {
+                if (notice.state !== 'passive') continue;
+                const length = JSON.stringify(notice.input).length;
+                if (included.length >= 20 || chars + length > 48_000) break;
+                included.push(noticeId); chars += length; prefix.push(...notice.input);
+                notice.state = 'unknown'; notice.parent = id;
+            }
+            input = [...prefix, ...input];
+            const entry: Entry = { state: 'unknown', input, ...(included.length ? { included } : {}) };
             this.entries[id] = entry; await this.save();
             try {
                 const response = z.object({ queuedSubmission: SubmissionSchema }).parse(await this.client.request('thread/queue/add', {
@@ -188,7 +222,9 @@ export class SharedCodexQueue {
                 if (entry.state !== 'consumed') {
                     entry.state = isIndeterminateError(error) || error instanceof z.ZodError ? 'unknown' : 'rejected';
                     await this.save();
-                    if (entry.state === 'unknown') this.uncertain([id]);
+                    if (entry.state === 'unknown') this.uncertain([id, ...(entry.included ?? [])]);
+                    else for (const child of entry.included ?? []) { this.entries[child].state = 'passive'; delete this.entries[child].parent; }
+                    await this.save();
                 }
                 throw error;
             }
@@ -200,6 +236,8 @@ export class SharedCodexQueue {
             const entry = this.entries[id];
             if (!entry) return 'indeterminate';
             if (entry.state === 'consumed') return 'consumed';
+            if (entry.state === 'passive') { entry.state = 'canceled'; await this.save(); return true; }
+            if (entry.parent) return 'indeterminate';
             if (entry.state === 'canceled' || entry.state === 'rejected' || entry.state === 'released') {
                 entry.state = 'canceled'; await this.save(); return true;
             }

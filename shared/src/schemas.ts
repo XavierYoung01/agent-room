@@ -65,6 +65,7 @@ export const MetadataSchema = z.object({
     claudeStoreFingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(),
     claudeNativeIdentitySource: z.literal('sdk-session-start').optional(),
     nativeRoomProtocolVersion: z.literal(2).optional(),
+    nativeRoomNoticeProtocolVersion: z.literal(1).optional(),
     nativeRoomContext:z.object({nativeSessionId:z.string(),usedTokens:z.number().nonnegative(),windowTokens:z.number().positive(),observedAt:z.number(),source:z.enum(['claude-sdk','codex-app-server']),measurementId:z.string()}).nullable().optional(),
     // Parent HAPI session id when this session was created by message-level fork
     // (`claude --resume <id> --fork-session`). Lets the web list mark the new

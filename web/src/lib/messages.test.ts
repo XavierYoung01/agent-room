@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { DecryptedMessage } from '@/types/api'
-import { mergeMessages } from '@/lib/messages'
+import { mergeMessages, isPassiveRoomNotice, roomNoticeState } from '@/lib/messages'
 
 function userMessage(partial: Partial<DecryptedMessage> & { id: string }): DecryptedMessage {
     return {
@@ -93,3 +93,13 @@ describe('mergeMessages', () => {
         expect(merged[0]?.status).not.toBe('queued')
     })
 })
+
+it('keeps passive context visible while separating waiting, unknown and native consumption', () => {
+    const content = { role: 'user', content: { type: 'text', text: 'notice' }, meta: {nativeRoomNotice:true} };
+    const message = {...userMessage({id:'notice'}),content};
+    expect(isPassiveRoomNotice(message)).toBe(true);
+    expect(isPassiveRoomNotice(userMessage({id:'action'}))).toBe(false);
+    expect(roomNoticeState(content.meta,null)).toBe('waiting');
+    expect(roomNoticeState({...content.meta,nativeRoomNoticeUncertain:true},null)).toBe('unknown');
+    expect(roomNoticeState(content.meta,100)).toBe('received');
+});

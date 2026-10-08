@@ -673,6 +673,9 @@ export default {
   'queuedMessages.retryFailed': '重试失败',
   'queuedMessages.retryMissing': '消息已不存在',
   'queuedMessages.retryUnavailable': '代理仍在处理这条消息的发送结果',
+  'roomNotice.waiting': '等待安全输入时机',
+  'roomNotice.unknown': '投递待确认，请先检查',
+  'roomNotice.received': '正文已取得',
   'queuedMessages.steeredBadge': '↳ 已介入',
   'queuedMessages.steeredBadgeTitle': '已介入当前进行中的回合',
 

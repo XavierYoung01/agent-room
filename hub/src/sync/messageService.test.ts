@@ -1812,3 +1812,46 @@ describe('MessageService.sweepImmediateQueuedOnSessionEnd — scheduled rows are
         expect(stillQueued.find((m) => m.localId === 'local-future')?.invokedAt).toBeNull()
     })
 })
+
+describe('passive context metadata and legacy independent input',()=>{
+    it('stores/replays a capable notice with the passive flag intact', async()=>{
+        const store=makeStore();try {
+            const session=makeSession(store,'passive');const events:unknown[]=[];
+            const io={of:()=>({to:()=>({emit:(_name:string,value:unknown)=>events.push(value)})})} as unknown as Server;
+            const service=new MessageService(store,io,makePublisher() as unknown as EventPublisher);
+            await service.sendMessage(session.id,{text:'Room notice',localId:'notice',nativeRoomNotice:true});
+            expect(service.sweepImmediateQueuedOnSessionEnd(session.id,Date.now())).toBeNull();
+            service.replayImmediateQueuedMessages(session.id);
+            expect(events).toHaveLength(2);
+            for(const event of events)expect(event).toMatchObject({body:{message:{localId:'notice',content:{meta:{nativeRoomNotice:true}}}}});
+            expect(store.messages.lookupQueuedMessage(session.id,'notice').status).toBe('queued');
+        }finally{store.close()}
+    });
+    it('only fresh independent legacy input reserves notices; duplicate and future inputs do not', async()=>{
+        const store=makeStore();try {
+            const session=makeSession(store,'legacy');let reserves=0;
+            store.rooms.reserveLegacyNotices=()=>{reserves++;return{ids:['notice'],text:'Room #1 · Sender\n\nNotice [仅通知]'}};
+            store.rooms.settleLegacyNotices=()=>{};
+            const service=new MessageService(store,makeIo(()=>{}),makePublisher() as unknown as EventPublisher);
+            await service.sendMessage(session.id,{text:'Action',localId:'input'});
+            const message=store.messages.getMessages(session.id,10)[0];
+            expect(message.content).toMatchObject({content:{text:'Room #1 · Sender\n\nNotice [仅通知]\n\nAction'}});
+            await service.sendMessage(session.id,{text:'Action',localId:'input'});
+            await service.sendMessage(session.id,{text:'Later',localId:'future',scheduledAt:Date.now()+60000});
+            expect(reserves).toBe(1);
+        }finally{store.close()}
+    });
+});
+
+it('compatible forward-disable preserves input and nonempty Room records without notice replay',async()=>{
+    const store=makeStore();try {
+        const session=makeSession(store,'fallback');const room=store.rooms.createRoom('default',1,{commandId:crypto.randomUUID(),name:'After switch',directory:'/tmp',arrangement:''}).snapshot.room;
+        const event=store.rooms.postHumanMessage('default',room.id,1,{commandId:crypto.randomUUID(),text:'Post-cut write',recipientIds:[]}).event;
+        let reserved=0;store.rooms.reserveLegacyNotices=()=>{reserved++;return{ids:['notice'],text:'context'}};
+        const service=new MessageService(store,makeIo(()=>{}),makePublisher() as unknown as EventPublisher);
+        process.env.ROOM_PASSIVE_NOTICES_DISABLED='1';
+        try{await service.sendMessage(session.id,{text:'Action',localId:'input'})}finally{delete process.env.ROOM_PASSIVE_NOTICES_DISABLED}
+        expect(reserved).toBe(0);expect(store.rooms.getRoomEvent('default',room.id,event.id).payload.text).toBe('Post-cut write');
+        expect(store.messages.getMessages(session.id,10)[0].content).toMatchObject({content:{text:'Action'}});
+    }finally{store.close()}
+});

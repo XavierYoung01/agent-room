@@ -39,6 +39,11 @@ export class RoomMessageReadTracker {
         const job = this.send(identity.token, { ...evidence, nativeSessionKey: identity.nativeSessionKey }).catch(() => {})
         this.jobs.add(job); void job.finally(() => this.jobs.delete(job))
     }
+    /** Caller has observed the bound provider's input/history or a model
+     * response after a synchronous native context hook. Queue ACK is insufficient. */
+    confirmNativeInput(deliveryIds: string[]): void {
+        if (deliveryIds.length) this.report({ deliveryIds });
+    }
     async flush(): Promise<void> { await Promise.all([...this.jobs]) }
     private result(value: unknown): void {
         const identity = this.identity()

@@ -54,6 +54,14 @@ export function nativeRoomQuery(config: { prompt: QueryPrompt; options: QueryOpt
         if (event.hook_event_name === 'SessionStart') attest(event.session_id)
         return {}
     }] }] }
+    if (input.roomNoticeContext) options.hooks = { ...options.hooks, PostToolUse: [{ hooks: [async (event, _id, hook) => {
+        if (event.hook_event_name !== 'PostToolUse' || event.session_id !== expectedSessionId || event.agent_id || hook.signal.aborted || abortController.signal.aborted) return {};
+        const additionalContext = await input.roomNoticeContext!();
+        // The callback durably fences the batch before returning. If the
+        // provider kills this hook the outcome stays unknown, never replayed.
+        if (!additionalContext || hook.signal.aborted || abortController.signal.aborted) return {};
+        return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext } };
+    }] }] };
     const stream = query({ prompt: config.prompt as AsyncIterable<SDKUserMessage>, options })
     let contextInFlight = false
     let revision = 0

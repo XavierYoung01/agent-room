@@ -54,7 +54,7 @@ import {
     resolveMessageDeliveryMode,
     type ComposerSendIntent,
 } from '@/lib/messageDelivery'
-import { isQueuedForInvocation } from '@/lib/messages'
+import { isQueuedForInvocation, isPassiveRoomNotice } from '@/lib/messages'
 import { queryKeys } from '@/lib/query-keys'
 import {
     SESSION_CURSOR_CATALOG_SKU_TIMEOUT_MS,
@@ -854,7 +854,7 @@ function SessionChatInner(props: SessionChatProps) {
     // `isQueuedForInvocation` predicate is shared with the window store and the
     // floating bar so the three views never disagree about queued state.
     const visibleMessages = useMemo(
-        () => props.messages.filter((m) => !isQueuedForInvocation(m)),
+        () => props.messages.filter((m) => !isQueuedForInvocation(m) || isPassiveRoomNotice(m)),
         [props.messages]
     )
 

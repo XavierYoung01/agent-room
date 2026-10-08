@@ -32,6 +32,7 @@ export async function claudeRemote(opts: {
     bootstrapMode?: EnhancedMode,
 
     // Dynamic parameters
+    roomNoticeContext?: () => Promise<string | undefined>,
     nextMessage: () => Promise<{ message: string, mode: EnhancedMode, uuid?: string } | null>,
     onReady: (completionEvent?: string) => void | Promise<void>,
     isAborted: (toolCallId: string) => boolean,
@@ -186,6 +187,7 @@ export async function claudeRemote(opts: {
             ? bootstrapMode.allowedTools.concat(opts.allowedTools)
             : opts.allowedTools,
         disallowedTools: bootstrapMode.disallowedTools,
+        roomNoticeContext: opts.roomNoticeContext,
         canCallTool: (toolName: string, input: unknown, options: { signal: AbortSignal }) => opts.canCallTool(toolName, input, mode, options),
         abort: opts.signal,
         pathToClaudeCodeExecutable: getDefaultClaudeCodePath(),

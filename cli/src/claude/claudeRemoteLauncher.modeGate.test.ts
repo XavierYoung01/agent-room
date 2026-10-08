@@ -97,7 +97,8 @@ function createClientStub() {
         emitMessagesConsumed: () => {},
         sendClaudeSessionMessage: () => {},
         sendSessionEvent: () => {},
-        notePendingHubPromptEcho: () => {},
+        setSteerDeliveryState: vi.fn(async () => true),
+        notePendingHubPromptEcho: vi.fn(),
         discardPendingHubPromptEcho: () => {},
         discardPendingHubPromptEchoText: () => {}
     }
@@ -134,6 +135,18 @@ describe('claudeRemoteLauncher mode gate after pending delivery', () => {
         vi.clearAllMocks()
     })
 
+    it('fences passive input durably before the SDK prompt, including a parked mode-change batch', async () => {
+        const client = createClientStub(), {session,queue}=createSession(client);
+        try {
+            queue.pushPassive('context',{permissionMode:'default'},'notice');
+            queue.push('action',{permissionMode:'auto'},'action');
+            harness.finalMessage='context\naction';harness.triggerSwitch=()=>{client.rpcHandlers.get(RPC_METHODS.Switch)?.()};
+            await claudeRemoteLauncher(session as any);
+            expect(harness.spawns).toEqual([{permissionMode:'auto',messages:['context\naction']}]);
+            expect(client.setSteerDeliveryState).toHaveBeenCalledExactlyOnceWith(['notice'],'dispatching');
+            expect(client.setSteerDeliveryState.mock.invocationCallOrder[0]).toBeLessThan(client.notePendingHubPromptEcho.mock.invocationCallOrder[0]);
+        } finally {harness.finalMessage='three';session.stopKeepAlive()}
+    });
     it('a mode switch after a pending-delivered batch still forces a relaunch', async () => {
         const client = createClientStub()
         const { session, queue } = createSession(client)

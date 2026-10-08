@@ -78,7 +78,7 @@ export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManag
     })
     app.post('/room-tools/read-confirmation', async c => {
         const input = z.object({ nativeSessionKey:z.string().min(1).max(200),proof:z.string().max(32000).optional(),
-            responseHash:z.string().regex(/^[a-f0-9]{64}$/).optional(),deliveryIds:z.array(z.string().uuid()).min(1).max(200).optional() }).strict().safeParse(await c.req.json().catch(()=>null))
+            responseHash:z.string().regex(/^[a-f0-9]{64}$/).optional(),deliveryIds:z.array(z.string().min(1).max(512)).min(1).max(200).optional() }).strict().safeParse(await c.req.json().catch(()=>null))
         if (!input.success || Boolean(input.data.proof) === Boolean(input.data.deliveryIds)) return c.json({error:'Invalid reader evidence'},422)
         return run(c, credential => {
             const result = store.rooms.confirmMessageRead(credential,input.data)

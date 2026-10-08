@@ -675,6 +675,9 @@ export default {
   'queuedMessages.retryFailed': 'Retry failed',
   'queuedMessages.retryMissing': 'The message is no longer available',
   'queuedMessages.retryUnavailable': 'The agent is still resolving this delivery',
+  'roomNotice.waiting': 'Waiting for a safe input point',
+  'roomNotice.unknown': 'Delivery unconfirmed; inspect before retrying',
+  'roomNotice.received': 'Context received',
   'queuedMessages.steeredBadge': '↳ Steered',
   'queuedMessages.steeredBadgeTitle': 'Steered into the active turn',
 

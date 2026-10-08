@@ -3,6 +3,7 @@ import { Database } from 'bun:sqlite'
 import { createHmac } from 'node:crypto'
 import { Hono } from 'hono'
 import { RoomStore } from './store'
+import { HapiRoomDeliveryAdapter } from './hapiDeliveryAdapter'
 import { createRoomToolRoutes } from '../web/routes/roomTools'
 const uuid=()=>crypto.randomUUID(), fingerprint='a'.repeat(64)
 const dbs: Database[]=[]
@@ -248,3 +249,53 @@ it('sends minimal context only to wrappers advertising injected protocol v2',()=
  const supervisionId=crypto.randomUUID();f.db.prepare('UPDATE room_events SET payload_json=? WHERE id=?').run(JSON.stringify({provider:'room-supervision',supervisionId,text:'[Supervision round 1] Check owner message #1.\nCurrent task remains pending.\nRead room_read and room_status, fixed tutorial.\nWhen no further supervision is needed, fixed cancel tutorial.'}),message.event.id)
  const supervision=f.store.getDeliveryEnvelope(message.deliveries[0].id).text;expect(supervision).toContain('Current task remains pending');expect(supervision).toContain(supervisionId);expect(supervision).not.toContain('fixed tutorial');expect(supervision).not.toContain('fixed cancel tutorial')
 })
+
+describe('passive notices and legacy carrier',()=>{
+    function notice(f:ReturnType<typeof fixture>) {
+        const worker=f.store.addMember('test',f.room.id,1,{commandId:uuid(),kind:'worker',displayName:'Sender',role:'Sender',provider:'codex',sessionId:'legacy-sender',state:'ready',capabilities:{message:'exact',interrupt:'exact',resume:'exact',takeover:'exact'}}).member;
+        const token=f.store.createWorkerCredential('test',f.room.id,worker.id,1).token;
+        const body={commandId:uuid(),text:'@manager Update [仅通知]',recipientIds:[f.r.memberId]};
+        const result=f.store.postWorkerMessage(token,body);
+        expect(f.store.postWorkerMessage(token,body).deliveries.map(d=>d.id)).toEqual(result.deliveries.map(d=>d.id));
+        return result;
+    }
+    it('creates passive delivery but no reader; next independent input includes it once, even after restart',()=>{
+        const f=fixture(),p=notice(f),carrier=uuid();
+        expect(p.deliveries).toHaveLength(1); expect(f.store.getDeliveryEnvelope(p.deliveries[0].id).notice).toBe(true);
+        expect(f.store.messageReaders('test',f.room.id,1,[p.event.id])).toEqual([]);
+        const batch=f.store.reserveLegacyNotices(f.receipt.hapiSessionId,carrier); expect(batch.ids).toEqual([p.deliveries[0].id]); expect(batch.text).toContain('Update [仅通知]');
+        f.store.settleLegacyNotices(carrier,true);
+        const restarted=new RoomStore(f.db); expect(restarted.reserveLegacyNotices(f.receipt.hapiSessionId,uuid()).ids).toEqual([]);
+        expect(restarted.confirmMessageRead(f.issued.token,{nativeSessionKey:f.receipt.nativeSessionKey,deliveryIds:[carrier]}).marked).toBe(1);
+        expect(f.db.query('PRAGMA foreign_key_check').all()).toEqual([]);
+    });
+    it('never sends a passive flag to an old wrapper; exact capability and process proof are both required',async()=>{
+        const f=fixture(),p=notice(f),delivery=p.deliveries[0],sent:unknown[]=[];
+        const inspection=f.store.nativeDeliveryInspection(delivery)!;
+        const session={id:f.receipt.hapiSessionId,metadata:{nativeRoomNoticeProtocolVersion:0}};
+        const engine={getSessionByNamespace:()=>session,inspectNativeRoomEnrollment:async()=>({hapiSessionId:inspection.hapiSessionId,credentialId:inspection.credentialId,runnerGeneration:inspection.binding.runnerGeneration}),sendMessage:async(_id:string,body:unknown)=>{sent.push(body)}};
+        const adapter=new HapiRoomDeliveryAdapter(f.store,()=>engine as any);
+        expect(await adapter.send(delivery)).toMatchObject({status:'deferred'});expect(sent).toEqual([]);
+        session.metadata.nativeRoomNoticeProtocolVersion=1;
+        expect(await adapter.send(delivery)).toMatchObject({status:'accepted'});
+        expect(sent).toEqual([expect.objectContaining({nativeRoomNotice:true,nativeRoomCredentialId:inspection.credentialId})]);
+        process.env.ROOM_PASSIVE_NOTICES_DISABLED='1';
+        try{expect(await adapter.send(delivery)).toMatchObject({status:'deferred'});expect(sent).toHaveLength(1)}finally{delete process.env.ROOM_PASSIVE_NOTICES_DISABLED}
+    });
+    it('crashed carrier is unknown, cannot replay, and cannot be confirmed with a foreign session key',()=>{
+        const f=fixture(),p=notice(f); f.store.reserveLegacyNotices(f.receipt.hapiSessionId,'carrier');
+        new RoomStore(f.db).recoverInterruptedDeliveries(); expect(f.store.getDeliveryById(p.deliveries[0].id)?.state).toBe('unknown');
+        expect(f.store.reserveLegacyNotices(f.receipt.hapiSessionId,'next').ids).toEqual([]);
+        expect(()=>f.store.confirmMessageRead(f.issued.token,{nativeSessionKey:uuid(),deliveryIds:['carrier']})).toThrow();
+        expect(f.store.reserveLegacyNotices('foreign-session','next').ids).toEqual([]);
+    });
+});
+
+it('HTTP native-chat carrier accepts a bound local ID and rejects arbitrary IDs',async()=>{
+    const f=fixture(),p=accepted(f),carrier='client-legacy-input';
+    f.db.prepare('UPDATE room_deliveries SET native_receipt=? WHERE id=?').run('notice-input:'+carrier,p.deliveries[0].id);
+    const app=new Hono();app.route('/api',createRoomToolRoutes({rooms:f.store} as any,()=>null,'/tmp'));
+    const request=(ids:string[])=>app.request('/api/room-tools/read-confirmation',{method:'POST',headers:{authorization:'Bearer '+f.issued.token,'content-type':'application/json'},body:JSON.stringify({nativeSessionKey:f.receipt.nativeSessionKey,deliveryIds:ids})});
+    expect((await request(['arbitrary'])).status).toBe(401);
+    const reply=await request([carrier]);expect(reply.status).toBe(200);expect((await reply.json() as {marked:number}).marked).toBe(1);
+});

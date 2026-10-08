@@ -64,3 +64,20 @@ it.each(['default','auto','bypassPermissions'] as const)('enables SDK Bypass cap
         expect(control.query.mock.calls.at(-1)![0].options).toMatchObject({permissionMode,allowDangerouslySkipPermissions:true,canUseTool:canCallTool})
     } finally {await stream.return?.()}
 })
+
+it('uses a bound synchronous PostToolUse context hook, rejecting foreign session and cancellation',async()=>{
+    const incoming=new PushableAsyncIterable<SDKMessage>();
+    control.query.mockReturnValue(Object.assign(incoming,{getContextUsage:vi.fn().mockRejectedValue(Error('unsupported')),close:()=>incoming.end()}));
+    const context=vi.fn(async()=> 'Room notice');
+    const stream=nativeRoomQuery({prompt:new PushableAsyncIterable<SDKMessage>(),options:{cwd:'/tmp',roomNoticeContext:context}},'native',Promise.resolve('native'));
+    try {
+        await stream.next();const hook=control.query.mock.calls.at(-1)![0].options.hooks.PostToolUse[0].hooks[0];
+        const controller=new AbortController();
+        expect(await hook({hook_event_name:'PostToolUse',session_id:'foreign'},undefined,{signal:controller.signal})).toEqual({});
+        expect(await hook({hook_event_name:'PostToolUse',session_id:'native',agent_id:'child'},undefined,{signal:controller.signal})).toEqual({});
+        expect(context).not.toHaveBeenCalled();
+        expect(await hook({hook_event_name:'PostToolUse',session_id:'native'},undefined,{signal:controller.signal})).toEqual({hookSpecificOutput:{hookEventName:'PostToolUse',additionalContext:'Room notice'}});
+        controller.abort();expect(await hook({hook_event_name:'PostToolUse',session_id:'native'},undefined,{signal:controller.signal})).toEqual({});
+        expect(context).toHaveBeenCalledOnce();
+    }finally{await stream.return?.()}
+});

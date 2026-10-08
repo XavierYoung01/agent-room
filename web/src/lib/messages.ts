@@ -22,6 +22,19 @@ export function isQueuedForInvocation(msg: DecryptedMessage): boolean {
     return isUserMessage(msg) && msg.invokedAt === null && msg.status !== 'failed'
 }
 
+/** Passive context is visible before consumption; it must never look read. */
+export function isPassiveRoomNotice(msg: DecryptedMessage): boolean {
+    const content = msg.content as { role?: string; meta?: { nativeRoomNotice?: boolean } } | null;
+    return content?.role === 'user' && content.meta?.nativeRoomNotice === true;
+}
+
+export function roomNoticeState(meta: unknown, invokedAt?: number | null): 'waiting' | 'unknown' | 'received' | undefined {
+    const value = meta as { nativeRoomNotice?: boolean; nativeRoomNoticeUncertain?: boolean } | null;
+    if (!value?.nativeRoomNotice) return undefined;
+    if (invokedAt != null) return 'received';
+    return value.nativeRoomNoticeUncertain ? 'unknown' : 'waiting';
+}
+
 function isOptimisticMessage(msg: DecryptedMessage): boolean {
     return Boolean(msg.localId && msg.id === msg.localId)
 }

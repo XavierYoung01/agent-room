@@ -1,5 +1,5 @@
 import { unwrapRoleWrappedRecordEnvelope } from '@hapi/protocol/messages'
-import { safeStringify } from '@hapi/protocol'
+import { safeStringify, isObject } from '@hapi/protocol'
 import type { DecryptedMessage } from '@/types/api'
 import type { NormalizedMessage } from '@/chat/types'
 import { isCodexContent, isSkippableAgentContent, normalizeAgentRecord } from '@/chat/normalizeAgent'
@@ -21,7 +21,7 @@ export function normalizeDecryptedMessage(message: DecryptedMessage): Normalized
     }
 
     if (record.role === 'user') {
-        const normalized = normalizeUserRecord(message.id, message.localId, message.createdAt, record.content, record.meta)
+        const normalized = normalizeUserRecord(message.id, message.localId, message.createdAt, record.content, message.deliveryState === 'indeterminate' && isObject(record.meta) && record.meta.nativeRoomNotice ? { ...record.meta, nativeRoomNoticeUncertain: true } : record.meta)
         return normalized
             ? { ...normalized, status: message.status, originalText: message.originalText, invokedAt: message.invokedAt, steered: message.steered }
             : {

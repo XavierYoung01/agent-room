@@ -119,6 +119,11 @@ export class SharedCodexRoot {
                 if (this.closed || this.stopping) return;
                 const id = localId ?? randomUUID();
                 const text = formatMessageWithAttachments(message.content.text, message.content.attachments);
+                if (message.meta?.nativeRoomNotice) {
+                    const waiting = this.permissions.hasPending();
+                    await this.queue.notice(id, buildUserInputFromMessage(text), waiting ? undefined : this.currentTurn);
+                    return;
+                }
                 const resolved = text.trim().startsWith('/') ? await this.queue.command(id, () => this.command(text)) : text;
                 if (resolved === null) { this.session.emitMessagesConsumed([id], { clearQueuedThinkingGrace: true }); return; }
                 await this.queue.enqueue(id, buildUserInputFromMessage(resolved), this.interrupted);
@@ -190,11 +195,12 @@ export class SharedCodexRoot {
         this.queue = new SharedCodexQueue(this.client, threadId, join(this.host.directory, `${this.session.sessionId}.queue.json`),
             (ids, steered) => this.session.emitMessagesConsumed(ids, { steered }), ids => this.session.emitSteerIndeterminate(ids),
             (id, input) => this.session.syncNativeQueuedMessage(id, input === null ? null : inputText(input)),
-            ids => this.session.setSteerDeliveryState(ids, 'queued'));
+            ids => this.session.setSteerDeliveryState(ids, 'queued'),
+            ids => this.session.roomMessageReads.confirmNativeInput(ids));
         await this.queue.load();
         this.projection = new SharedCodexProjection(this.session, threadId, id => this.queue.committed(id));
         this.session.updateMetadata(metadata => ({ ...metadata, codexSessionId: threadId,
-            ...(this.session.nativeRoomEnrollment ? {nativeRoomProtocolVersion:NATIVE_ROOM_PROTOCOL_VERSION} : {}),
+            ...(this.session.nativeRoomEnrollment ? {nativeRoomProtocolVersion:NATIVE_ROOM_PROTOCOL_VERSION,nativeRoomNoticeProtocolVersion:1} : {}),
             codexStoreFingerprint: this.host.codexStoreFingerprint, capabilities: {
             ...metadata.capabilities, concurrentClients: true, terminal: true,
             // In-place rewind needs a native + hub commit barrier. Do not
