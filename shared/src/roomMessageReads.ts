@@ -8,7 +8,7 @@ export function isRoomConversationMessage(event: Pick<RoomEvent, 'kind' | 'paylo
     return event.kind === 'message' || event.kind === 'reminder_received'
 }
 export function isRoomSystemNotice(event: Pick<RoomEvent, 'kind' | 'payload'>): boolean {
-    return ['room_created', 'room_deleted', 'room_restored', 'room_renamed', 'member_added',
+    return ['room_created', 'room_deleted', 'room_restored', 'room_renamed', 'room_settings_updated', 'member_added',
         'member_removed', 'member_renamed', 'member_controlled', 'arrangement_amended'].includes(event.kind)
         || (event.payload.provider === 'room-supervision' && ['created', 'cancelled'].includes(String(event.payload.action)))
 }

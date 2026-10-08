@@ -1,5 +1,3 @@
-import { preferredRoomSkillsEnabled } from '../../rooms/skillPreferences'
-import { RoomSkillNamesSchema, roomSkillPreferences } from '@hapi/protocol/roomSkills'
 import { localRoomRunner } from '../../rooms/localRunner'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
@@ -105,39 +103,24 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
         return c.json(await engine.listCodexModelsForSession(session.id))
     })
     app.get('/rooms/:id/native/agents/:memberId/skills', async c => {
-        const { engine, session, member } = readableSession(c.get('namespace'), c.req.param('id'), c.get('userId'), c.req.param('memberId'))
-        c.header('Cache-Control', 'no-store')
-        const preferences = roomSkillPreferences(session.metadata?.roomSkillPreferences)
-        if (!preferredRoomSkillsEnabled()) return c.json({ success: false, preferences, error: 'Skill preferences are paused in recovery mode' })
-        if (!session.active) return c.json({ success: false, preferences, error: 'Connect or resume this Agent to load its skills' })
-        if (member.provider === 'claude' && session.metadata?.nativeRoomProtocolVersion === 2 && session.metadata?.nativeRoomSkillsCatalogVersion !== 1)
-            return c.json({ success: false, preferences, error: 'Resume this same Claude session to refresh its skill catalog' })
-        const catalog = await engine.listSkills(session.id, member.provider)
-        if (!catalog.success) return c.json({ success: false, preferences, error: catalog.error || 'Skill catalog unavailable' })
-        const skills = (catalog.skills ?? []).filter(skill => RoomSkillNamesSchema.safeParse([skill.name]).success)
-            .map(skill => ({ name: skill.name, description: skill.description?.slice(0, 2000) }))
-        // No provider paths, credentials, or cross-session catalogs are returned.
-        if (skills.length > 1000) return c.json({ success: false, preferences, error: 'Skill catalog exceeds the supported limit' })
-        return c.json({ success: true, preferences, skills })
-    })
-    app.put('/rooms/:id/native/agents/:memberId/skills', body, async c => {
-        const input = z.object({ expectedControlEpoch: z.number().int().nonnegative(), revision: z.number().int().nonnegative(), names: RoomSkillNamesSchema }).strict().parse(await c.req.json())
-        if (!preferredRoomSkillsEnabled()) throw new RoomConflictError('Skill preferences are paused in recovery mode')
         const namespace = c.get('namespace'), roomId = c.req.param('id'), memberId = c.req.param('memberId'), userId = c.get('userId')
-        const target = store.rooms.nativeOwnerSession(namespace, roomId, userId, memberId, input.expectedControlEpoch)
-        const { engine, session } = readableSession(namespace, roomId, userId, memberId)
-        if (!session.active) throw new RoomConflictError('Connect or resume this Agent before changing skill preferences')
-        if (input.names.length) {
-            if (session.metadata?.flavor === 'claude' && session.metadata.nativeRoomProtocolVersion === 2 && session.metadata.nativeRoomSkillsCatalogVersion !== 1)
-                throw new RoomConflictError('Resume this same Claude session to refresh its skill catalog')
-            const catalog = await engine.listSkills(session.id, target.member.provider)
-            if (!catalog.success) throw new RoomConflictError('Skill catalog unavailable; preferences were not changed')
-            const available = new Set((catalog.skills ?? []).map(skill => skill.name))
-            if (input.names.some(name => !available.has(name))) throw new RoomConflictError('A selected skill is no longer available; refresh the list')
-        }
-        // Recheck after asynchronous discovery; a control change cannot save into an old identity.
-        store.rooms.nativeOwnerSession(namespace, roomId, userId, memberId, input.expectedControlEpoch)
-        return c.json({ preferences: engine.setRoomSkillPreferences(namespace, session.id, input.revision, input.names), applies: 'next-input', restriction: false })
+        const { engine, session, member } = readableSession(namespace, roomId, userId, memberId)
+        c.header('Cache-Control', 'no-store')
+        if (member.provider !== 'codex') return c.json({ success: false, error: 'This provider does not expose a native skill catalog' })
+        if (!session.active) return c.json({ success: false, error: 'Connect or resume this Agent to load its skills' })
+        let catalog
+        try { catalog = await engine.listSkills(session.id, member.provider) }
+        catch { return c.json({ success: false, error: 'Skill catalog unavailable' }) }
+        const current = readableSession(namespace, roomId, userId, memberId)
+        if (current.session.id !== session.id || current.member.controlEpoch !== member.controlEpoch)
+            return c.json({ success: false, error: 'Agent binding changed; refresh the skill catalog' },409)
+        if (!catalog.success) return c.json({ success: false, error: 'Skill catalog unavailable' })
+        if (catalog.source !== 'provider-api') return c.json({ success: false, error: 'Resume this same Agent to load its native skill catalog' })
+        if ((catalog.skills?.length ?? 0) > 1000) return c.json({ success: false, error: 'Skill catalog exceeds the supported limit' })
+        // Only provider-reported summaries; no paths, credentials, or legacy preferences.
+        const skills = (catalog.skills ?? []).filter(skill => typeof skill.name === 'string' && skill.name.length > 0 && skill.name.length <= 128)
+            .map(skill => ({ name: skill.name, description: skill.description?.slice(0, 2000) }))
+        return c.json({ success: true, source: 'provider-api', skills })
     })
     app.get('/rooms/:id/native/agents/:memberId/generated-images/:imageId', async c => {
         const { engine, session } = readableSession(c.get('namespace'),c.req.param('id'),c.get('userId'),c.req.param('memberId'))

@@ -320,6 +320,7 @@ export class RoomStore {
                 UNIQUE(room_id, seq), UNIQUE(room_id, command_id), UNIQUE(room_id, external_event_id)
             );
             CREATE INDEX IF NOT EXISTS idx_room_events_page ON room_events(room_id, seq);
+            CREATE INDEX IF NOT EXISTS idx_room_events_kind_page ON room_events(room_id, kind, seq);
             CREATE TABLE IF NOT EXISTS room_assignments (
                 id TEXT PRIMARY KEY, room_id TEXT NOT NULL, owner_member_id TEXT NOT NULL, instruction_revision INTEGER NOT NULL,
                 accepted_delivery_id TEXT, native_turn_id TEXT, status TEXT NOT NULL, outcome TEXT,
@@ -3586,6 +3587,7 @@ export class RoomStore {
 
     /** A human message starts Manager supervision unless one is already active in the room. */
     private ensureManagerSupervision(room: RoomRow, source: RoomEvent): void {
+        if (!this.readRoomSettings(room.id).autoSupervision) return
         const now = Date.now()
         const { firstDelayMs, intervalMs } = this.supervisionConfig
         // The partial unique index keeps this to one active supervision per room, even under races.
@@ -3594,6 +3596,54 @@ export class RoomStore {
             (id, room_id, state, source_event_id, cycle, interval_ms, next_wake_at, created_at, updated_at)
             VALUES (?, ?, 'active', ?, 0, ?, ?, ?, ?)`)
             .run(crypto.randomUUID(), room.id, source.id, intervalMs, now + firstDelayMs, now, now)
+    }
+
+    private readRoomSettings(roomId: string): { autoSupervision: boolean; revision: number } {
+        // Settings are durable, owner-authored events in the existing Room journal.
+        // No new table/schema or native Agent configuration is required.
+        const row = this.db.prepare("SELECT seq,payload_json FROM room_events WHERE room_id=? AND kind='room_settings_updated' ORDER BY seq DESC LIMIT 1")
+            .get(roomId) as { seq: number; payload_json: string } | undefined
+        return row ? { autoSupervision: parseJson<{ autoSupervision: boolean }>(row.payload_json).autoSupervision, revision: row.seq }
+            : { autoSupervision: true, revision: 0 }
+    }
+
+    roomSettings(namespace: string, roomId: string, userId: number): { autoSupervision: boolean; revision: number } {
+        const room = this.requireRoom(namespace, roomId)
+        if (room.owner_user_id !== userId) throw new RoomAuthorizationError('Only the room owner can view Room settings')
+        return this.readRoomSettings(roomId)
+    }
+
+    updateRoomSettings(namespace: string, roomId: string, userId: number,
+        input: { commandId: string; expectedRevision: number; autoSupervision: boolean }):
+        { settings: { autoSupervision: boolean; revision: number }; namespace: string; event: RoomEvent; inserted: boolean } {
+        return this.db.transaction(() => {
+            const room = this.requireActiveRoom(namespace, roomId)
+            if (room.owner_user_id !== userId) throw new RoomAuthorizationError('Only the room owner can change Room settings')
+            const prior = this.db.prepare('SELECT * FROM room_events WHERE room_id=? AND command_id=?').get(roomId, input.commandId) as EventRow | undefined
+            if (prior) {
+                const payload = parseJson<Record<string, unknown>>(prior.payload_json)
+                if (prior.kind !== 'room_settings_updated' || payload.autoSupervision !== input.autoSupervision || payload.expectedRevision !== input.expectedRevision) {
+                    throw new RoomConflictError('Command ID was already used for a different request')
+                }
+                return { settings: this.readRoomSettings(roomId), namespace: room.namespace, event: mapEvent(prior), inserted: false }
+            }
+            if (this.readRoomSettings(roomId).revision !== input.expectedRevision) throw new RoomConflictError('Room settings changed; refresh and try again')
+            const now = Date.now()
+            if (!input.autoSupervision) {
+                // Only unsent supervision wakes can be canceled. Ordinary input and
+                // sending/unknown/accepted deliveries remain intact and never replay.
+                this.db.prepare(`UPDATE room_deliveries SET state='canceled',updated_at=?,last_error='Automatic supervision disabled'
+                    WHERE room_id=? AND state='pending' AND event_id IN
+                    (SELECT event_id FROM room_reminder_receipts WHERE room_id=? AND provider='room-supervision')`)
+                    .run(now, roomId, roomId)
+                this.db.prepare(`UPDATE room_manager_supervisions SET state='cancelled',ended_by=?,
+                    end_reason='automatic supervision disabled',ended_at=?,updated_at=? WHERE room_id=? AND state='active'`)
+                    .run(`human:${userId}`, now, now, roomId)
+            }
+            const event = this.insertEvent(roomId, input.commandId, humanActor(userId), 'room_settings_updated',
+                { autoSupervision: input.autoSupervision, expectedRevision: input.expectedRevision })
+            return { settings: { autoSupervision: input.autoSupervision, revision: event.seq }, namespace: room.namespace, event, inserted: true }
+        })()
     }
 
     activeManagerSupervision(namespace: string, roomId: string, userId: number): { id: string; cycle: number; nextWakeAt: number; sourceEventId: string } | null {
@@ -3660,7 +3710,7 @@ export class RoomStore {
         for (const row of due) {
             const result = this.db.transaction(() => {
                 const room = this.db.prepare('SELECT * FROM room_rooms WHERE id=?').get(row.room_id) as RoomRow | undefined
-                if (!room || room.lifecycle_state !== 'active') {
+                if (!room || room.lifecycle_state !== 'active' || !this.readRoomSettings(room.id).autoSupervision) {
                     this.db.prepare("UPDATE room_manager_supervisions SET state='stopped', end_reason='room is not active', ended_at=?, updated_at=? WHERE id=? AND state='active'").run(now, now, row.id)
                     return null
                 }
@@ -3719,7 +3769,7 @@ export class RoomStore {
         if (cancelled.changes !== 1) throw new RoomConflictError('That supervision is not active in this room')
         const event = this.insertEvent(room.id, commandId, actor, 'reminder_received', {
             provider: 'room-supervision', supervisionId, action: 'cancelled',
-            text: `Manager supervision ${supervisionId} was cancelled by ${actor.displayName}. The next owner message starts a new one.`
+            text: `Manager supervision ${supervisionId} was cancelled by ${actor.displayName}.${this.readRoomSettings(room.id).autoSupervision ? ' The next owner message starts a new one.' : ''}`
         })
         return { namespace: room.namespace, event, inserted: true }
     }

@@ -467,7 +467,7 @@ export class SharedCodexRoot {
             const response = await this.client.listSkills({ cwds: [this.bootstrap.workingDirectory], forceReload: true });
             const inventory = response.data?.find(item => item.cwd === this.bootstrap.workingDirectory);
             if (!inventory || inventory.errors?.length) return { success: false, error: 'Native skill catalog unavailable' };
-            return { success: true, skills: inventory.skills.filter(skill => skill.enabled).map(skill => ({ name: skill.name, description: skill.description })) };
+            return { success: true, source: 'provider-api', skills: inventory.skills.filter(skill => skill.enabled).map(skill => ({ name: skill.name, description: skill.description })) };
         });
         rpc.registerHandler(RPC_METHODS.ListCodexModels, async raw => {
             const models = []; let cursor: string | undefined;

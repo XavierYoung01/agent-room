@@ -362,6 +362,12 @@ describe('shared steering availability', () => {
 
 it('reports only enabled skills for the bound root without paths or input', async () => {
     const f = await fixture(); await f.root.activate()
-    expect(await f.rpc.get(RPC_METHODS.ListSkills)!({})).toEqual({ success: true, skills: [{ name: 'review', description: 'Review' }] })
+    const list = vi.spyOn(f.root.client, 'listSkills')
+    expect(await f.rpc.get(RPC_METHODS.ListSkills)!({})).toEqual({ success: true, source: 'provider-api', skills: [{ name: 'review', description: 'Review' }] })
+    await f.rpc.get(RPC_METHODS.ListSkills)!({})
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(list.mock.calls.every(([input]) => input.forceReload === true)).toBe(true)
+    list.mockResolvedValueOnce({data:[{cwd:'/other-workspace',skills:[]}]})
+    expect(await f.rpc.get(RPC_METHODS.ListSkills)!({})).toEqual({success:false,error:'Native skill catalog unavailable'})
     expect(f.native.queue).toHaveLength(0)
 })

@@ -744,6 +744,7 @@ export default {
   'settings.title': '设置',
   'settings.hub.description': '选择一个分类，按你的工作方式调整 Agent Room。',
   'settings.hub.voice.summary': '声音、语言和行为',
+  'settings.room.title': '房间',
   'settings.general.title': '通用',
   'settings.storage.title': '存储空间',
   'settings.storage.summary': 'Hub 数据库用量',

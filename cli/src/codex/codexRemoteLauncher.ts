@@ -3473,21 +3473,21 @@ class CodexRemoteLauncher extends RemoteLauncherBase {
                 cwds: [session.path],
                 forceReload
             });
-            const inventory = response.data?.find(entry => entry.cwd === session.path)
-                ?? response.data?.[0];
-            if (!inventory || (inventory.skills.length === 0 && (inventory.errors?.length ?? 0) > 0)) {
+            const inventory = response.data?.find(entry => entry.cwd === session.path);
+            if (!inventory || (inventory.errors?.length ?? 0) > 0) {
                 throw new Error('skills/list returned no usable inventory');
             }
             nativeSkills = inventory.skills.filter(skill => skill.enabled);
             if (!nativeSkillsAvailable) {
                 nativeSkillsAvailable = true;
-                session.client.rpcHandlerManager.registerHandler(RPC_METHODS.ListSkills, async () => ({
-                    success: true,
-                    skills: nativeSkills.map(skill => ({
-                        name: skill.name,
-                        description: skill.description
-                    }))
-                }));
+                session.client.rpcHandlerManager.registerHandler(RPC_METHODS.ListSkills, async () => {
+                    await refreshNativeSkills(true);
+                    return {
+                        success: true,
+                        source: 'provider-api',
+                        skills: nativeSkills.map(skill => ({ name: skill.name, description: skill.description }))
+                    };
+                });
             }
         };
 

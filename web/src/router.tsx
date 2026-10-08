@@ -5,6 +5,7 @@ import RoomsPage from '@/routes/rooms'
 import SettingsLayout from '@/routes/settings/layout'
 import SettingsHubPage from '@/routes/settings'
 import SettingsGeneralPage from '@/routes/settings/general'
+import SettingsRoomPage from '@/routes/settings/room'
 import SettingsDisplayPage from '@/routes/settings/display'
 import SettingsChatPage from '@/routes/settings/chat'
 import SettingsVoicePage from '@/routes/settings/voice'
@@ -81,6 +82,12 @@ const settingsGeneralRoute = createRoute({
     component: SettingsGeneralPage,
 })
 
+const settingsRoomRoute = createRoute({
+    getParentRoute: () => settingsRoute,
+    path: 'room',
+    component: SettingsRoomPage,
+})
+
 const settingsDisplayRoute = createRoute({
     getParentRoute: () => settingsRoute,
     path: 'display',
@@ -150,6 +157,7 @@ export const routeTree = rootRoute.addChildren([
     legacySessionPathRoute,
     browseRoute,
     settingsRoute.addChildren([
+        settingsRoomRoute,
         settingsIndexRoute,
         settingsGeneralRoute,
         settingsDisplayRoute,

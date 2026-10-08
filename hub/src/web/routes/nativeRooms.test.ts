@@ -23,7 +23,8 @@ function fixture(directory='/tmp') {
     let stopOutcome: 'stopped'|'unknown' = 'stopped'
     const inspections: Array<{operationId:string;hapiSessionId:string;inspectOnly?:true}> = []
     const skillRequests:Array<{sessionId:string;flavor?:string}>=[]
-    const skillWrites:Array<{namespace:string;sessionId:string;revision:number;names:string[]}>=[]
+    let skillSource:string|undefined='provider-api'
+    let skillFailure=false
     let afterSkillCatalog = () => {}
     let skillNames=[{name:"project-docs",description:"Project records"},{name:"frontend-design",description:"UI"}]
     const configRequests:Array<{sessionId:string;config:unknown}>=[]
@@ -49,8 +50,7 @@ function fixture(directory='/tmp') {
             fileRequests.push({sessionId,path})
             return {success:true,content:btoa('hello')}
         },
-        listSkills:async(sessionId:string,flavor?:string)=>{skillRequests.push({sessionId,flavor});afterSkillCatalog();return {success:true,skills:skillNames}},
-        setRoomSkillPreferences:(namespace:string,sessionId:string,revision:number,names:string[])=>{skillWrites.push({namespace,sessionId,revision,names});return {revision:revision+1,names}},
+        listSkills:async(sessionId:string,flavor?:string)=>{skillRequests.push({sessionId,flavor});afterSkillCatalog();return {success:!skillFailure,source:skillSource,skills:skillNames}},
         listCodexModelsForSession: async () => ({success:true,models:[{id:'codex-model',isDefault:defaultReported}]}),
         readGeneratedImage: async () => ({success:true,content:btoa('media'),mimeType:'image/png',fileName:'image.png'}),
         inspectNativeRoomEnrollment: async () => { onInspect(); return {} },
@@ -64,7 +64,7 @@ function fixture(directory='/tmp') {
     app.use('*',async(c,next) => { c.set('namespace',c.req.header('ns') || 'test'); c.set('userId',Number(c.req.header('uid') || 1)); await next() })
     app.route('/',createNativeRoomsRoutes({rooms} as Store,()=>engine))
     const input = { commandId:crypto.randomUUID(),role:'worker',displayName:'Worker',provider:'codex',workspace:'/private/tmp',machineId:'machine' }
-    return {db,rooms,room,app,input,onSkills:(fn:()=>void)=>{afterSkillCatalog=fn},skillRequests,skillWrites,setSkillNames:(names:typeof skillNames)=>{skillNames=names},pageRequests,fileRequests,configRequests,savedRequests,launches:()=>launches,stops:()=>stops,
+    return {db,rooms,room,app,input,onSkills:(fn:()=>void)=>{afterSkillCatalog=fn},skillRequests,setSkillSource:(source:string|undefined)=>{skillSource=source},setSkillFailure:(failed:boolean)=>{skillFailure=failed},setSkillNames:(names:typeof skillNames)=>{skillNames=names},pageRequests,fileRequests,configRequests,savedRequests,launches:()=>launches,stops:()=>stops,
         setNativeSession: (value: typeof nativeSession) => { nativeSession = value },
         setDefaultReported:(value:boolean)=>{defaultReported=value},
         inspections,setStopOutcome:(value:'stopped'|'unknown')=>{stopOutcome=value},
@@ -96,20 +96,28 @@ describe('native Room owner API',()=> {
             expect((await f.app.request(path+'/codex-models')).status).toBe(200)
             const skills = await f.app.request(path+'/skills')
             expect(skills.status).toBe(200)
-            expect(await skills.json()).toMatchObject({success:true,preferences:{revision:0,names:[]},skills:[{name:'project-docs'},{name:'frontend-design'}]})
+            expect(await skills.json()).toMatchObject({success:true,source:'provider-api',skills:[{name:'project-docs'},{name:'frontend-design'}]})
             expect((await f.app.request(path+'/skills',{headers:{uid:'2'}})).status).toBe(403)
             expect((await f.app.request(path+'/skills',{headers:{ns:'other'}})).status).toBe(404)
-            const saveSkills=(body:unknown,headers:Record<string,string>={})=>f.app.request(path+'/skills',{method:'PUT',headers:{'content-type':'application/json',...headers},body:JSON.stringify(body)})
-            const prefs={expectedControlEpoch:member.controlEpoch,revision:0,names:['project-docs','frontend-design']}
-            expect((await saveSkills(prefs,{uid:'2'})).status).toBe(403)
-            expect((await saveSkills(prefs,{ns:'other'})).status).toBe(404)
-            expect((await saveSkills({...prefs,expectedControlEpoch:member.controlEpoch+1})).status).toBe(409)
-            expect((await saveSkills({...prefs,names:['missing']})).status).toBe(409)
-            expect((await saveSkills({...prefs,names:Array(51).fill('project-docs')})).status).toBe(422)
-            expect((await saveSkills({...prefs,names:['bad\nname']})).status).toBe(422)
-            expect(f.skillWrites).toHaveLength(0)
-            expect((await saveSkills(prefs)).status).toBe(200)
-            expect(f.skillWrites).toEqual([{namespace:'test',sessionId:receipt.hapiSessionId,revision:0,names:prefs.names}])
+            expect(skills.headers.get('Cache-Control')).toBe('no-store')
+            const readonlyBody=await (await f.app.request(path+'/skills')).json() as Record<string,unknown>
+            expect('preferences' in readonlyBody).toBe(false)
+            expect((await f.app.request(path+'/skills',{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({names:['review']})})).status).toBe(404)
+            f.setSkillSource(undefined)
+            expect(await (await f.app.request(path+'/skills')).json()).toMatchObject({success:false,error:'Resume this same Agent to load its native skill catalog'})
+            f.setSkillSource('filesystem')
+            expect(await (await f.app.request(path+'/skills')).json()).toMatchObject({success:false})
+            f.setSkillSource('provider-api');f.setSkillFailure(true)
+            expect(await (await f.app.request(path+'/skills')).json()).toMatchObject({success:false,error:'Skill catalog unavailable'})
+            f.setSkillFailure(false);f.setSkillNames(Array.from({length:1001},(_,i)=>({name:'s'+i,description:'test'})))
+            expect(await (await f.app.request(path+'/skills')).json()).toMatchObject({success:false,error:'Skill catalog exceeds the supported limit'})
+            f.setSkillNames([{name:'fresh',description:'updated'}])
+            expect(await (await f.app.request(path+'/skills')).json()).toMatchObject({success:true,skills:[{name:'fresh'}]})
+            const calls=f.skillRequests.length
+            f.db.prepare("UPDATE room_members SET provider='claude' WHERE id=?").run(member.id)
+            expect(await (await f.app.request(path+'/skills')).json()).toMatchObject({success:false,error:'This provider does not expose a native skill catalog'})
+            expect(f.skillRequests.length).toBe(calls)
+            f.db.prepare("UPDATE room_members SET provider='codex' WHERE id=?").run(member.id)
 
             const media=await f.app.request(path+'/generated-images/image-1')
             expect(media.status).toBe(200)
@@ -143,10 +151,10 @@ describe('native Room owner API',()=> {
             expect(f.configRequests).toHaveLength(2)
             f.setDefaultReported(true)
             f.onSkills(()=>{f.db.prepare('UPDATE room_members SET control_epoch=control_epoch+1 WHERE id=?').run(member.id)})
-            expect((await saveSkills(prefs)).status).toBe(409)
-            expect(f.skillWrites).toHaveLength(1)
+            expect((await f.app.request(path+'/skills')).status).toBe(409)
             f.onSkills(()=>{})
             f.setNativeSession({id:receipt.hapiSessionId,active:false,thinking:false,thinkingAt:0})
+            expect(await (await f.app.request(path+'/skills')).json()).toMatchObject({success:false,error:'Connect or resume this Agent to load its skills'})
             expect((await configure(config)).status).toBe(409)
             expect(f.configRequests).toHaveLength(2)
             const manager=f.rooms.getSnapshot('test',f.room.id).members.find(item=>item.kind==='manager')!

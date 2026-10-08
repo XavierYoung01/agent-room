@@ -131,6 +131,7 @@ export function eventText(event: RoomEvent, members: RoomMember[]): string {
     if (event.kind === 'message') return String(event.payload.text ?? '') || (Array.isArray(event.payload.images) ? 'Image message' : '')
     if (event.kind === 'room_created') return 'Room created.'
     if (event.kind === 'room_renamed') return 'Room renamed.'
+    if (event.kind === 'room_settings_updated') return event.payload.autoSupervision ? 'Automatic supervision enabled.' : 'Automatic supervision disabled.'
     if (event.kind === 'room_deleted') return 'Room archived. Messages, deliveries and automation are paused; terminal sessions continue running.'
     if (event.kind === 'room_restored') return 'Room restored. Canceled deliveries were not replayed.'
     if (event.kind === 'room_termination_requested') return 'Owner requested Room closure and exact cleanup of Room-created Agents. External Agents remain running.'

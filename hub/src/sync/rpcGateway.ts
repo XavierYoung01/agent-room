@@ -460,6 +460,7 @@ export class RpcGateway {
     }
 
     async listSkills(sessionId: string, flavor?: string): Promise<{
+        source?: 'provider-api'
         success: boolean
         skills?: Array<{ name: string; description?: string }>
         error?: string

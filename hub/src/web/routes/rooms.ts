@@ -18,6 +18,7 @@ import {
     RoomMemberCreateSchema,
     RoomOwnerMentionReadsSchema,
     RoomSupervisionCancelSchema,
+    RoomSettingsUpdateSchema,
     RoomMemberRemoveSchema,
     RoomMemberRenameSchema,
     RoomOwnedWorkerCreateSchema,
@@ -420,6 +421,23 @@ export function createRoomsRoutes(store: Store, getSseManager: () => SSEManager 
             const result = store.rooms.renameMember(c.get('namespace'), c.req.param('id'), c.req.param('member'), c.get('userId'), parsed.data)
             if (result.inserted) { broadcast(c.get('namespace'), result.event); wakeManager?.(c.get('namespace'), c.req.param('id')) }
             return c.json(result)
+        } catch (error) { return roomError(c, error) }
+    })
+
+    app.get('/rooms/:id/settings', (c) => {
+        try {
+            c.header('Cache-Control', 'no-store')
+            return c.json({ settings: store.rooms.roomSettings(c.get('namespace'), c.req.param('id'), c.get('userId')) })
+        } catch (error) { return roomError(c, error) }
+    })
+
+    app.put('/rooms/:id/settings', async (c) => {
+        const parsed = RoomSettingsUpdateSchema.safeParse(await c.req.json().catch(() => null))
+        if (!parsed.success) return c.json({ error: 'Invalid Room settings' }, 400)
+        try {
+            const result = store.rooms.updateRoomSettings(c.get('namespace'), c.req.param('id'), c.get('userId'), parsed.data)
+            if (result.inserted) broadcast(result.namespace, result.event)
+            return c.json({ settings: result.settings })
         } catch (error) { return roomError(c, error) }
     })
 

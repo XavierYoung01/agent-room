@@ -410,6 +410,14 @@ export class ApiClient {
         return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/manager-supervision-summary`)
     }
 
+    async getRoomSettings(roomId: string): Promise<{ settings: import('@hapi/protocol/rooms').RoomSettings }> {
+        return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/settings`)
+    }
+
+    async updateRoomSettings(roomId: string, input: { commandId: string; expectedRevision: number; autoSupervision: boolean }): Promise<{ settings: import('@hapi/protocol/rooms').RoomSettings }> {
+        return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/settings`, { method: 'PUT', body: JSON.stringify(input) })
+    }
+
     async cancelRoomManagerSupervision(roomId: string, supervisionId: string, commandId: string): Promise<unknown> {
         return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/manager-supervision/${encodeURIComponent(supervisionId)}/cancel`, {
             method: 'POST', body: JSON.stringify({ commandId })

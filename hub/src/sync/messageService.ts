@@ -1,5 +1,3 @@
-import { preferredRoomSkillsEnabled } from '../rooms/skillPreferences'
-import { withPreferredRoomSkills } from '@hapi/protocol/roomSkills'
 import { passiveNoticesEnabled } from '../rooms/passiveNoticePolicy'
 import {
     HAPI_SESSION_EXPORT_SCHEMA_VERSION,
@@ -874,8 +872,7 @@ export class MessageService {
             && this.store.messages.lookupQueuedMessage(sessionId, localId).status === 'absent'
             && (payload.scheduledAt == null || payload.scheduledAt <= Date.now());
         const notices = legacy ? this.store.rooms.reserveLegacyNotices(sessionId, localId) : { ids: [], text: '' };
-        const rawText = notices.ids.length ? notices.text + '\n\n' + payload.text : payload.text;
-        const text = payload.nativeRoomNotice || !preferredRoomSkillsEnabled() ? rawText : withPreferredRoomSkills(rawText, (metadata as { roomSkillPreferences?: unknown } | null)?.roomSkillPreferences);
+        const text = notices.ids.length ? notices.text + '\n\n' + payload.text : payload.text;
         const sentFrom = payload.sentFrom ?? 'webapp'
         const deliveryMode = getNormalizedDeliveryMode(
             this.store.sessions.getSession(sessionId)?.metadata,

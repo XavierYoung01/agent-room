@@ -1856,8 +1856,8 @@ it('compatible forward-disable preserves input and nonempty Room records without
     }finally{store.close()}
 });
 
-describe('Room preferred skills enter only later independent inputs', () => {
-    it('retains the prompt, exact recipient and original stored input on duplicate retry', async () => {
+describe('Retired Room skill preferences stay inert', () => {
+    it('does not inject legacy preferences into new inputs or rewrite historical retries', async () => {
         const store = makeStore()
         try {
             const a = store.sessions.getOrCreateSession('skill-a', { path: '/tmp', host: 'test', roomSkillPreferences: { revision: 1, names: ['project-docs'] } }, null, 'default')
@@ -1865,12 +1865,16 @@ describe('Room preferred skills enter only later independent inputs', () => {
             const service = new MessageService(store, makeIo(() => {}), makePublisher() as any)
             await service.sendMessage(a.id, { text: 'build page', localId: 'task-one' })
             const first = store.messages.getMessages(a.id, 10)[0]!
-            expect(JSON.stringify(first.content)).toContain('$project-docs')
+            expect(first.content).toMatchObject({content:{text:'build page'}})
+            // An already stored old prompt stays untouched even when a new input has no hint.
+            const historical = store.messages.addMessage(a.id, {role:'user',content:{type:'text',text:'old <room_skill_preferences>$review</room_skill_preferences>'}}, 'historical-skill')
+            await service.sendMessage(a.id,{text:'retry without hint',localId:'historical-skill'})
+            expect(store.messages.getMessages(a.id,10).find(row=>row.localId==='historical-skill')!.content).toEqual(historical.content)
             const current = store.sessions.getSession(a.id)!
             store.sessions.updateSessionMetadata(a.id, { ...(current.metadata as object), roomSkillPreferences: { revision: 2, names: ['review'] } }, current.metadataVersion, 'default')
             await service.sendMessage(a.id, { text: 'build page', localId: 'task-one' })
-            expect(store.messages.getMessages(a.id, 10)).toHaveLength(1)
-            expect(store.messages.getMessages(a.id, 10)[0]!.content).toEqual(first.content)
+            expect(store.messages.getMessages(a.id, 10)).toHaveLength(2)
+            expect(store.messages.getMessages(a.id,10).find(row=>row.localId==='task-one')!.content).toEqual(first.content)
             await service.sendMessage(b.id, { text: 'neighbor', localId: 'neighbor-one' })
             expect(JSON.stringify(store.messages.getMessages(b.id, 10)[0]!.content)).not.toContain('room_skill_preferences')
             await service.sendMessage(a.id, { text: 'passive', localId: 'passive-one', nativeRoomNotice: true })

@@ -39,6 +39,7 @@ vi.mock('@/hooks/useColorTheme', () => ({
 
 vi.mock('@tanstack/react-router', () => ({
     useNavigate: () => navigate,
+    useLocation: () => undefined,
 }))
 
 vi.mock('@hapi/protocol', () => ({ PROTOCOL_VERSION: 1 }))

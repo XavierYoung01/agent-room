@@ -61,6 +61,7 @@ export const RoomEventKindSchema = z.enum([
     'room_deleted',
     'room_restored',
     'room_renamed',
+    'room_settings_updated',
     'room_termination_requested',
     'room_termination_updated',
     'room_termination_completed',
@@ -227,6 +228,12 @@ export const RoomCompletionRequestSchema = z.object({
 export type RoomCompletionRequest = z.infer<typeof RoomCompletionRequestSchema>
 
 export const RoomSupervisionCancelSchema = z.object({ commandId: z.string().uuid() })
+export const RoomSettingsUpdateSchema = z.object({
+    commandId: z.string().uuid(),
+    expectedRevision: z.number().int().nonnegative(),
+    autoSupervision: z.boolean()
+}).strict()
+export type RoomSettings = { autoSupervision: boolean; revision: number }
 
 export type RoomManagerSupervisionSummary = {
     id: string

@@ -1,55 +1,41 @@
-import { describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { NativeAgentSkills } from './NativeAgentSkills'
 import type { NativeRoomMember } from './NativeRoomAgents'
 import type { ApiClient } from '@/api/client'
 
+afterEach(cleanup)
 const member = {id:'member',provider:'codex',sessionId:'session',controlEpoch:7,session:{active:true}} as NativeRoomMember
-function mount(fail=false) {
-    let preferences = {revision:2,names:['skill-001']}
-    const skills = Array.from({length:100}, (_,i) => ({name:`skill-${String(i).padStart(3,'0')}`,description:`Useful task ${i}`}))
-    const calls = vi.fn(async (_room:string,_path:string,body?:any,method?:string) => {
-        if (method === 'PUT') {
-            if (fail) throw Error('Skill preferences changed; refresh Agent settings')
-            preferences = {revision:preferences.revision+1,names:body.names}
-            return {preferences}
-        }
-        return {success:true,skills,preferences}
-    })
-    const cache = new QueryClient({defaultOptions:{queries:{retry:false},mutations:{retry:false}}})
+function mount(result?:unknown) {
+    let data: unknown = result ?? {success:true,source:'provider-api',skills:Array.from({length:100},(_,i)=>({name:`skill-${String(i).padStart(3,'0')}`,description:`Useful task ${i}`}))}
+    const calls=vi.fn(async(_room:string,_path:string)=>data)
+    const cache=new QueryClient({defaultOptions:{queries:{retry:false}}})
     render(<QueryClientProvider client={cache}><NativeAgentSkills api={{nativeRoom:calls} as unknown as ApiClient} roomId="room" member={member} busy={false}/></QueryClientProvider>)
-    return calls
+    return {calls,setData:(value:unknown)=>{data=value}}
 }
-describe('Agent preferred skill selection', () => {
-    it('searches a large bounded list, changes only this Agent and reloads saved preferences', async () => {
-        const calls=mount()
-        const select=await screen.findByRole('combobox',{name:'Preferred skills'})
-        await waitFor(()=>expect(select.textContent).toContain('skill-001'))
-        fireEvent.click(select)
-        expect(screen.getAllByRole('option')).toHaveLength(100)
-        expect(screen.getByRole('listbox').className).toContain('overflow-y-auto')
-        fireEvent.change(screen.getByRole('textbox',{name:'Search skills'}),{target:{value:'Useful task 99'}})
-        expect(screen.getAllByRole('option')).toHaveLength(1)
-        fireEvent.click(screen.getByRole('option',{name:/skill-099/}))
-        fireEvent.keyDown(screen.getByRole('textbox'),{key:'Escape'})
-        fireEvent.click(screen.getByRole('button',{name:'Save skills'}))
-        await waitFor(()=>expect(calls).toHaveBeenCalledWith('room','agents/member/skills',{expectedControlEpoch:7,revision:2,names:['skill-001','skill-099']},'PUT'))
-        await waitFor(()=>expect((screen.getByRole('button',{name:'Save skills'}) as HTMLButtonElement).disabled).toBe(true))
-        fireEvent.click(screen.getByRole('button',{name:'Refresh'}))
-        await waitFor(()=>expect(select.textContent).toContain('skill-099'))
-    })
-    it('keeps failed saves visible and lets Refresh reload the authoritative revision', async () => {
-        mount(true)
-        fireEvent.click(await screen.findByRole('combobox',{name:'Preferred skills'}))
-        fireEvent.change(screen.getByRole('textbox',{name:'Search skills'}),{target:{value:'nothing matches'}})
+describe('Read-only native skills',()=>{
+    it('searches a scrollable directory, refreshes it and never writes preferences',async()=>{
+        const f=mount();await screen.findByText('skill-099')
+        expect(screen.getAllByRole('listitem')).toHaveLength(100)
+        expect(screen.getByRole('list',{name:'Skills'}).className).toContain('overflow-y-auto')
+        expect(screen.queryByRole('combobox')).toBeNull();expect(screen.queryByRole('button',{name:'Save skills'})).toBeNull()
+        fireEvent.change(screen.getByRole('searchbox',{name:'Search skills'}),{target:{value:'Useful task 99'}})
+        expect(screen.getAllByRole('listitem')).toHaveLength(1)
+        fireEvent.change(screen.getByRole('searchbox'),{target:{value:'missing'}})
         expect(screen.getByText('No matching skills')).toBeTruthy()
-        fireEvent.click(screen.getByRole('button',{name:'Clear'}))
-        fireEvent.keyDown(screen.getByRole('textbox'),{key:'Escape'})
-        fireEvent.click(screen.getByRole('button',{name:'Save skills'}))
-        expect(await screen.findByRole('alert')).toHaveTextContent('refresh Agent settings')
-        fireEvent.click(screen.getByRole('button',{name:'Refresh'}))
-        await waitFor(()=>expect(screen.queryByRole('alert')).toBeNull())
-        await waitFor(()=>expect(screen.getByRole('combobox').textContent).toContain('skill-001'))
+        fireEvent.change(screen.getByRole('searchbox'),{target:{value:''}})
+        f.setData({success:true,source:'provider-api',skills:[{name:'fresh'}]})
+        fireEvent.click(screen.getByRole('button',{name:'Refresh'}));await screen.findByText('fresh')
+        await waitFor(()=>expect(f.calls).toHaveBeenCalledTimes(2))
+        expect(f.calls.mock.calls.every(args=>args.length===2)).toBe(true)
+    })
+    it('does not display unverified catalogs and can recover with Refresh',async()=>{
+        const f=mount({success:true,skills:[{name:'unverified'}]})
+        await screen.findByText('Skill catalog unavailable');expect(screen.queryByText('unverified')).toBeNull()
+        f.setData({success:false,error:'This provider does not expose a native skill catalog'})
+        fireEvent.click(screen.getByRole('button',{name:'Refresh'}));await screen.findByText('This provider does not expose a native skill catalog')
+        f.setData({success:true,source:'provider-api',skills:[]})
+        fireEvent.click(screen.getByRole('button',{name:'Refresh'}));await screen.findByText('No skills found for this Agent.')
     })
 })

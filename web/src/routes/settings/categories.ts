@@ -1,4 +1,5 @@
 export const settingsCategories = [
+    { id: 'room', path: '/settings/room', titleKey: 'settings.room.title' },
     { id: 'general', path: '/settings/general', titleKey: 'settings.general.title' },
     { id: 'display', path: '/settings/display', titleKey: 'settings.display.title' },
     { id: 'chat', path: '/settings/chat', titleKey: 'settings.chat.title' },
