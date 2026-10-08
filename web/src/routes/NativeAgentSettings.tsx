@@ -1,5 +1,5 @@
 import { useRoomText } from '@/lib/room-ui'
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import type { PermissionMode } from '@hapi/protocol/modes'
 import { SettingsRow, SettingsSection, SettingsSwitch } from '@/components/settings/SettingsPrimitives'
 import { ChoiceSelect } from '@/components/ui/choice-select'
@@ -10,10 +10,10 @@ import type { NativeRoomMember, NativeRoomState } from './NativeRoomAgents'
 type Policy = NonNullable<NativeRoomMember['profile']>['contextPolicy']
 type Delegation = NativeRoomState['delegation']['policy']
 
-export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,onContext,onDelegation,onRelease,onStop}:{
+export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,onContext,onDelegation,onRelease,onStop,runtime,skills}:{
     member:NativeRoomMember;delegation:NativeRoomState['delegation']|undefined;busy:boolean;workspace:string|null
     onConfig:(mode:PermissionMode)=>void;onContext:(policy:Policy)=>void;onDelegation:(policy:Delegation)=>void
-    onRelease:()=>void;onStop:()=>void
+    onRelease:()=>void;onStop:()=>void;runtime?:ReactNode;skills?:ReactNode
 }) {
     const rt = useRoomText()
     const policy=member.profile?.contextPolicy
@@ -28,6 +28,7 @@ export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,o
                 <ChoiceSelect label={rt("Agent permission mode")} value={member.session?.permissionMode??''} placeholder={rt("Not reported")} disabled={disabled}
                     className="w-40" options={roomPermissionOptions(member.provider,member.session)} onChange={value=>onConfig(value as PermissionMode)}/>
             }/>
+            {runtime}
             {member.automationHeld?<SettingsRow label={rt("Your control")} description={rt("Room messages wait until released.")} trailing={
                 <button type="button" className="ui-button" disabled={disabled} onClick={onRelease}>{rt("Release")}</button>
             }/>:null}
@@ -37,6 +38,7 @@ export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,o
                     <p className="mt-1.5 text-xs text-[var(--app-hint)]">{context.usedTokens.toLocaleString()} / {context.windowTokens.toLocaleString()}</p></>:null}
             </div>
         </SettingsSection>
+        {skills}
         {member.profile?.lifecycle==='permanent'?<SettingsSection>
             <SettingsSwitch label={rt("Automatic compact")} checked={mode==='automatic'} disabled={busy} onChange={checked=>setMode(checked?'automatic':'off')}/>
             <SettingsRow label={rt("Compact at")} trailing={<div className="flex items-center gap-1.5"><input aria-label={rt("Compaction threshold")} type="range" min={40} max={100} step={1} value={threshold}

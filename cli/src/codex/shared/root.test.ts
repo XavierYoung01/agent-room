@@ -23,6 +23,10 @@ vi.mock('../codexAppServerClient', () => ({
         async connect() {}
         async initialize() { this.initialized = true; }
         isInitialized() { return this.initialized; }
+        async listSkills(params: { cwds: string[]; forceReload?: boolean }) { return { data: [{ cwd: params.cwds[0], skills: [
+            { name: 'review', description: 'Review', enabled: true, path: '/private/review' },
+            { name: 'disabled', description: 'Disabled', enabled: false, path: '/private/disabled' }
+        ] }] }; }
         async disconnect() { this.initialized = false; }
         async request(method: string, params: Record<string, unknown> = {}) {
             if (method === 'thread/read' || method === 'thread/resume') return { ...this.settings, thread: structuredClone(this.thread) };
@@ -355,3 +359,9 @@ describe('shared steering availability', () => {
         await vi.waitFor(() => expect(f.state().steeringActive).toBe(false));
     });
 });
+
+it('reports only enabled skills for the bound root without paths or input', async () => {
+    const f = await fixture(); await f.root.activate()
+    expect(await f.rpc.get(RPC_METHODS.ListSkills)!({})).toEqual({ success: true, skills: [{ name: 'review', description: 'Review' }] })
+    expect(f.native.queue).toHaveLength(0)
+})

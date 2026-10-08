@@ -99,7 +99,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
             catalog: classifyClaudeSlashCatalog(
                 sdkMetadata.slashCommands,
                 discoveredSkills,
-                sdkMetadata.skills
+                sdkMetadata.skills,
+                Boolean(process.env.HAPI_NATIVE_ROOM_BINDING)
             )
         };
     };
@@ -124,6 +125,7 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
                 session.updateMetadata((currentMetadata) => ({
                     ...currentMetadata,
                     tools: sdkMetadata.tools,
+                    ...(process.env.HAPI_NATIVE_ROOM_BINDING ? { nativeRoomSkillsCatalogVersion: 1 } : {}),
                     slashCommands: catalog.commands
                 }));
                 logger.debug('[start] Session metadata updated with SDK capabilities');
@@ -136,6 +138,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
         return catalogPromise;
     };
     session.rpcHandlerManager.registerHandler(RPC_METHODS.ListSkills, async () => {
+        // Native Room discovers files without a paid metadata probe. Refresh per request.
+        if (process.env.HAPI_NATIVE_ROOM_BINDING) catalogPromise = null;
         const result = await getCatalog();
         return result.sdkMetadata.slashCommands === undefined
             ? { success: false, error: 'Claude skill catalog unavailable' }

@@ -1,3 +1,4 @@
+import { saveRoomSkillPreferences } from '../rooms/skillPreferences'
 import type { RoomNativeStopRequest, RoomNativeLedgerPurge } from '@hapi/protocol/roomAgentPolicy'
 import type { RoomNativeTaskDispatch, RoomNativeEnrollmentRequest, RoomNativeSavedQuery } from '@hapi/protocol/roomAgentPolicy'
 /**
@@ -4011,6 +4012,12 @@ export class SyncEngine {
 
     async listSlashCommands(sessionId: string, agent: string): Promise<SlashCommandsResponse> {
         return await this.rpcGateway.listSlashCommands(sessionId, agent)
+    }
+
+    setRoomSkillPreferences(namespace: string, sessionId: string, revision: number, names: string[]) {
+        const preferences = saveRoomSkillPreferences(this.store.sessions, namespace, sessionId, revision, names)
+        this.sessionCache.refreshSession(sessionId)
+        return preferences
     }
 
     async listSkills(sessionId: string, flavor?: string): Promise<{

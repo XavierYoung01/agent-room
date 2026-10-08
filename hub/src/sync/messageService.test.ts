@@ -1855,3 +1855,41 @@ it('compatible forward-disable preserves input and nonempty Room records without
         expect(store.messages.getMessages(session.id,10)[0].content).toMatchObject({content:{text:'Action'}});
     }finally{store.close()}
 });
+
+describe('Room preferred skills enter only later independent inputs', () => {
+    it('retains the prompt, exact recipient and original stored input on duplicate retry', async () => {
+        const store = makeStore()
+        try {
+            const a = store.sessions.getOrCreateSession('skill-a', { path: '/tmp', host: 'test', roomSkillPreferences: { revision: 1, names: ['project-docs'] } }, null, 'default')
+            const b = makeSession(store, 'skill-b')
+            const service = new MessageService(store, makeIo(() => {}), makePublisher() as any)
+            await service.sendMessage(a.id, { text: 'build page', localId: 'task-one' })
+            const first = store.messages.getMessages(a.id, 10)[0]!
+            expect(JSON.stringify(first.content)).toContain('$project-docs')
+            const current = store.sessions.getSession(a.id)!
+            store.sessions.updateSessionMetadata(a.id, { ...(current.metadata as object), roomSkillPreferences: { revision: 2, names: ['review'] } }, current.metadataVersion, 'default')
+            await service.sendMessage(a.id, { text: 'build page', localId: 'task-one' })
+            expect(store.messages.getMessages(a.id, 10)).toHaveLength(1)
+            expect(store.messages.getMessages(a.id, 10)[0]!.content).toEqual(first.content)
+            await service.sendMessage(b.id, { text: 'neighbor', localId: 'neighbor-one' })
+            expect(JSON.stringify(store.messages.getMessages(b.id, 10)[0]!.content)).not.toContain('room_skill_preferences')
+            await service.sendMessage(a.id, { text: 'passive', localId: 'passive-one', nativeRoomNotice: true })
+            const passive = store.messages.getMessages(a.id, 10).find(row => row.localId === 'passive-one')!
+            expect(JSON.stringify(passive.content)).not.toContain('room_skill_preferences')
+            await service.sendMessage(a.id, { text: '/compact', localId: 'compact-one' })
+            expect(JSON.stringify(store.messages.getMessages(a.id, 10).find(row => row.localId === 'compact-one')!.content)).not.toContain('room_skill_preferences')
+        } finally { store.close() }
+    })
+    it('forward disable retains preferences and pending/unknown audit without injecting into later input', async () => {
+        const prior = process.env.ROOM_PREFERRED_SKILLS_DISABLED
+        const store = makeStore()
+        try {
+            const session = store.sessions.getOrCreateSession('disable-skill', { path: '/tmp', host: 'test', roomSkillPreferences: { revision: 1, names: ['review'] } }, null, 'default')
+            process.env.ROOM_PREFERRED_SKILLS_DISABLED = '1'
+            const service = new MessageService(store, makeIo(() => {}), makePublisher() as any)
+            await service.sendMessage(session.id, { text: 'later input', localId: 'later' })
+            expect(JSON.stringify(store.messages.getMessages(session.id, 10)[0]!.content)).not.toContain('room_skill_preferences')
+            expect((store.sessions.getSession(session.id)!.metadata as any).roomSkillPreferences).toEqual({ revision: 1, names: ['review'] })
+        } finally { if (prior === undefined) delete process.env.ROOM_PREFERRED_SKILLS_DISABLED; else process.env.ROOM_PREFERRED_SKILLS_DISABLED = prior; store.close() }
+    })
+})

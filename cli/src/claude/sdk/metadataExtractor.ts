@@ -50,8 +50,11 @@ export function filterCatalogAffectingClaudeArgs(args: readonly string[] | undef
 export function classifyClaudeSlashCatalog(
     names: readonly string[] | undefined,
     discoveredSkills: readonly SkillSummary[],
-    loadedSkillNames?: readonly string[]
+    loadedSkillNames?: readonly string[],
+    nativeRoom = false
 ): { commands: string[]; skills: SkillSummary[] } {
+    // Native Room avoids a paid SDK metadata probe; its placeholder is not a loaded-skill allowlist.
+    if (nativeRoom) return { commands: ['compact'], skills: [...discoveredSkills] }
     const skillsByName = new Map(discoveredSkills.map((skill) => [skill.name, skill]))
     const loadedSkills = loadedSkillNames ? new Set(loadedSkillNames) : null
     const commands: string[] = []

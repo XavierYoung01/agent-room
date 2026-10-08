@@ -22,6 +22,10 @@ function fixture(directory='/tmp') {
     let launches=0,stops=0
     let stopOutcome: 'stopped'|'unknown' = 'stopped'
     const inspections: Array<{operationId:string;hapiSessionId:string;inspectOnly?:true}> = []
+    const skillRequests:Array<{sessionId:string;flavor?:string}>=[]
+    const skillWrites:Array<{namespace:string;sessionId:string;revision:number;names:string[]}>=[]
+    let afterSkillCatalog = () => {}
+    let skillNames=[{name:"project-docs",description:"Project records"},{name:"frontend-design",description:"UI"}]
     const configRequests:Array<{sessionId:string;config:unknown}>=[]
     const pageRequests:Array<{sessionId:string;options:unknown}>=[]
     const fileRequests:Array<{sessionId:string;path:string}>=[]
@@ -45,6 +49,8 @@ function fixture(directory='/tmp') {
             fileRequests.push({sessionId,path})
             return {success:true,content:btoa('hello')}
         },
+        listSkills:async(sessionId:string,flavor?:string)=>{skillRequests.push({sessionId,flavor});afterSkillCatalog();return {success:true,skills:skillNames}},
+        setRoomSkillPreferences:(namespace:string,sessionId:string,revision:number,names:string[])=>{skillWrites.push({namespace,sessionId,revision,names});return {revision:revision+1,names}},
         listCodexModelsForSession: async () => ({success:true,models:[{id:'codex-model',isDefault:defaultReported}]}),
         readGeneratedImage: async () => ({success:true,content:btoa('media'),mimeType:'image/png',fileName:'image.png'}),
         inspectNativeRoomEnrollment: async () => { onInspect(); return {} },
@@ -58,7 +64,7 @@ function fixture(directory='/tmp') {
     app.use('*',async(c,next) => { c.set('namespace',c.req.header('ns') || 'test'); c.set('userId',Number(c.req.header('uid') || 1)); await next() })
     app.route('/',createNativeRoomsRoutes({rooms} as Store,()=>engine))
     const input = { commandId:crypto.randomUUID(),role:'worker',displayName:'Worker',provider:'codex',workspace:'/private/tmp',machineId:'machine' }
-    return {db,rooms,room,app,input,pageRequests,fileRequests,configRequests,savedRequests,launches:()=>launches,stops:()=>stops,
+    return {db,rooms,room,app,input,onSkills:(fn:()=>void)=>{afterSkillCatalog=fn},skillRequests,skillWrites,setSkillNames:(names:typeof skillNames)=>{skillNames=names},pageRequests,fileRequests,configRequests,savedRequests,launches:()=>launches,stops:()=>stops,
         setNativeSession: (value: typeof nativeSession) => { nativeSession = value },
         setDefaultReported:(value:boolean)=>{defaultReported=value},
         inspections,setStopOutcome:(value:'stopped'|'unknown')=>{stopOutcome=value},
@@ -88,6 +94,23 @@ describe('native Room owner API',()=> {
             expect(file.status).toBe(200)
             expect(await file.json()).toMatchObject({success:true,content:btoa('hello')})
             expect((await f.app.request(path+'/codex-models')).status).toBe(200)
+            const skills = await f.app.request(path+'/skills')
+            expect(skills.status).toBe(200)
+            expect(await skills.json()).toMatchObject({success:true,preferences:{revision:0,names:[]},skills:[{name:'project-docs'},{name:'frontend-design'}]})
+            expect((await f.app.request(path+'/skills',{headers:{uid:'2'}})).status).toBe(403)
+            expect((await f.app.request(path+'/skills',{headers:{ns:'other'}})).status).toBe(404)
+            const saveSkills=(body:unknown,headers:Record<string,string>={})=>f.app.request(path+'/skills',{method:'PUT',headers:{'content-type':'application/json',...headers},body:JSON.stringify(body)})
+            const prefs={expectedControlEpoch:member.controlEpoch,revision:0,names:['project-docs','frontend-design']}
+            expect((await saveSkills(prefs,{uid:'2'})).status).toBe(403)
+            expect((await saveSkills(prefs,{ns:'other'})).status).toBe(404)
+            expect((await saveSkills({...prefs,expectedControlEpoch:member.controlEpoch+1})).status).toBe(409)
+            expect((await saveSkills({...prefs,names:['missing']})).status).toBe(409)
+            expect((await saveSkills({...prefs,names:Array(51).fill('project-docs')})).status).toBe(422)
+            expect((await saveSkills({...prefs,names:['bad\nname']})).status).toBe(422)
+            expect(f.skillWrites).toHaveLength(0)
+            expect((await saveSkills(prefs)).status).toBe(200)
+            expect(f.skillWrites).toEqual([{namespace:'test',sessionId:receipt.hapiSessionId,revision:0,names:prefs.names}])
+
             const media=await f.app.request(path+'/generated-images/image-1')
             expect(media.status).toBe(200)
             expect(await media.text()).toBe('media')
@@ -119,6 +142,10 @@ describe('native Room owner API',()=> {
             expect((await configure({...config,model:null})).status).toBe(409)
             expect(f.configRequests).toHaveLength(2)
             f.setDefaultReported(true)
+            f.onSkills(()=>{f.db.prepare('UPDATE room_members SET control_epoch=control_epoch+1 WHERE id=?').run(member.id)})
+            expect((await saveSkills(prefs)).status).toBe(409)
+            expect(f.skillWrites).toHaveLength(1)
+            f.onSkills(()=>{})
             f.setNativeSession({id:receipt.hapiSessionId,active:false,thinking:false,thinkingAt:0})
             expect((await configure(config)).status).toBe(409)
             expect(f.configRequests).toHaveLength(2)

@@ -68,10 +68,14 @@ const updateStateSchema = z.object({
     agentState: z.unknown().nullable()
 })
 
-const HUB_OWNED_METADATA_KEYS = ['supersededBySessionId', 'opencodeClearOperation'] as const
+const HUB_OWNED_METADATA_KEYS = ['supersededBySessionId', 'opencodeClearOperation', 'roomSkillPreferences'] as const
 
 function preserveHubOwnedMetadata(incoming: unknown, current: unknown): unknown {
-    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return incoming
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+        // A metadata-less legacy heartbeat cannot erase owner skill preferences.
+        if (current && typeof current === 'object' && 'roomSkillPreferences' in current) return current
+        return incoming
+    }
     const next = { ...(incoming as Record<string, unknown>) }
     const existing = current && typeof current === 'object' && !Array.isArray(current)
         ? current as Record<string, unknown>

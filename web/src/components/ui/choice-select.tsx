@@ -2,7 +2,7 @@ import { useId, useRef, useState, type KeyboardEvent } from 'react'
 import * as Popover from '@radix-ui/react-popover'
 import { CheckIcon, ChevronDownIcon } from '@/components/icons'
 
-export type ChoiceOption = { value:string; label:string; disabled?:boolean }
+export type ChoiceOption = { value:string; label:string; disabled?:boolean; description?:string }
 export function ChoiceSelect({label,value,options,onChange,disabled=false,placeholder='Choose',className=''}:{label:string;value:string;options:ChoiceOption[];onChange:(value:string)=>void;disabled?:boolean;placeholder?:string;className?:string}) {
     const [open,setOpen]=useState(false),id=useId()
     const trigger=useRef<HTMLButtonElement>(null),list=useRef<HTMLDivElement>(null)

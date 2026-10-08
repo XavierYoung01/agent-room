@@ -43,3 +43,9 @@ describe('Claude skill catalog', () => {
     })
 
 })
+
+it('native Room placeholder does not discard locally discovered Claude skills or launch an SDK probe', () => {
+    const skills = [{name:'project-docs',description:'Project records'}]
+    expect(classifyClaudeSlashCatalog(['compact'],skills,[],true)).toEqual({commands:['compact'],skills})
+    expect(classifyClaudeSlashCatalog(['compact'],skills,[])).toEqual({commands:['compact'],skills:[]})
+})

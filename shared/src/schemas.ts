@@ -1,3 +1,4 @@
+import { RoomSkillPreferencesSchema } from './roomSkills'
 import { z } from 'zod'
 import { COPILOT_AGENT_MODES, type CopilotAgentMode } from './copilotModes'
 import { CODEX_COLLABORATION_MODES, PERMISSION_MODES } from './modes'
@@ -64,6 +65,8 @@ export const MetadataSchema = z.object({
     claudeSessionId: z.string().optional(),
     claudeStoreFingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(),
     claudeNativeIdentitySource: z.literal('sdk-session-start').optional(),
+    roomSkillPreferences: RoomSkillPreferencesSchema.optional(),
+    nativeRoomSkillsCatalogVersion: z.literal(1).optional(),
     nativeRoomProtocolVersion: z.literal(2).optional(),
     nativeRoomNoticeProtocolVersion: z.literal(1).optional(),
     nativeRoomContext:z.object({nativeSessionId:z.string(),usedTokens:z.number().nonnegative(),windowTokens:z.number().positive(),observedAt:z.number(),source:z.enum(['claude-sdk','codex-app-server']),measurementId:z.string()}).nullable().optional(),

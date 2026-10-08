@@ -438,7 +438,7 @@ describe('cli session handlers', () => {
         expect(uuids).toEqual(['msg-1', 'msg-2'])
     })
 
-    it.each(['supersededBySessionId', 'opencodeClearOperation'] as const)(
+    it.each(['supersededBySessionId', 'opencodeClearOperation', 'roomSkillPreferences'] as const)(
         'ignores a forged hub-owned %s addition from CLI metadata',
         (field) => {
             const store = new Store(':memory:')
@@ -488,4 +488,19 @@ describe('cli session handlers', () => {
             supersededBySessionId: 'owned-target', opencodeClearOperation: operation, lifecycleState: 'archived'
         })
     })
+})
+
+it('preserves owner skills through native metadata refresh, including null and forged preferences', () => {
+    const store = new Store(':memory:')
+    try {
+        const preferences = { revision: 4, names: ['project-docs'] }
+        const session = store.sessions.getOrCreateSession('skills-refresh', { path:'/tmp', roomSkillPreferences:preferences }, null, 'default')
+        const socket = new FakeSocket()
+        registerSessionHandlers(socket as unknown as CliSocketWithData, {store,resolveSessionAccess:() => ({ok:true,value:store.sessions.getSession(session.id)!}),emitAccessError() {}})
+        for (const metadata of [null, {path:'/tmp', roomSkillPreferences:{revision:99,names:['forged']}}, {path:'/tmp', thinking:true}]) {
+            const current = store.sessions.getSession(session.id)!
+            socket.trigger('update-metadata', {sid:session.id,expectedVersion:current.metadataVersion,metadata}, () => {})
+            expect((store.sessions.getSession(session.id)!.metadata as any).roomSkillPreferences).toEqual(preferences)
+        }
+    } finally { store.close() }
 })

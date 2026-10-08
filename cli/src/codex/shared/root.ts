@@ -200,7 +200,7 @@ export class SharedCodexRoot {
         await this.queue.load();
         this.projection = new SharedCodexProjection(this.session, threadId, id => this.queue.committed(id));
         this.session.updateMetadata(metadata => ({ ...metadata, codexSessionId: threadId,
-            ...(this.session.nativeRoomEnrollment ? {nativeRoomProtocolVersion:NATIVE_ROOM_PROTOCOL_VERSION,nativeRoomNoticeProtocolVersion:1} : {}),
+            ...(this.session.nativeRoomEnrollment ? {nativeRoomProtocolVersion:NATIVE_ROOM_PROTOCOL_VERSION,nativeRoomNoticeProtocolVersion:1,nativeRoomSkillsCatalogVersion:1} : {}),
             codexStoreFingerprint: this.host.codexStoreFingerprint, capabilities: {
             ...metadata.capabilities, concurrentClients: true, terminal: true,
             // In-place rewind needs a native + hub commit barrier. Do not
@@ -463,6 +463,12 @@ export class SharedCodexRoot {
                 try { return await pending; } finally { this.controls.delete(pending); }
             });
         } };
+        rpc.registerHandler(RPC_METHODS.ListSkills, async () => {
+            const response = await this.client.listSkills({ cwds: [this.bootstrap.workingDirectory], forceReload: true });
+            const inventory = response.data?.find(item => item.cwd === this.bootstrap.workingDirectory);
+            if (!inventory || inventory.errors?.length) return { success: false, error: 'Native skill catalog unavailable' };
+            return { success: true, skills: inventory.skills.filter(skill => skill.enabled).map(skill => ({ name: skill.name, description: skill.description })) };
+        });
         rpc.registerHandler(RPC_METHODS.ListCodexModels, async raw => {
             const models = []; let cursor: string | undefined;
             do {
