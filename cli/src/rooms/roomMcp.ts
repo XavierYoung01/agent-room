@@ -20,7 +20,7 @@ export const ROOM_TOOL_SCHEMAS = {
     room_task_close: z.object({commandId:z.string().uuid().optional(),retry:z.string().optional(),assignmentId:z.string().uuid(),outcome:z.string().min(1)}),
     room_task_agent: z.object({commandId:z.string().uuid().optional(),retry:z.string().optional(),assignmentId:z.string().uuid(),provider:z.enum(['codex','claude']),workspace:z.string().min(1),objective:z.string().min(1),expectedOutput:z.string().min(1),maxTokens:z.number().int().positive()}),
     room_message: z.object({eventId:z.union([z.string().uuid(),z.number().int().positive()])}),
-    room_forward: z.object({commandId:z.string().uuid().optional(),retry:z.string().optional(),eventId:z.union([z.string().uuid(),z.number().int().positive()]),reason:z.string().min(1),to:z.union([z.string().min(1),z.array(z.string().min(1)).min(1).max(32)]).optional(),recipientIds:z.array(z.string().uuid()).min(1).optional(),intent:z.enum(['action','notice']),assignmentId:z.string().uuid().optional()}),
+    room_forward: z.object({commandId:z.string().uuid().optional(),retry:z.string().optional(),eventId:z.union([z.string().uuid(),z.number().int().positive()]).optional(),eventIds:z.array(z.union([z.string().uuid(),z.number().int().positive()])).min(1).max(20).optional(),reason:z.string().min(1),to:z.union([z.string().min(1),z.array(z.string().min(1)).min(1).max(32)]).optional(),recipientIds:z.array(z.string().uuid()).min(1).optional(),intent:z.enum(['action','notice']),assignmentId:z.string().uuid().optional()}),
     room_read: z.object({ afterSeq: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(200).default(100) }),
     room_image: z.object({ roomId: z.string().uuid().optional(), imageId: z.string().uuid() }),
     room_members: z.object({}),
@@ -127,7 +127,7 @@ export function registerRoomMcpTools(server: McpServer, baseUrl: string,
         title:'Read a referenced message',description:'Read a message by its Room number (eventId: 36), including a forwarded reference. Fetching the exact original is required before claiming to have read it.',annotations:{readOnlyHint:true},inputSchema:ROOM_TOOL_SCHEMAS.room_message as any
     },(args:{eventId:string|number})=>request('/api/room-tools/message/'+encodeURIComponent(String(args.eventId))))
     server.registerTool<any, any>('room_forward', {
-        title:'Forward a message reference',description:'Forward only the original message number plus your reason; use explicit to handles, not UUIDs. Do not duplicate the original details. Action wakes the named recipients; notice does not.',
+        title:'Forward a message reference',description:'Use eventId for one original or eventIds for up to 20 same-Room message numbers, never both. Forward only references plus your reason; use explicit to handles, not UUIDs. Do not duplicate the original details. Action wakes the named recipients; notice does not.',
         inputSchema:ROOM_TOOL_SCHEMAS.room_forward as any
     },(args:Record<string,unknown>)=>request('/api/room-tools/forward',{method:'POST',body:JSON.stringify(args)}))
     server.registerTool<any, any>('room_read', {

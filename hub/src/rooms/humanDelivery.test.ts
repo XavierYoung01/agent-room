@@ -37,3 +37,27 @@ describe('human Room message delivery',()=>{
         }finally{f.db.close()}
     })
 })
+
+it('multi-reference owner forwarding is atomic, ordered, bounded and not a read of originals',()=>{
+ const f=fixture();try{
+  const post=(text:string)=>f.rooms.postHumanMessage('test',f.room.id,1,{commandId:crypto.randomUUID(),text,recipientIds:[]});
+  const a=post('original A'),b=post('original B');
+  const body={commandId:crypto.randomUUID(),text:'@manager combine these',recipientIds:[f.manager],referenceEventIds:[b.event.id,a.event.id,b.event.id]};
+  const result=f.rooms.postHumanMessage('test',f.room.id,1,body);
+  expect(result.event.payload.referenceEventIds).toEqual([b.event.id,a.event.id]);expect(result.deliveries).toHaveLength(1);
+  const text=f.rooms.getDeliveryEnvelope(result.deliveries[0].id).text;
+  expect(text).toContain(`#${a.event.seq} (${a.event.id})`);expect(text).toContain(`#${b.event.seq} (${b.event.id})`);expect(text).not.toContain('original A');
+  expect(f.rooms.messageReaders('test',f.room.id,1,[a.event.id,b.event.id])).toEqual([]);
+  expect(f.rooms.postHumanMessage('test',f.room.id,1,body).inserted).toBe(false);
+  expect(()=>f.rooms.postHumanMessage('test',f.room.id,1,{...body,referenceEventIds:[a.event.id]})).toThrow('different message');
+  const other=f.rooms.createRoom('test',1,{commandId:crypto.randomUUID(),name:'Other',directory:'/tmp',arrangement:''}).event;
+  const before=f.db.query('SELECT count(*) n FROM room_events').get();
+  for(const refs of [[a.event.id,other.id],[a.event.id,crypto.randomUUID()],Array(21).fill(a.event.id)]){
+   expect(()=>f.rooms.postHumanMessage('test',f.room.id,1,{...body,commandId:crypto.randomUUID(),referenceEventIds:refs})).toThrow();
+   expect(f.db.query('SELECT count(*) n FROM room_events').get()).toEqual(before);
+  }
+  expect(()=>f.rooms.postHumanMessage('test',f.room.id,1,{...body,commandId:crypto.randomUUID(),replyToEventId:a.event.id})).toThrow();
+  expect(()=>f.rooms.postHumanMessage('test',f.room.id,2,{...body,commandId:crypto.randomUUID()})).toThrow();
+  expect(f.db.query('PRAGMA foreign_key_check').all()).toEqual([]);
+ }finally{f.db.close()}
+});

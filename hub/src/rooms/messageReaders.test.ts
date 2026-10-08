@@ -299,3 +299,20 @@ it('HTTP native-chat carrier accepts a bound local ID and rejects arbitrary IDs'
     expect((await request(['arbitrary'])).status).toBe(401);
     const reply=await request([carrier]);expect(reply.status).toBe(200);expect((await reply.json() as {marked:number}).marked).toBe(1);
 });
+
+it('MCP multi forward accepts numbers or IDs once, rejects foreign/invalid batches and preserves original read evidence',async()=>{
+ const f=fixture(),a=f.post('@manager original A'),b=f.post('@manager original B');
+ f.store.addMember('test',f.room.id,1,{commandId:uuid(),kind:'worker',role:'Worker',provider:'codex',state:'ready',displayName:'Writer',sessionId:'private-writer',machineId:null,capabilities:{message:'exact',interrupt:'exact',resume:'exact',takeover:'exact'}});
+ const app=new Hono().route('/api',createRoomToolRoutes({rooms:f.store} as any,()=>null,'/tmp'));
+ const input={commandId:uuid(),eventIds:[b.event.seq,a.event.id,b.event.seq],reason:'Compare',to:'writer',intent:'notice'};
+ const send=(body:unknown)=>app.request('/api/room-tools/forward',{method:'POST',headers:{authorization:'Bearer '+f.issued.token,'content-type':'application/json'},body:JSON.stringify(body)});
+ const r=await send(input);expect(r.status).toBe(200);const result=await r.json() as any;
+ expect(result.event.payload.referenceEventIds).toEqual([b.event.id,a.event.id]);expect(result.event.payload.text).not.toContain('original A');
+ expect((await (await send(input)).json() as any).inserted).toBe(false);
+ expect((await send({...input,eventIds:[a.event.id]})).status).toBe(409);
+ const before=f.db.query('SELECT count(*) n FROM room_events').get();
+ for(const body of [{...input,commandId:uuid(),eventId:a.event.id},{...input,commandId:uuid(),eventIds:Array(21).fill(a.event.id)},{...input,commandId:uuid(),eventIds:[a.event.id,uuid()]}])expect((await send(body)).status).toBeGreaterThanOrEqual(400);
+ expect(f.db.query('SELECT count(*) n FROM room_events').get()).toEqual(before);
+ expect(f.store.messageReaders('test',f.room.id,1,[a.event.id,b.event.id])).toEqual([]);
+ expect((await send({commandId:uuid(),eventId:a.event.seq,reason:'single',to:'writer',intent:'notice'})).status).toBe(200);
+});

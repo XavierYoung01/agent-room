@@ -1272,6 +1272,15 @@ export class RoomStore {
         return row.id
     }
 
+    private requireReferences(roomId: string, input: {replyToEventId?: string | null; referenceEventIds?: string[]}): string[] {
+        if (input.referenceEventIds !== undefined) {
+            if (input.replyToEventId || !input.referenceEventIds.length || input.referenceEventIds.length > 20)
+                throw new RoomValidationError('Use up to 20 references or one reply, not both')
+            return [...new Set(input.referenceEventIds.map(id => this.requireReferencedEvent(roomId,id)!))]
+        }
+        return []
+    }
+
     createRoom(namespace: string, userId: number, input: { commandId: string; name: string; directory: string; arrangement: string; native?: boolean }): { snapshot: RoomSnapshot; event: RoomEvent; inserted: boolean } {
         return this.db.transaction(() => {
             const prior = this.db.prepare(`SELECT e.* FROM room_events e JOIN room_rooms r ON r.id=e.room_id
@@ -1514,12 +1523,20 @@ export class RoomStore {
         return this.getAttachedRoomImage(room.namespace, roomId, imageId)
     }
 
-    postHumanMessage(namespace: string, roomId: string, userId: number, input: { commandId: string; text: string; imageIds?: string[]; recipientIds: string[]; replyToEventId?: string | null }): { event: RoomEvent; deliveries: RoomDelivery[]; inserted: boolean; warnings: string[] } {
+    postHumanMessage(namespace: string, roomId: string, userId: number, input: { commandId: string; text: string; imageIds?: string[]; recipientIds: string[]; replyToEventId?: string | null; referenceEventIds?: string[] }): { event: RoomEvent; deliveries: RoomDelivery[]; inserted: boolean; warnings: string[] } {
         return this.db.transaction(() => {
             const accessibleRoom=this.requireRoom(namespace, roomId)
             if(accessibleRoom.owner_user_id!==userId)throw new RoomAuthorizationError('Only the room owner can send messages')
             const existing = this.db.prepare('SELECT * FROM room_events WHERE room_id=? AND command_id=?').get(roomId, input.commandId) as EventRow | undefined
-            if (existing) return { event: mapEvent(existing), deliveries: this.listDeliveriesForEvent(existing.id), inserted: false, warnings: [] }
+            const references = this.requireReferences(roomId,input)
+            if (existing) {
+                const prior = parseJson<Record<string,unknown>>(existing.payload_json)
+                if (existing.actor_id !== `human:${userId}` || existing.kind !== 'message' || prior.text !== input.text
+                    || JSON.stringify(prior.referenceEventIds ?? []) !== JSON.stringify(references)
+                    || existing.cause_event_id !== (references[0] ?? this.requireReferencedEvent(roomId,input.replyToEventId)))
+                    throw new RoomConflictError('Room operation ID was used for a different message')
+                return { event: mapEvent(existing), deliveries: this.listDeliveriesForEvent(existing.id), inserted: false, warnings: [] }
+            }
             const room = this.requireActiveRoom(namespace, roomId)
             if (room.owner_user_id !== userId) throw new RoomAuthorizationError('Only the room owner can send image messages')
             const imageIds = input.imageIds ?? []
@@ -1537,9 +1554,9 @@ export class RoomStore {
             if (ids.some(id => this.db.prepare(
                 'SELECT 1 FROM room_native_agent_profiles WHERE room_id=? AND member_id=? AND archived_at IS NOT NULL').get(roomId,id)))
                 throw new RoomConflictError('Archived Agent cannot receive work; restore and resume its exact session first')
-            const replyToEventId = this.requireReferencedEvent(roomId, input.replyToEventId)
+            const replyToEventId = references[0] ?? this.requireReferencedEvent(roomId, input.replyToEventId)
             const event = this.insertEvent(roomId, input.commandId, humanActor(userId), 'message', { text: input.text, imageIds,
-                images: images.map(image => mapImage(image!)), replyToEventId,
+                images: images.map(image => mapImage(image!)), replyToEventId, ...(references.length ? {referenceEventIds:references} : {}),
                 processingStatus: 'received', processingVersion: 1 }, ids, { causeEventId: replyToEventId ?? undefined })
             this.db.prepare(`INSERT INTO room_message_processing
                 (event_id,room_id,state,version,updated_by_id,updated_by_kind,updated_by_name,reason,created_at,updated_at)
@@ -3437,11 +3454,13 @@ export class RoomStore {
                 throw new RoomValidationError('Native Room messages must end with [需处理] or [仅通知]')
             if (input.text.startsWith('ROOM_STATUS_V1')) throw new RoomValidationError('ROOM_STATUS_V1 is reserved for the current Manager')
             if (input.text.startsWith('ROOM_SUPERVISION_V1')) throw new RoomValidationError('ROOM_SUPERVISION_V1 is handled only by the Manager room_post tool')
+            const references = this.requireReferences(room.id,input)
             const existing = this.db.prepare('SELECT * FROM room_events WHERE room_id=? AND command_id=?').get(room.id, input.commandId) as EventRow | undefined
             if (existing) {
                 const prior=parseJson<Record<string,unknown>>(existing.payload_json)
                 if(existing.actor_id!==member.id||existing.kind!=='message'||(prior.text!==input.text && !(prior.ownerAddressAdded === true && prior.text === '@owner ' + input.text))
-                    ||existing.cause_event_id!==this.requireReferencedEvent(room.id,input.replyToEventId)
+                    ||existing.cause_event_id!==(references[0] ?? this.requireReferencedEvent(room.id,input.replyToEventId))
+                    ||JSON.stringify(prior.referenceEventIds??[])!==JSON.stringify(references)
                     ||(existing.assignment_id??null)!==(input.assignmentId??null))
                     throw new RoomConflictError('Room operation ID was used for a different message')
                 return {namespace:room.namespace,event:mapEvent(existing),deliveries:this.listDeliveriesForEvent(existing.id),inserted:false,warnings:[]}
@@ -3464,9 +3483,9 @@ export class RoomStore {
                 throw new RoomConflictError('Archived Agent cannot receive work; restore and resume its exact session first')
             if (input.assignmentId && !this.db.prepare('SELECT 1 FROM room_assignments WHERE id=? AND room_id=?').get(input.assignmentId,room.id))
                 throw new RoomValidationError('Assignment is not in this Room')
-            const replyToEventId = this.requireReferencedEvent(room.id, input.replyToEventId)
+            const replyToEventId = references[0] ?? this.requireReferencedEvent(room.id, input.replyToEventId)
             const event = this.insertEvent(room.id, input.commandId, { id: member.id, kind: member.kind === 'manager' ? 'manager' : 'worker', displayName: member.display_name }, 'message',
-                { text, ...(text !== input.text ? { ownerAddressAdded: true } : {}), replyToEventId }, recipients, { externalEventId: input.externalEventId, assignmentId: input.assignmentId ?? undefined, causeEventId: replyToEventId ?? undefined })
+                { text, ...(text !== input.text ? { ownerAddressAdded: true } : {}), replyToEventId, ...(references.length ? {referenceEventIds:references} : {}) }, recipients, { externalEventId: input.externalEventId, assignmentId: input.assignmentId ?? undefined, causeEventId: replyToEventId ?? undefined })
             const now = Date.now()
             for (const recipientId of recipients) {
                 const recipient = this.db.prepare("SELECT * FROM room_members WHERE id=? AND room_id=? AND state!='removed'").get(recipientId, room.id) as MemberRow | undefined
@@ -3976,7 +3995,9 @@ export class RoomStore {
             return mapImage(image)
         })
         const notice = row.actor_kind !== 'human' && typeof payload.text === 'string' && /\[仅通知\]\s*$/.test(payload.text)
-        const raw = typeof payload.instruction === 'string' ? payload.instruction : typeof payload.text === 'string' ? payload.text : JSON.stringify(payload)
+        const citedIds = Array.isArray(payload.referenceEventIds) ? payload.referenceEventIds as string[] : []
+        const citation = citedIds.length ? '\nReferences: ' + citedIds.map(id => { const e=this.db.prepare('SELECT seq FROM room_events WHERE room_id=? AND id=?').get(row.room_id,id) as {seq:number}|undefined; return `#${e?.seq ?? '?'} (${id})`; }).join(', ') + '\nFetch exact originals with room_message before relying on them.' : ''
+        const raw = citation + (typeof payload.instruction === 'string' ? payload.instruction : typeof payload.text === 'string' ? payload.text : JSON.stringify(payload))
         const recipient = this.db.prepare('SELECT kind,execution_backend,session_id FROM room_members WHERE id=? AND room_id=?')
             .get(row.member_id,row.room_id) as Pick<MemberRow,'kind'|'execution_backend'|'session_id'> | undefined
         const session = recipient?.session_id && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'").get()

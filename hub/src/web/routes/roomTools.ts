@@ -109,12 +109,12 @@ export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManag
         return readResponse(c,credential,{event:store.rooms.getRoomEvent(context.snapshot.room.namespace,context.snapshot.room.id,c.req.param('eventId'))})
     }))
     app.post('/room-tools/forward', async c=> {
-        const input=z.object({commandId:z.string().uuid(),eventId:z.union([z.string().uuid(),z.number().int().positive()]),reason:z.string().min(1).max(2000),to:z.union([z.string().min(1),z.array(z.string().min(1)).min(1).max(32)]).optional(),recipientIds:z.array(z.string().uuid()).min(1).max(32).optional(),intent:z.enum(['action','notice']),assignmentId:z.string().uuid().optional()}).strict().safeParse(await c.req.json().catch(()=>null))
-        if(!input.success)return c.json({error:'Invalid message reference'},422)
+        const input=z.object({commandId:z.string().uuid(),eventId:z.union([z.string().uuid(),z.number().int().positive()]).optional(),eventIds:z.array(z.union([z.string().uuid(),z.number().int().positive()])).min(1).max(20).optional(),reason:z.string().min(1).max(2000),to:z.union([z.string().min(1),z.array(z.string().min(1)).min(1).max(32)]).optional(),recipientIds:z.array(z.string().uuid()).min(1).max(32).optional(),intent:z.enum(['action','notice']),assignmentId:z.string().uuid().optional()}).strict().safeParse(await c.req.json().catch(()=>null))
+        if(!input.success || (input.data.eventId === undefined) === (input.data.eventIds === undefined))return c.json({error:'Provide eventId or up to 20 eventIds'},422)
         return run(c,credential=> {
             if(input.data.to&&input.data.recipientIds)throw new RoomValidationError('Use to or recipientIds, not both')
             const context=store.rooms.readForWorker(credential,Number.MAX_SAFE_INTEGER,1),snapshot=context.snapshot
-            const event=store.rooms.getRoomEvent(snapshot.room.namespace,snapshot.room.id,String(input.data.eventId))
+            const events=[...new Map((input.data.eventIds ?? [input.data.eventId!]).map(id=>{const event=store.rooms.getRoomEvent(snapshot.room.namespace,snapshot.room.id,String(id));return [event.id,event] as const})).values()]
             const members=input.data.to ? (Array.isArray(input.data.to)?input.data.to:[input.data.to]).map(handle=>{
                 const matches=snapshot.members.filter(m=>m.state!=='removed'&&roomMemberHandle(m)===handle.replace(/^@/,'').toLocaleLowerCase())
                 if(matches.length!==1)throw new RoomValidationError('Unknown or ambiguous forward recipient')
@@ -123,8 +123,8 @@ export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManag
             if(!members.length)throw new RoomValidationError('Forward requires explicit recipients')
             if(members.some(m=>!m))throw new RoomValidationError('Forward recipient is not in this Room')
             const handles=members.map(m=>'@'+roomMemberHandle(m!)).join(' ')
-            const result=store.rooms.postWorkerMessage(credential,{commandId:input.data.commandId,recipientIds:members.map(m=>m!.id),replyToEventId:event.id,assignmentId:input.data.assignmentId,
-                text:`${handles} Forward #${event.seq} (${event.id}): ${input.data.reason} [${input.data.intent==='notice'?'仅通知':'需处理'}]`})
+            const result=store.rooms.postWorkerMessage(credential,{commandId:input.data.commandId,recipientIds:members.map(m=>m!.id),referenceEventIds:events.map(event=>event.id),assignmentId:input.data.assignmentId,
+                text:`${handles} Forward ${events.map(event=>`#${event.seq}`).join(", ")}: ${input.data.reason} [${input.data.intent==='notice'?'仅通知':'需处理'}]`})
             broadcast(result);if(result.deliveries.length)wakeDeliveries?.()
             return result
         })

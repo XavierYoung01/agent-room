@@ -138,7 +138,8 @@ export const RoomMessageRequestSchema = z.object({
     text: z.string().trim().max(ROOM_MESSAGE_MAX_LENGTH),
     imageIds: z.array(z.string().uuid()).max(4).default([]),
     recipientIds: z.array(z.string().uuid()).max(32).default([]),
-    replyToEventId: z.string().uuid().nullable().optional()
+    replyToEventId: z.string().uuid().nullable().optional(),
+    referenceEventIds: z.array(z.string().uuid()).min(1).max(20).optional()
 }).refine(value => value.text.length > 0 || value.imageIds.length > 0, 'Message text or an image is required')
 export type RoomMessageRequest = z.infer<typeof RoomMessageRequestSchema>
 
@@ -250,7 +251,8 @@ export const RoomWorkerPostSchema = z.object({
     recipientIds: z.array(z.string().uuid()).max(32).default([]),
     assignmentId: z.string().uuid().nullable().optional(),
     externalEventId: z.string().uuid().optional(),
-    replyToEventId: z.union([z.string().uuid(), z.string().regex(/^#?[1-9][0-9]*$/)]).nullable().optional()
+    replyToEventId: z.union([z.string().uuid(), z.string().regex(/^#?[1-9][0-9]*$/)]).nullable().optional(),
+    referenceEventIds: z.array(z.union([z.string().uuid(), z.string().regex(/^#?[1-9][0-9]*$/)])).min(1).max(20).optional()
 })
 export type RoomWorkerPost = z.infer<typeof RoomWorkerPostSchema>
 

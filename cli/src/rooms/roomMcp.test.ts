@@ -131,3 +131,15 @@ it('allows an unknown native turn without inventing an ID in completion',()=>{
  expect(ROOM_TOOL_SCHEMAS.room_complete.parse(input)).not.toHaveProperty('nativeTurnId')
  expect(ROOM_TOOL_SCHEMAS.room_complete.parse({...input,nativeTurnId:'delivery-id'})).not.toHaveProperty('nativeTurnId')
 })
+
+it('exposes multiple forward references through the real MCP schema and request',async()=>{
+ const server=new McpServer({name:'private-forward',version:'1'}),client=new Client({name:'private-client',version:'1'});
+ const [a,b]=InMemoryTransport.createLinkedPair();const bodies:Array<Record<string,unknown>>=[];
+ registerRoomMcpTools(server,'http://private',()=> 'room_fixture',false,async(_url,init)=>{bodies.push(JSON.parse(String(init?.body)));return Response.json({event:{id:'forward'}})});
+ try{
+  await Promise.all([server.connect(a),client.connect(b)]);
+  expect((await client.callTool({name:'room_forward',arguments:{commandId:crypto.randomUUID(),eventIds:[12,14],reason:'Combine',to:'manager',intent:'notice'}})).isError).toBeFalsy();
+  expect(bodies[0]).toMatchObject({eventIds:[12,14],reason:'Combine'});expect(bodies[0]).not.toHaveProperty('eventId');
+  expect(ROOM_TOOL_SCHEMAS.room_forward.safeParse({eventIds:Array(21).fill(12),reason:'bad',intent:'notice'}).success).toBe(false);
+ }finally{await client.close();await server.close()}
+});
