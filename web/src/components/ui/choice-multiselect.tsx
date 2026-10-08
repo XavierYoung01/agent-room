@@ -15,7 +15,9 @@ export function ChoiceMultiSelect({label,values,options,onChange,disabled=false,
         const next=event.key==='Home'?0:event.key==='End'?buttons.length-1:event.key==='ArrowDown'?(current+1)%buttons.length:event.key==='ArrowUp'?(current-1+buttons.length)%buttons.length:undefined
         if(next!==undefined&&buttons.length){event.preventDefault();buttons[next]?.focus()}
     }
-    return <Popover.Root open={open} onOpenChange={value=>{setOpen(value);if(value)setSearch('')}}><Popover.Trigger asChild>
+    // A portaled list needs its own scroll lock when opened inside a modal Dialog.
+    // Otherwise the parent Dialog treats wheel events on the list as background scrolling.
+    return <Popover.Root modal={Boolean(trigger.current?.closest('[role="dialog"]'))} open={open} onOpenChange={value=>{setOpen(value);if(value)setSearch('')}}><Popover.Trigger asChild>
         <button ref={trigger} type="button" role="combobox" aria-label={label} aria-haspopup="listbox" aria-expanded={open} aria-controls={id} disabled={disabled||!options.length} className={`ui-field flex items-center gap-2 text-left ${className}`}
             onKeyDown={event=>{if(event.key==='ArrowDown'||event.key==='ArrowUp'){event.preventDefault();setOpen(true)}}}>
             <span className="min-w-0 flex-1 truncate" title={names.join(', ')}>{summary}</span><ChevronDownIcon aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--app-hint)]"/>
