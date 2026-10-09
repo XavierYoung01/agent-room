@@ -1524,7 +1524,7 @@ export class RoomStore {
         return this.getAttachedRoomImage(room.namespace, roomId, imageId)
     }
 
-    postHumanMessage(namespace: string, roomId: string, userId: number, input: { commandId: string; text: string; imageIds?: string[]; recipientIds: string[]; replyToEventId?: string | null; referenceEventIds?: string[] }): { event: RoomEvent; deliveries: RoomDelivery[]; inserted: boolean; warnings: string[] } {
+    postHumanMessage(namespace: string, roomId: string, userId: number, input: { commandId: string; text: string; imageIds?: string[]; recipientIds: string[]; recipientSelectionRevision?: number; replyToEventId?: string | null; referenceEventIds?: string[] }): { event: RoomEvent; deliveries: RoomDelivery[]; inserted: boolean; warnings: string[] } {
         return this.db.transaction(() => {
             const accessibleRoom=this.requireRoom(namespace, roomId)
             if(accessibleRoom.owner_user_id!==userId)throw new RoomAuthorizationError('Only the room owner can send messages')
@@ -1533,6 +1533,7 @@ export class RoomStore {
             if (existing) {
                 const prior = parseJson<Record<string,unknown>>(existing.payload_json)
                 if (existing.actor_id !== `human:${userId}` || existing.kind !== 'message' || prior.text !== input.text
+                    || (input.recipientSelectionRevision !== undefined && prior.recipientSelectionRevision !== input.recipientSelectionRevision)
                     || JSON.stringify(prior.referenceEventIds ?? []) !== JSON.stringify(references)
                     || existing.cause_event_id !== (references[0] ?? this.requireReferencedEvent(roomId,input.replyToEventId)))
                     throw new RoomConflictError('Room operation ID was used for a different message')
@@ -1549,7 +1550,11 @@ export class RoomStore {
             const warnings = requireKnownMentionHandles(input.text, activeMembers, this.formerMentionHandles(roomId))
             requireVisibleRecipientMentions(input.text, activeMembers, input.recipientIds)
             const explicit = roomMentionedMembers(input.text, activeMembers)
-            const ids = [...new Set((explicit.length ? explicit : activeMembers.filter(member => member.id===room.manager_member_id && member.state!=='removed')).map(member => member.id))]
+            const selection = this.messageRecipients(namespace, roomId, userId)
+            if (!explicit.length && input.recipientSelectionRevision !== undefined && input.recipientSelectionRevision !== selection.revision)
+                throw new RoomConflictError('Message recipients changed; review your selection before sending')
+            const ids = [...new Set(explicit.length ? explicit.map(member => member.id) : selection.memberIds)]
+            if (!ids.length) throw new RoomConflictError('Choose an Agent to receive this message')
             const members = ids.map(id => this.db.prepare("SELECT * FROM room_members WHERE id=? AND room_id=? AND state!='removed'").get(id, roomId) as MemberRow | undefined)
             if (members.some(member => !member)) throw new RoomValidationError('Every recipient must be an active member of this room')
             if (ids.some(id => this.db.prepare(
@@ -1558,7 +1563,7 @@ export class RoomStore {
             const replyToEventId = references[0] ?? this.requireReferencedEvent(roomId, input.replyToEventId)
             const event = this.insertEvent(roomId, input.commandId, humanActor(userId), 'message', { text: input.text, imageIds,
                 images: images.map(image => mapImage(image!)), replyToEventId, ...(references.length ? {referenceEventIds:references} : {}),
-                processingStatus: 'received', processingVersion: 1 }, ids, { causeEventId: replyToEventId ?? undefined })
+                processingStatus: 'received', processingVersion: 1, ...(!explicit.length ? { recipientSelectionRevision: selection.revision } : {}) }, ids, { causeEventId: replyToEventId ?? undefined })
             this.db.prepare(`INSERT INTO room_message_processing
                 (event_id,room_id,state,version,updated_by_id,updated_by_kind,updated_by_name,reason,created_at,updated_at)
                 VALUES (?,?,'received',1,?,'human','You','',?,?)`)
@@ -3596,6 +3601,41 @@ export class RoomStore {
             (id, room_id, state, source_event_id, cycle, interval_ms, next_wake_at, created_at, updated_at)
             VALUES (?, ?, 'active', ?, 0, ?, ?, ?, ?)`)
             .run(crypto.randomUUID(), room.id, source.id, intervalMs, now + firstDelayMs, now, now)
+    }
+
+    messageRecipients(namespace: string, roomId: string, userId: number): { memberIds: string[]; revision: number } {
+        const room = this.requireRoom(namespace, roomId)
+        if (room.owner_user_id !== userId) throw new RoomAuthorizationError('Only the room owner can view message recipients')
+        const row = this.db.prepare("SELECT seq,payload_json FROM room_events WHERE room_id=? AND kind='room_recipients_updated' ORDER BY seq DESC LIMIT 1")
+            .get(roomId) as { seq: number; payload_json: string } | undefined
+        const ids = row ? parseJson<{ memberIds: string[] }>(row.payload_json).memberIds : [room.manager_member_id].filter(Boolean) as string[]
+        const members = this.getSnapshot(namespace, roomId).members
+        return { memberIds: ids.filter(id => members.some(member => member.id === id && member.state !== 'removed' && !member.archivedAt)), revision: row?.seq ?? 0 }
+    }
+
+    updateMessageRecipients(namespace: string, roomId: string, userId: number,
+        input: { commandId: string; expectedRevision: number; memberIds: string[] }):
+        { recipients: { memberIds: string[]; revision: number }; namespace: string; event: RoomEvent; inserted: boolean } {
+        return this.db.transaction(() => {
+            const room = this.requireActiveRoom(namespace, roomId)
+            if (room.owner_user_id !== userId) throw new RoomAuthorizationError('Only the room owner can change message recipients')
+            const prior = this.db.prepare('SELECT * FROM room_events WHERE room_id=? AND command_id=?').get(roomId, input.commandId) as EventRow | undefined
+            if (prior) {
+                const payload = parseJson<Record<string, unknown>>(prior.payload_json)
+                if (prior.kind !== 'room_recipients_updated' || prior.actor_id !== `human:${userId}` || payload.expectedRevision !== input.expectedRevision
+                    || JSON.stringify(payload.memberIds) !== JSON.stringify(input.memberIds)) throw new RoomConflictError('Command ID was already used for a different request')
+                return { recipients: this.messageRecipients(namespace, roomId, userId), namespace: room.namespace, event: mapEvent(prior), inserted: false }
+            }
+            if (this.messageRecipients(namespace, roomId, userId).revision !== input.expectedRevision)
+                throw new RoomConflictError('Message recipients changed; refresh and try again')
+            const members = this.getSnapshot(namespace, roomId).members
+            if (!input.memberIds.length || input.memberIds.length > 32 || new Set(input.memberIds).size !== input.memberIds.length
+                || input.memberIds.some(id => !members.some(member => member.id === id && member.state !== 'removed' && !member.archivedAt)))
+                throw new RoomValidationError('Choose up to 32 active Agents from this Room')
+            const event = this.insertEvent(roomId, input.commandId, humanActor(userId), 'room_recipients_updated',
+                { memberIds: input.memberIds, expectedRevision: input.expectedRevision })
+            return { recipients: { memberIds: input.memberIds, revision: event.seq }, namespace: room.namespace, event, inserted: true }
+        })()
     }
 
     private readRoomSettings(roomId: string): { autoSupervision: boolean; revision: number } {

@@ -62,6 +62,7 @@ export const RoomEventKindSchema = z.enum([
     'room_restored',
     'room_renamed',
     'room_settings_updated',
+    'room_recipients_updated',
     'room_termination_requested',
     'room_termination_updated',
     'room_termination_completed',
@@ -139,6 +140,7 @@ export const RoomMessageRequestSchema = z.object({
     text: z.string().trim().max(ROOM_MESSAGE_MAX_LENGTH),
     imageIds: z.array(z.string().uuid()).max(4).default([]),
     recipientIds: z.array(z.string().uuid()).max(32).default([]),
+    recipientSelectionRevision: z.number().int().nonnegative().optional(),
     replyToEventId: z.string().uuid().nullable().optional(),
     referenceEventIds: z.array(z.string().uuid()).min(1).max(20).optional()
 }).refine(value => value.text.length > 0 || value.imageIds.length > 0, 'Message text or an image is required')
@@ -233,6 +235,12 @@ export const RoomSettingsUpdateSchema = z.object({
     expectedRevision: z.number().int().nonnegative(),
     autoSupervision: z.boolean()
 }).strict()
+export const RoomRecipientsUpdateSchema = z.object({
+    commandId: z.string().uuid(),
+    expectedRevision: z.number().int().nonnegative(),
+    memberIds: z.array(z.string().uuid()).min(1).max(32).refine(ids => new Set(ids).size === ids.length)
+}).strict()
+export type RoomMessageRecipients = { memberIds: string[]; revision: number }
 export type RoomSettings = { autoSupervision: boolean; revision: number }
 
 export type RoomManagerSupervisionSummary = {

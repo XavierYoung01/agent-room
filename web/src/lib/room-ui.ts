@@ -3,6 +3,17 @@ import { I18nContext } from './i18n-context'
 
 // UI-only catalog. Never translate persisted messages, provider payloads or state keys.
 const zhRoomUI: Record<string, string> = {
+    "Choose one recipient to change its model or permissions.": "选择一个收件人，即可调整模型或权限。",
+    "Recipients": "发给谁",
+    "Message recipients": "消息收件人",
+    "Search Agents": "搜索 Agent",
+    "Select all": "全选",
+    "No matching Agents": "没有匹配的 Agent",
+    "Mentions override your saved recipients for this message": "本条消息按 @ 对象发送",
+    "Mentions apply to this message only": "@ 仅改变本条消息的收件人",
+    "Could not save recipients. Review and try again.": "未能保存，请刷新后重新选择。",
+    "Message the room or type @": "发送房间消息，或输入 @",
+
     "Room settings": "房间设置",
     "Automatic supervision": "自动监督",
     "Automatic supervision enabled.": "自动监督已开启。",

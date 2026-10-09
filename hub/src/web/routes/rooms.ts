@@ -19,6 +19,7 @@ import {
     RoomOwnerMentionReadsSchema,
     RoomSupervisionCancelSchema,
     RoomSettingsUpdateSchema,
+    RoomRecipientsUpdateSchema,
     RoomMemberRemoveSchema,
     RoomMemberRenameSchema,
     RoomOwnedWorkerCreateSchema,
@@ -315,7 +316,7 @@ export function createRoomsRoutes(store: Store, getSseManager: () => SSEManager 
             const result = store.rooms.postHumanMessage(c.get('namespace'), c.req.param('id'), c.get('userId'), parsed.data)
             if (result.inserted) broadcast(c.get('namespace'), result.event)
             if (result.inserted) {
-                if (!result.deliveries.some(delivery => delivery.memberId === snapshot.room.managerMemberId)) wakeManager?.(c.get('namespace'), c.req.param('id'))
+                if (result.event.recipientIds.includes(snapshot.room.managerMemberId ?? '') && !result.deliveries.some(delivery => delivery.memberId === snapshot.room.managerMemberId)) wakeManager?.(c.get('namespace'), c.req.param('id'))
             }
             if (result.deliveries.length > 0) wakeDeliveries?.()
             return c.json(result, result.inserted ? 201 : 200)
@@ -421,6 +422,22 @@ export function createRoomsRoutes(store: Store, getSseManager: () => SSEManager 
             const result = store.rooms.renameMember(c.get('namespace'), c.req.param('id'), c.req.param('member'), c.get('userId'), parsed.data)
             if (result.inserted) { broadcast(c.get('namespace'), result.event); wakeManager?.(c.get('namespace'), c.req.param('id')) }
             return c.json(result)
+        } catch (error) { return roomError(c, error) }
+    })
+
+    app.get('/rooms/:id/message-recipients', c => {
+        c.header('Cache-Control', 'private, no-store')
+        try { return c.json({ recipients: store.rooms.messageRecipients(c.get('namespace'), c.req.param('id'), c.get('userId')) }) }
+        catch (error) { return roomError(c, error) }
+    })
+
+    app.put('/rooms/:id/message-recipients', roomBodyLimit, async c => {
+        const parsed = RoomRecipientsUpdateSchema.safeParse(await c.req.json().catch(() => null))
+        if (!parsed.success) return c.json({ error: 'Invalid message recipients' }, 400)
+        try {
+            const result = store.rooms.updateMessageRecipients(c.get('namespace'), c.req.param('id'), c.get('userId'), parsed.data)
+            if (result.inserted) broadcast(result.namespace, result.event)
+            return c.json({ recipients: result.recipients })
         } catch (error) { return roomError(c, error) }
     })
 

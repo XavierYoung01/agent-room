@@ -1,12 +1,13 @@
 import { ChatComposerSurface, composerEditorClass, composerToolClass } from '@/components/ChatInput/ChatComposerSurface'
 import { useRoomText } from '@/lib/room-ui'
 import { useComposerEnterBehavior } from '@/hooks/useComposerEnterBehavior'
+import { RoomRecipients, roomRecipientsKey, useRoomRecipients } from './RoomRecipients'
 import { RoomComposerToolbar } from './RoomComposerToolbar'
 import { RoomComposerControls } from './RoomComposerControls'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import * as Popover from '@radix-ui/react-popover'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useMatchRoute, useNavigate } from '@tanstack/react-router'
 import { isClaudeAwaitingNativeTurn, type RoomAgentInventoryItem, type RoomClaudeQuestion, type RoomDeliveryAttention, type RoomEvent, type RoomImage, type RoomMember, type RoomReachLimitStatus, type RoomCodexQuestion, type RoomCodexQuestionDetail, type RoomNativePrompt, type RoomNativePromptDetail, type RoomRecord, type RoomProcessingState } from '@hapi/protocol/rooms'
 import { useAppContext } from '@/lib/app-context'
@@ -394,7 +395,7 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
     }, [props.readOnly])
     const eventById = useMemo(() => new Map(props.events.map(event => [event.id, event])), [props.events])
     const visibleEventIds = useMemo(() => new Set(props.events.map(event => event.id)), [props.events])
-    const renderableEvents = useMemo(() => props.events.filter(event => event.kind !== 'processing_updated'
+    const renderableEvents = useMemo(() => props.events.filter(event => event.kind !== 'processing_updated' && event.kind !== 'room_recipients_updated'
         && (event.kind !== 'delivery_updated' || ((!event.causeEventId || !visibleEventIds.has(event.causeEventId))
             && (event.payload.state === 'failed' || (event.payload.state === 'unknown' && !isClaudeAwaitingNativeTurn('unknown', typeof event.payload.reason === 'string' ? event.payload.reason : null)))))), [props.events, visibleEventIds])
     const displayedEvents = useMemo(() => renderableEvents.slice(-displayLimit), [renderableEvents, displayLimit])
@@ -497,7 +498,10 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
     }, [highlightedEventId])
     useEffect(() => { setRevealEventId(null); setHighlightedEventId(null); setReferenceError(null) }, [props.roomId])
     const recipients = useMemo(() => resolveRoomMentions(text, props.members), [text, props.members])
-    const deliveryTargets = recipients.length ? recipients : props.members.filter(member => member.kind==='manager' && member.state!=='removed')
+    const savedRecipients = useRoomRecipients(props.roomId, Boolean(props.canUpdateProcessing) && !props.readOnly)
+    const deliveryTargets = recipients.length ? recipients : props.members.filter(member => savedRecipients.data?.recipients.memberIds.includes(member.id) && member.state !== 'removed' && !member.archivedAt)
+    const selectionChanging = useIsMutating({ mutationKey: roomRecipientsKey(props.roomId) }) > 0
+    const recipientsUnavailable = !recipients.length && (!savedRecipients.data || savedRecipients.isError || !deliveryTargets.length || selectionChanging)
     const mentionCandidates = useMemo(() => {
         if (!mentionQuery) return []
         return props.members.filter(member => member.state !== 'removed' && !member.archivedAt && (
@@ -627,7 +631,8 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
         catch (error) { setImageError(error instanceof Error ? error.message : 'Could not remove image') }
     }
     const mutation = useMutation({
-        mutationFn: (input: { text: string; imageIds: string[]; recipientIds: string[]; replyToEventId: string | null; referenceEventIds?: string[] }) => api.postRoomMessage(props.roomId, { commandId: uuid(), ...input }),
+        mutationFn: (input: { text: string; imageIds: string[]; recipientIds: string[]; recipientSelectionRevision?: number; replyToEventId: string | null; referenceEventIds?: string[] }) => api.postRoomMessage(props.roomId, { commandId: uuid(), ...input }),
+        onError: () => { void queryClient.invalidateQueries({ queryKey: roomRecipientsKey(props.roomId) }) },
         onSuccess: async (result, submitted) => {
             setText(current => current === submitted.text ? '' : current)
             updateAttachments(current => {
@@ -720,7 +725,7 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
             </div>
             </div>
             {newUpdates > 0 && !props.readOnly ? <button type="button" aria-label={rt("Jump to latest messages")} onClick={() => { followLatest.current = true; setNewUpdates(0); scrollToLatest() }} style={{ bottom: composerHeight + 12 }} className="absolute left-1/2 z-10 -translate-x-1/2 rounded-full border border-[var(--app-border)] bg-[var(--app-bg)] px-4 py-2 text-xs font-semibold text-[var(--app-link)] shadow-lg hover:bg-[var(--app-tool-card-hover-bg)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--app-link)]">{newUpdates} new {newUpdates === 1 ? 'update' : 'updates'} {rt("· Jump to latest")}</button> : null}
-            {!props.readOnly ? <form ref={composerForm} aria-busy={mutation.isPending} onSubmit={e => { e.preventDefault(); if ((text.trim() || images.length) && !mutation.isPending && !uploading && !attachments.some(item => item.status === 'failed')) mutation.mutate({ text, imageIds: images.map(image => image.id), recipientIds: recipients.map(x => x.id), replyToEventId, ...(referenceEventIds.length ? {referenceEventIds} : {}) }) }} onDragEnter={e => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); dragDepth.current++; setDragging(true) } }} onDragLeave={e => { if (e.dataTransfer.types.includes('Files')) { dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDragging(false) } }} onDragOver={e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault() }} onDrop={e => { dragDepth.current = 0; setDragging(false); if (e.dataTransfer.files.length) { e.preventDefault(); addFiles(e.dataTransfer.files) } }} className="relative shrink-0 bg-[var(--app-bg)] px-3 pb-[calc(0.5rem+env(safe-area-inset-bottom))] pt-2">
+            {!props.readOnly ? <form ref={composerForm} aria-busy={mutation.isPending} onSubmit={e => { e.preventDefault(); if ((text.trim() || images.length) && !recipientsUnavailable && !mutation.isPending && !uploading && !attachments.some(item => item.status === 'failed')) mutation.mutate({ text, imageIds: images.map(image => image.id), recipientIds: recipients.map(x => x.id), ...(!recipients.length ? { recipientSelectionRevision: savedRecipients.data!.recipients.revision } : {}), replyToEventId, ...(referenceEventIds.length ? {referenceEventIds} : {}) }) }} onDragEnter={e => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); dragDepth.current++; setDragging(true) } }} onDragLeave={e => { if (e.dataTransfer.types.includes('Files')) { dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDragging(false) } }} onDragOver={e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault() }} onDrop={e => { dragDepth.current = 0; setDragging(false); if (e.dataTransfer.files.length) { e.preventDefault(); addFiles(e.dataTransfer.files) } }} className="relative shrink-0 bg-[var(--app-bg)] px-3 pb-[calc(0.5rem+env(safe-area-inset-bottom))] pt-2">
                 {dragging ? <div role="status" className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center border-2 border-dashed border-[var(--app-link)] bg-[var(--app-bg)]/95 text-sm font-semibold text-[var(--app-link)]">{rt("Drop PNG, JPEG or WebP images here")}</div> : null}
                 <div className="mx-auto w-full max-w-content">
                     {referenceEventIds.length ? <div aria-label={rt("Forwarding messages")} className="mb-1.5 flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-[var(--app-border)] bg-[var(--app-subtle-bg)] p-2 text-xs">{referenceEventIds.map(id => { const source=eventById.get(id); return <span key={id} className="flex min-w-0 max-w-full items-center gap-2 rounded-md bg-[var(--app-bg)] px-2 py-1"><span className="truncate">#{source?.seq ?? '?'} {source?.actor.displayName ?? rt("Referenced message")}</span><button type="button" onClick={() => setReferenceEventIds(current=>current.filter(item=>item!==id))} aria-label={`${rt("Remove reference")} #${source?.seq ?? '?'}`} className="ui-icon-button h-6 w-6 shrink-0">×</button></span> })}<button type="button" onClick={()=>setReferenceEventIds([])} className="ml-auto text-[var(--app-link)]">{rt("Cancel")}</button></div> : null}
@@ -746,14 +751,14 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
                                 else chooseMention(mentionCandidates[mentionIndex] ?? mentionCandidates[0]!)
                                 return
                             }
-                            if (e.key === 'Enter' && !e.shiftKey && (composerEnterBehavior === 'send' || e.ctrlKey || e.metaKey)) { e.preventDefault(); if ((text.trim() || images.length) && !mutation.isPending && !uploading && !attachments.some(item => item.status === 'failed')) mutation.mutate({ text, imageIds: images.map(image => image.id), recipientIds: recipients.map(x => x.id), replyToEventId, ...(referenceEventIds.length ? {referenceEventIds} : {}) }) }
-                        }} placeholder={rt("Message Manager or type @ to choose an Agent")} className={composerEditorClass} /></div>
+                            if (e.key === 'Enter' && !e.shiftKey && (composerEnterBehavior === 'send' || e.ctrlKey || e.metaKey)) { e.preventDefault(); if ((text.trim() || images.length) && !recipientsUnavailable && !mutation.isPending && !uploading && !attachments.some(item => item.status === 'failed')) mutation.mutate({ text, imageIds: images.map(image => image.id), recipientIds: recipients.map(x => x.id), ...(!recipients.length ? { recipientSelectionRevision: savedRecipients.data!.recipients.revision } : {}), replyToEventId, ...(referenceEventIds.length ? {referenceEventIds} : {}) }) }
+                        }} placeholder={rt("Message the room or type @")} className={composerEditorClass} /></div>
                         <div className="chat-composer-toolbar">
                             <input ref={imagePicker} type="file" accept="image/png,image/jpeg,image/webp" multiple className="sr-only" aria-label={rt("Choose room images")} onChange={e => { if (e.target.files) addFiles(e.target.files) }} />
-                            <RoomComposerToolbar attachment={<button type="button" onClick={() => imagePicker.current?.click()} disabled={attachments.length >= 4} aria-label={rt("Attach images")} title={rt("Attach PNG, JPEG or WebP images")} className={composerToolClass}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-5 w-5" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" d="M20 11.5 11.5 20a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8" /></svg></button>} settings={<RoomComposerControls roomId={props.roomId} recipientIds={deliveryTargets.map(member=>member.id)} owner={Boolean(props.canUpdateProcessing)}/>}/>
+                            <RoomComposerToolbar attachment={<button type="button" onClick={() => imagePicker.current?.click()} disabled={attachments.length >= 4} aria-label={rt("Attach images")} title={rt("Attach PNG, JPEG or WebP images")} className={composerToolClass}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-5 w-5" aria-hidden="true"><path strokeLinecap="round" strokeLinejoin="round" d="M20 11.5 11.5 20a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8" /></svg></button>} recipients={<RoomRecipients key={props.roomId} roomId={props.roomId} members={props.members} targets={deliveryTargets} explicit={Boolean(recipients.length)}/>} settings={<RoomComposerControls roomId={props.roomId} recipientIds={deliveryTargets.map(member=>member.id)} owner={Boolean(props.canUpdateProcessing)}/>}/>
                             <RoomDictationInput key={props.roomId} api={api} roomId={props.roomId}
                                 canSend={Boolean(text.trim() || attachments.length)}
-                                sendDisabled={(!text.trim() && !images.length) || uploading || attachments.some(item => item.status === 'failed')}
+                                sendDisabled={recipientsUnavailable || (!text.trim() && !images.length) || uploading || attachments.some(item => item.status === 'failed')}
                                 isSending={mutation.isPending} onSend={() => composerForm.current?.requestSubmit()}
                                 getCurrentText={() => textRef.current}
                                 onTextChange={next => { if (currentRoomId.current === props.roomId) { setText(next); setMentionQuery(null); requestAnimationFrame(() => textarea.current?.focus()) } }} />
