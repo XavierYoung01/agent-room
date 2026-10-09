@@ -436,6 +436,13 @@ export class ApiClient {
         return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/message-readers?eventIds=${eventIds.map(encodeURIComponent).join(',')}`)
     }
 
+    async getRoomReplyDismissals(roomId:string): Promise<{eventIds:string[]}> {
+        return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/reply-dismissals`)
+    }
+    async dismissRoomReplies(roomId:string,input:{commandId:string;eventIds:string[]}): Promise<{eventIds:string[]}> {
+        return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/reply-dismissals`,{method:'POST',body:JSON.stringify(input)})
+    }
+
     async getRoomMessageReads(roomId: string): Promise<{eventIds:string[]}> {
         return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/message-reads`)
     }

@@ -25,22 +25,23 @@ describe('message intent and pending replies', () => {
             message('receipt', 4, 'other', 'Accepted', { causeEventId: 'a', kind: 'delivery_state_changed' as RoomEvent['kind'] })]
         expect(pendingReplyMessages([request, ...candidates], 'room')).toEqual([request])
     })
-    it('requires a human response for @owner and excludes notices', () => {
+    it('keeps requests until explicitly dismissed, including after a human reply', () => {
         const request = message('a', 1, 'manager', '@owner please decide [需要回复]')
         const reply = message('b', 2, 'worker', 'I agree', { causeEventId: 'a' })
         expect(pendingReplyMessages([request, reply, message('notice', 3, 'worker', 'FYI [仅通知]')], 'room')).toEqual([request])
-        expect(pendingReplyMessages([request, reply, message('c', 3, 'owner', 'Approved', { causeEventId: 'a' })], 'room')).toEqual([])
+        expect(pendingReplyMessages([request, reply, message('c', 3, 'owner', 'Approved', { causeEventId: 'a' })], 'room')).toEqual([request])
+        expect(pendingReplyMessages([request], 'room',new Set(['a']))).toEqual([])
     })
 })
 
 describe('owner reply scope', () => {
-    it('keeps mixed requests pending until the owner replies and ignores quoted mentions', () => {
+    it('keeps mixed requests until manual clearing and ignores quoted mentions', () => {
         const request = message('a', 1, 'manager', '@owner @worker please decide [需处理]', {recipientIds:['worker']})
         const worker = message('b', 2, 'worker', 'Done', {causeEventId:'a'})
         const otherRoom = message('c', 3, 'owner', 'Yes', {causeEventId:'a',roomId:'other'})
         const read = message('read', 4, 'owner', '', {causeEventId:'a',kind:'delivery_state_changed' as RoomEvent['kind']})
         expect(pendingReplyMessages([request,worker,otherRoom,read], 'room')).toEqual([request])
-        expect(pendingReplyMessages([request,worker,message('d',5,'owner','Yes',{causeEventId:'a'})],'room')).toEqual([])
+        expect(pendingReplyMessages([request,worker,message('d',5,'owner','Yes',{causeEventId:'a'})],'room')).toEqual([request])
         for(const text of ['`@owner` [需处理]','> @owner\n[需处理]','@owner [仅通知]','Unaddressed [需处理]']) {
             expect(pendingReplyMessages([message('e',6,'manager',text)],'room')).toEqual([])
         }

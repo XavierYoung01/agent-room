@@ -40,14 +40,17 @@ function fixture(path = ':memory:') {
     return { store, db, room, manager, worker, send, choose }
 }
 
-test('default Manager; saved group delivers original text to each exact native binding without synthetic mentions', () => {
+test('saved group adds visible mentions to the exact body delivered to each binding', () => {
     const f = fixture()
     try {
         expect(f.send('Default').event.recipientIds).toEqual([f.manager])
         const selected = f.choose([f.manager, f.worker]).recipients
         const result = f.send('Discuss together', selected.revision)
         expect(result.event.recipientIds).toEqual([f.manager, f.worker])
-        expect(result.event.payload.text).toBe('Discuss together')
+        expect(result.event.payload.text).toBe('@manager @analyst\nDiscuss together')
+        expect(result.event.payload.composerText).toBe('Discuss together')
+        expect(f.send('@analyst explicit').event.payload.text).toBe('@analyst explicit')
+        expect(() => f.send('x'.repeat(100_000))).toThrow('too long')
         expect(result.deliveries).toHaveLength(2)
         expect(result.deliveries.every(d => d.state === 'pending' && d.sessionId && d.controlEpoch >= 0)).toBe(true)
         expect(f.store.rooms.activeManagerSupervision('default', f.room.id, 1)).toBeNull()
@@ -137,4 +140,40 @@ test('changing recipients affects only future messages, preserving sending/unkno
         const other = f.store.rooms.createRoom('default', 1, { commandId: id(), name: 'Other', directory: '', arrangement: '' }).snapshot.room
         expect(() => f.choose([other.managerMemberId!])).toThrow('active Agents')
     } finally { f.store.close() }
+})
+
+test('reply dismissals survive restart without altering reads/deliveries; owner and cross-Room boundaries', async () => {
+    const dir=mkdtempSync(join(tmpdir(),'room-replies-')),f=fixture(join(dir,'private.db'))
+    let reopened:Store|undefined
+    try {
+        const request=id(),other=id(),now=Date.now()
+        const insert=(eventId:string,roomId:string,text:string)=>f.db.prepare(`INSERT INTO room_events
+            (id,room_id,seq,kind,actor_id,actor_kind,actor_display_name,payload_json,recipient_ids_json,schema_version,created_at)
+            VALUES(?,?,100,'message',?,'manager','Manager',?,'[]',1,?)`).run(eventId,roomId,f.manager,JSON.stringify({text}),now)
+        insert(request,f.room.id,'@owner Please decide [需处理]')
+        const otherRoom=f.store.rooms.createRoom('default',1,{commandId:id(),name:'Other',directory:'',arrangement:''}).snapshot.room
+        insert(other,otherRoom.id,'@owner Foreign [需处理]')
+        const sent=f.send('Unchanged');f.db.prepare("UPDATE room_deliveries SET state='unknown' WHERE event_id=?").run(sent.event.id)
+        const secret=new TextEncoder().encode('private-dismissals-test')
+        const headers=async(uid=1,ns='default')=>({'content-type':'application/json',authorization:'Bearer '+await new SignJWT({uid,ns}).setProtectedHeader({alg:'HS256'}).setExpirationTime('1h').sign(secret)})
+        const app=new Hono<WebAppEnv>();app.use('/api/*',createAuthMiddleware(secret));app.route('/api',createRoomsRoutes(f.store,()=>null))
+        const path=`/api/rooms/${f.room.id}/reply-dismissals`
+        const post=async(eventIds:string[],commandId=id(),uid=1)=>app.request(path,{method:'POST',headers:await headers(uid),body:JSON.stringify({commandId,eventIds})})
+        expect((await app.request(path,{headers:await headers(2)})).status).toBe(403)
+        expect((await app.request(path,{headers:await headers(1,'other')})).status).toBe(404)
+        expect((await post([request],id(),2)).status).toBe(403)
+        expect((await post([other])).status).toBe(422)
+        expect((await post([])).status).toBe(400)
+        expect((await post([request,request])).status).toBe(400)
+        expect((await post(Array.from({length:201},id))).status).toBe(400)
+        const cmd=id();expect((await post([request],cmd)).status).toBe(200)
+        expect((await post([request],cmd)).status).toBe(200)
+        expect((await post([other],cmd)).status).toBe(409)
+        expect(f.store.rooms.ownerMentionReads('default',f.room.id,1)).toEqual([])
+        expect(f.store.rooms.listDeliveriesForEvent(sent.event.id).map(d=>d.state)).toEqual(['unknown'])
+        expect(f.db.prepare("SELECT count(*) AS n FROM room_events WHERE kind='owner_reply_dismissed'").get()).toEqual({n:1})
+        expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+        f.store.close();reopened=new Store(join(dir,'private.db'))
+        expect(reopened.rooms.ownerReplyDismissals('default',f.room.id,1)).toEqual([request])
+    } finally {if(reopened)reopened.close();else f.store.close();rmSync(dir,{recursive:true,force:true})}
 })

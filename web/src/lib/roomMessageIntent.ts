@@ -1,4 +1,4 @@
-import { mentionsRoomOwner, type RoomEvent } from '@hapi/protocol/rooms'
+import { mentionsRoomOwner, requestsRoomOwnerReply, type RoomEvent } from '@hapi/protocol/rooms'
 
 export type MessageIntent = 'reply' | 'notice' | null
 /** Only a final explicit tag is metadata; quoted tags inside the message remain text. */
@@ -8,20 +8,11 @@ export function parseMessageIntent(text: string): { text: string; intent: Messag
         intent: match ? match[1] === '仅通知' ? 'notice' : 'reply' : null }
 }
 
-/** A receipt/read marker is not a reply. Only a later, same-Room structured reply counts. */
-export function pendingReplyMessages(events: RoomEvent[], roomId: string): RoomEvent[] {
-    const replies = new Map<string, RoomEvent[]>()
-    for (const event of events) {
-        if (event.roomId !== roomId || event.kind !== 'message' || !event.causeEventId) continue
-        const list = replies.get(event.causeEventId) ?? []
-        list.push(event); replies.set(event.causeEventId, list)
-    }
-    return events.filter(event => {
-        if (event.roomId !== roomId || event.kind !== 'message' || parseMessageIntent(String(event.payload.text ?? '')).intent !== 'reply') return false
-        const responses = (replies.get(event.id) ?? []).filter(reply => reply.seq > event.seq && reply.actor.id !== event.actor.id && String(reply.payload.text ?? '').trim())
-        return event.actor.kind !== 'human' && mentionsRoomOwner(String(event.payload.text ?? ''))
-            && !responses.some(reply => reply.actor.kind === 'human')
-    })
+/** Only explicit owner clearing removes a request; replying/reading do not infer dismissal. */
+export function pendingReplyMessages(events: RoomEvent[], roomId: string, dismissed: ReadonlySet<string> = new Set()): RoomEvent[] {
+    return events.filter(event => event.roomId === roomId && event.kind === 'message'
+        && event.actor.kind !== 'human' && event.actor.kind !== 'system'
+        && requestsRoomOwnerReply(String(event.payload.text ?? '')) && !dismissed.has(event.id))
 }
 
 /** Human unread is directed to the owner; quoted mentions and internal traffic are excluded. */

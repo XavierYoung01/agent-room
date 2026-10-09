@@ -1,3 +1,4 @@
+import { RoomReturnButton } from '@/components/RoomReturnButton'
 import { ChatComposerSurface, composerEditorClass, composerToolClass } from '@/components/ChatInput/ChatComposerSurface'
 import { useRoomText } from '@/lib/room-ui'
 import { useComposerEnterBehavior } from '@/hooks/useComposerEnterBehavior'
@@ -83,7 +84,7 @@ function RoomSidebar({ rooms, selectedRoomId, selectedMembers, onSelect, onCreat
     </aside>
 }
 
-function CreateRoom(props: { onCreated: (roomId: string) => void; onSettings: () => void }) {
+export function CreateRoom(props: { onCreated: (roomId: string) => void; onSettings: () => void; onCancel: () => void }) {
     const rt = useRoomText()
     const { api } = useAppContext()
     const queryClient = useQueryClient()
@@ -110,7 +111,7 @@ function CreateRoom(props: { onCreated: (roomId: string) => void; onSettings: ()
     }
     return (
         <main className="app-scroll-y relative flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--app-subtle-bg)]">
-            <header className="flex justify-end gap-2 border-b border-[var(--app-border)] bg-[var(--app-bg)] px-3 py-2 pt-[calc(0.5rem+env(safe-area-inset-top))] sm:px-4 lg:gap-1 lg:py-1" aria-label={rt("Room navigation")}><RoomNavigationActions onSettings={props.onSettings} /></header>
+            <header className="flex justify-end gap-2 border-b border-[var(--app-border)] bg-[var(--app-bg)] px-3 py-2 pt-[calc(0.5rem+env(safe-area-inset-top))] sm:px-4 lg:gap-1 lg:py-1" aria-label={rt("Room navigation")}><RoomNavigationActions onSettings={props.onSettings} /><RoomReturnButton onClick={props.onCancel} disabled={mutation.isPending} /></header>
             <div className="app-scroll-y flex flex-1 items-start justify-center p-4 sm:p-8">
             <div className="ui-dialog w-full max-w-xl overflow-hidden">
                 <form onSubmit={submit} className="ui-form space-y-5 p-5 sm:p-6">
@@ -395,7 +396,7 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
     }, [props.readOnly])
     const eventById = useMemo(() => new Map(props.events.map(event => [event.id, event])), [props.events])
     const visibleEventIds = useMemo(() => new Set(props.events.map(event => event.id)), [props.events])
-    const renderableEvents = useMemo(() => props.events.filter(event => event.kind !== 'processing_updated' && event.kind !== 'room_recipients_updated'
+    const renderableEvents = useMemo(() => props.events.filter(event => event.kind !== 'processing_updated' && event.kind !== 'room_recipients_updated' && event.kind !== 'owner_reply_dismissed'
         && (event.kind !== 'delivery_updated' || ((!event.causeEventId || !visibleEventIds.has(event.causeEventId))
             && (event.payload.state === 'failed' || (event.payload.state === 'unknown' && !isClaudeAwaitingNativeTurn('unknown', typeof event.payload.reason === 'string' ? event.payload.reason : null)))))), [props.events, visibleEventIds])
     const displayedEvents = useMemo(() => renderableEvents.slice(-displayLimit), [renderableEvents, displayLimit])
@@ -963,6 +964,7 @@ export default function RoomsPage() {
     const match = matchRoute({ to: '/rooms/$roomId' })
     const selectedRoomId = match ? match.roomId : null
     const [creating, setCreating] = useState(false)
+    const [emptyCreateDismissed,setEmptyCreateDismissed] = useState(false)
     const rooms = useQuery({ queryKey: queryKeys.rooms, queryFn: () => api.getRooms() })
     const list = [...(rooms.data?.rooms ?? []), ...(rooms.data?.deletedRooms ?? [])]
     const firstRoomId = list[0]?.id
@@ -971,7 +973,11 @@ export default function RoomsPage() {
     }, [creating, firstRoomId, navigate, selectedRoomId])
     if (rooms.isLoading) return <div className="flex h-full items-center justify-center text-sm text-[var(--app-hint)]">{rt("Loading rooms…")}</div>
     if (rooms.error) return <div role="alert" className="p-6 text-sm text-red-600">{rooms.error.message}</div>
-    if (creating || (!selectedRoomId && list.length === 0)) return <CreateRoom onCreated={roomId => { setCreating(false); navigate({ to: '/rooms/$roomId', params: { roomId } }) }} onSettings={() => void navigate({ to: '/settings', search: selectedRoomId ? { returnRoom: selectedRoomId } : {} })} />
+    if (creating || (!selectedRoomId && list.length === 0 && !emptyCreateDismissed)) return <CreateRoom onCancel={() => {setCreating(false);setEmptyCreateDismissed(true)}} onCreated={roomId => { setCreating(false); navigate({ to: '/rooms/$roomId', params: { roomId } }) }} onSettings={() => void navigate({ to: '/settings', search: selectedRoomId ? { returnRoom: selectedRoomId } : {} })} />
+    if (!selectedRoomId && list.length === 0) return <main className="flex h-full flex-col bg-[var(--app-bg)]">
+        <header className="flex justify-end border-b border-[var(--app-border)] p-3"><RoomNavigationActions onSettings={() => void navigate({to:'/settings'})}/></header>
+        <div className="flex flex-1 flex-col items-center justify-center gap-3"><p className="text-sm text-[var(--app-hint)]">{rt("No rooms yet")}</p><button type="button" className="ui-button" onClick={() => setCreating(true)}>{rt("New Room")}</button></div>
+    </main>
     if (!selectedRoomId && firstRoomId) return <div className="flex h-full items-center justify-center text-sm text-[var(--app-hint)]">{rt("Opening room…")}</div>
     return (
         <div className="flex h-full min-h-0 flex-col bg-[var(--app-bg)] text-[var(--app-fg)]">

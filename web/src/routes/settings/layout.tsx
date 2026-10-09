@@ -1,23 +1,14 @@
+import { RoomReturnButton } from '@/components/RoomReturnButton'
 import { useEffect } from 'react'
 import { Outlet, useLocation, useNavigate } from '@tanstack/react-router'
 import { useTranslation } from '@/lib/use-translation'
-import { useAppGoBack } from '@/hooks/useAppGoBack'
 import { useAppContext } from '@/lib/app-context'
 import { SettingsNav } from '@/components/settings/SettingsNav'
 import { getSettingsCategory } from './categories'
 
-function BackIcon() {
-    return (
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="h-5 w-5" aria-hidden="true">
-            <path d="m15 18-6-6 6-6" />
-        </svg>
-    )
-}
-
 export default function SettingsLayout() {
     const { t } = useTranslation()
     const { api } = useAppContext()
-    const goBack = useAppGoBack()
     const navigate = useNavigate()
     const pathname = useLocation({ select: (location) => location.pathname })
     const search = useLocation({ select: (location) => location.search })
@@ -35,7 +26,7 @@ export default function SettingsLayout() {
             : category?.titleKey ?? 'settings.title'
     const mobileTitle = t(mobileTitleKey)
     const back = async () => {
-        if (!returnRoom) { goBack(); return }
+        if (!returnRoom) { await navigate({to:'/rooms',replace:true}); return }
         try {
             const { rooms, deletedRooms } = await api.getRooms()
             if ([...rooms, ...deletedRooms].some(room => room.id === returnRoom)) {
@@ -52,17 +43,11 @@ export default function SettingsLayout() {
         <div className="ui-form flex h-full min-h-0 flex-col bg-[var(--app-bg)]">
             <header className="shrink-0 border-b border-[var(--app-border)] bg-[var(--app-bg)] pt-[env(safe-area-inset-top)]">
                 <div className="mx-auto flex w-full max-w-content items-center gap-2 p-3">
-                    <button type="button" onClick={back} aria-label={t('common.back')} className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--app-hint)] transition-colors hover:bg-[var(--app-subtle-bg)] hover:text-[var(--app-fg)] lg:hidden">
-                        <BackIcon />
-                    </button>
-                    <button type="button" onClick={back} aria-label={t('common.back')} className="hidden h-8 w-8 items-center justify-center rounded-full text-[var(--app-hint)] transition-colors hover:bg-[var(--app-subtle-bg)] hover:text-[var(--app-fg)] lg:flex">
-                        <BackIcon />
-                    </button>
                     <div className="min-w-0 flex-1 font-semibold">
                         <h1 className="ui-dialog-title truncate lg:hidden">{mobileTitle}</h1>
                         <h1 className="ui-dialog-title hidden lg:block">{t('settings.title')}</h1>
                     </div>
-                    <button type="button" onClick={() => void navigate({ to: '/rooms', replace: true })} className="min-h-11 rounded-lg px-3 text-sm font-semibold text-[var(--app-link)] focus-visible:ring-2 focus-visible:ring-[var(--app-link)]">Rooms</button>
+                    <RoomReturnButton onClick={() => void back()} />
                 </div>
             </header>
 

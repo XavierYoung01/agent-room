@@ -41,7 +41,7 @@ import type {
     RoomTerminateRequest
 } from '@hapi/protocol/rooms'
 import type { RoomReachLimitStatus } from '@hapi/protocol/rooms'
-import { ROOM_SCHEMA_VERSION, isClaudeAwaitingNativeTurn, mentionsRoomOwner } from '@hapi/protocol/rooms'
+import { ROOM_SCHEMA_VERSION, ROOM_MESSAGE_MAX_LENGTH, isClaudeAwaitingNativeTurn, mentionsRoomOwner, requestsRoomOwnerReply } from '@hapi/protocol/rooms'
 import { roomMentionHandles, requireKnownMentionHandles, requireVisibleRecipientMentions, roomMemberHandle, roomMentionedMembers } from './mentions'
 import { RoomAuthorizationError, RoomConflictError, RoomNotFoundError, RoomValidationError } from './errors'
 import { removeRoomImageFile } from './roomImages'
@@ -1532,7 +1532,7 @@ export class RoomStore {
             const references = this.requireReferences(roomId,input)
             if (existing) {
                 const prior = parseJson<Record<string,unknown>>(existing.payload_json)
-                if (existing.actor_id !== `human:${userId}` || existing.kind !== 'message' || prior.text !== input.text
+                if (existing.actor_id !== `human:${userId}` || existing.kind !== 'message' || (prior.composerText ?? prior.text) !== input.text
                     || (input.recipientSelectionRevision !== undefined && prior.recipientSelectionRevision !== input.recipientSelectionRevision)
                     || JSON.stringify(prior.referenceEventIds ?? []) !== JSON.stringify(references)
                     || existing.cause_event_id !== (references[0] ?? this.requireReferencedEvent(roomId,input.replyToEventId)))
@@ -1560,8 +1560,11 @@ export class RoomStore {
             if (ids.some(id => this.db.prepare(
                 'SELECT 1 FROM room_native_agent_profiles WHERE room_id=? AND member_id=? AND archived_at IS NOT NULL').get(roomId,id)))
                 throw new RoomConflictError('Archived Agent cannot receive work; restore and resume its exact session first')
+            const text = explicit.length ? input.text : ids.map(id => `@${roomMemberHandle(activeMembers.find(member => member.id === id)!)}`).join(' ') + (input.text ? `\n${input.text}` : '')
+            if (text.length > ROOM_MESSAGE_MAX_LENGTH) throw new RoomValidationError('Message including recipients is too long')
+            requireVisibleRecipientMentions(text, activeMembers, ids)
             const replyToEventId = references[0] ?? this.requireReferencedEvent(roomId, input.replyToEventId)
-            const event = this.insertEvent(roomId, input.commandId, humanActor(userId), 'message', { text: input.text, imageIds,
+            const event = this.insertEvent(roomId, input.commandId, humanActor(userId), 'message', { text, ...(!explicit.length ? { composerText: input.text } : {}), imageIds,
                 images: images.map(image => mapImage(image!)), replyToEventId, ...(references.length ? {referenceEventIds:references} : {}),
                 processingStatus: 'received', processingVersion: 1, ...(!explicit.length ? { recipientSelectionRevision: selection.revision } : {}) }, ids, { causeEventId: replyToEventId ?? undefined })
             this.db.prepare(`INSERT INTO room_message_processing
@@ -3829,6 +3832,38 @@ export class RoomStore {
             const room = this.requireActiveRoom(namespace, roomId)
             if (room.owner_user_id !== userId) throw new RoomAuthorizationError('Only the room owner can cancel Manager supervision')
             return this.cancelSupervision(room, input.supervisionId, input.commandId, humanActor(userId), `human:${userId}`)
+        })()
+    }
+
+    /** Owner-only, monotonic dismissal journal; unrelated read/delivery/task state is untouched. */
+    ownerReplyDismissals(namespace: string, roomId: string, userId: number): string[] {
+        const room = this.requireRoom(namespace, roomId)
+        if (room.owner_user_id !== userId) throw new RoomAuthorizationError('Only the room owner can clear reply requests')
+        const rows = this.db.prepare("SELECT payload_json FROM room_events WHERE room_id=? AND kind='owner_reply_dismissed' AND actor_id=? ORDER BY seq")
+            .all(roomId, `human:${userId}`) as Array<{payload_json:string}>
+        return [...new Set(rows.flatMap(row => parseJson<{eventIds:string[]}>(row.payload_json).eventIds))]
+    }
+
+    dismissOwnerReplies(namespace: string, roomId: string, userId: number, input: {commandId:string;eventIds:string[]}): {eventIds:string[];event:RoomEvent;inserted:boolean} {
+        return this.db.transaction(() => {
+            this.ownerReplyDismissals(namespace, roomId, userId)
+            if (!input.eventIds.length || input.eventIds.length > 200 || new Set(input.eventIds).size !== input.eventIds.length)
+                throw new RoomValidationError('Choose 1-200 distinct reply requests')
+            const existing = this.db.prepare('SELECT * FROM room_events WHERE room_id=? AND command_id=?').get(roomId, input.commandId) as EventRow | undefined
+            if (existing) {
+                if (existing.kind !== 'owner_reply_dismissed' || existing.actor_id !== `human:${userId}` ||
+                    JSON.stringify(parseJson<{eventIds:string[]}>(existing.payload_json).eventIds) !== JSON.stringify(input.eventIds))
+                    throw new RoomConflictError('Room operation ID was used for a different reply dismissal')
+                return {eventIds:this.ownerReplyDismissals(namespace,roomId,userId),event:mapEvent(existing),inserted:false}
+            }
+            for (const id of input.eventIds) {
+                const row = this.db.prepare("SELECT payload_json FROM room_events WHERE id=? AND room_id=? AND kind='message' AND actor_kind NOT IN ('human','system')")
+                    .get(id,roomId) as {payload_json:string}|undefined
+                if (!row || !requestsRoomOwnerReply(String(parseJson<{text?:unknown}>(row.payload_json).text ?? '')))
+                    throw new RoomValidationError('Reply request is unavailable in this Room')
+            }
+            const event = this.insertEvent(roomId,input.commandId,humanActor(userId),'owner_reply_dismissed',{eventIds:input.eventIds},[])
+            return {eventIds:this.ownerReplyDismissals(namespace,roomId,userId),event,inserted:true}
         })()
     }
 

@@ -3,6 +3,8 @@ import { I18nContext } from './i18n-context'
 
 // UI-only catalog. Never translate persisted messages, provider payloads or state keys.
 const zhRoomUI: Record<string, string> = {
+    "No rooms yet": "还没有房间",
+    "Reply list unavailable.": "无法读取待回复列表。",
     "Choose one recipient to change its model or permissions.": "选择一个收件人，即可调整模型或权限。",
     "Recipients": "发给谁",
     "Message recipients": "消息收件人",

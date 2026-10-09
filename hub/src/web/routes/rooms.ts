@@ -20,6 +20,7 @@ import {
     RoomSupervisionCancelSchema,
     RoomSettingsUpdateSchema,
     RoomRecipientsUpdateSchema,
+    RoomReplyDismissalSchema,
     RoomMemberRemoveSchema,
     RoomMemberRenameSchema,
     RoomOwnedWorkerCreateSchema,
@@ -501,6 +502,22 @@ export function createRoomsRoutes(store: Store, getSseManager: () => SSEManager 
     app.post('/rooms/:id/message-reads/all', c => {
         try { return c.json(store.rooms.markMessagesRead(c.get('namespace'),c.req.param('id'),c.get('userId'))) }
         catch(error) { return roomError(c,error) }
+    })
+
+    app.get('/rooms/:id/reply-dismissals', c => {
+        try {
+            c.header('Cache-Control','no-store')
+            return c.json({eventIds:store.rooms.ownerReplyDismissals(c.get('namespace'),c.req.param('id'),c.get('userId'))})
+        } catch (error) { return roomError(c,error) }
+    })
+    app.post('/rooms/:id/reply-dismissals', roomBodyLimit, async c => {
+        const parsed = RoomReplyDismissalSchema.safeParse(await c.req.json().catch(()=>null))
+        if (!parsed.success) return c.json({error:'Choose 1-200 distinct reply request IDs and an operation ID'},400)
+        try {
+            const result = store.rooms.dismissOwnerReplies(c.get('namespace'),c.req.param('id'),c.get('userId'),parsed.data)
+            if (result.inserted) broadcast(c.get('namespace'),result.event)
+            return c.json({eventIds:result.eventIds})
+        } catch (error) { return roomError(c,error) }
     })
 
     app.get('/rooms/:id/owner-mention-reads', (c) => {

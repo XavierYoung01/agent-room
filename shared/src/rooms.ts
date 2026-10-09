@@ -22,6 +22,16 @@ export function mentionsRoomOwner(text: string): boolean {
     return /(?:^|[^\p{L}\p{N}_@-])@(?:owner(?=$|[^\p{L}\p{N}_\-/.])|房主)/u.test(visible)
 }
 
+/** A human-managed request addressed visibly to the Room owner. */
+export function requestsRoomOwnerReply(text: string): boolean {
+    return mentionsRoomOwner(text) && /\[(需处理|需要回复|需回复)\]\s*$/u.test(text)
+}
+
+export const RoomReplyDismissalSchema = z.object({
+    commandId: z.string().uuid(),
+    eventIds: z.array(z.string().uuid()).min(1).max(200).refine(ids => new Set(ids).size === ids.length)
+}).strict()
+
 export const RoomActorKindSchema = z.enum(['human', 'manager', 'worker', 'system', 'reminder'])
 export type RoomActorKind = z.infer<typeof RoomActorKindSchema>
 
@@ -63,6 +73,7 @@ export const RoomEventKindSchema = z.enum([
     'room_renamed',
     'room_settings_updated',
     'room_recipients_updated',
+    'owner_reply_dismissed',
     'room_termination_requested',
     'room_termination_updated',
     'room_termination_completed',
