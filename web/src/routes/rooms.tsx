@@ -1,11 +1,11 @@
-import { RoomReturnButton } from '@/components/RoomReturnButton'
+import { CreateRoomDialog } from './CreateRoomDialog'
 import { ChatComposerSurface, composerEditorClass, composerToolClass } from '@/components/ChatInput/ChatComposerSurface'
 import { useRoomText } from '@/lib/room-ui'
 import { useComposerEnterBehavior } from '@/hooks/useComposerEnterBehavior'
 import { RoomRecipients, roomRecipientsKey, useRoomRecipients } from './RoomRecipients'
 import { RoomComposerToolbar } from './RoomComposerToolbar'
 import { RoomComposerControls } from './RoomComposerControls'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import * as Dialog from '@radix-ui/react-dialog'
 import * as Popover from '@radix-ui/react-popover'
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -22,7 +22,6 @@ import { isRoomConversationMessage, isRoomSystemNotice } from '@hapi/protocol/ro
 import { RoomMessageReaders } from './RoomMessageReaders'
 import { RoomAgentSidebar } from './RoomAgentSidebar'
 import { NativeRoomWorkingAgents } from './NativeRoomAgents'
-import { RoomDirectoryPicker } from './RoomDirectoryPicker'
 import { RoomSupervision } from './RoomSupervision'
 import { RoomCompletionNotice } from './RoomCompletionNotice'
 import { isOwnerAddressedMessage, parseMessageIntent } from '@/lib/roomMessageIntent'
@@ -33,7 +32,6 @@ import { RoomAvatar, RoomHumanAvatar, RoomSupervisionAvatar } from './RoomIdenti
 import { loadRoomEventHistory, mergeRoomEventHistory, type RoomEventHistory } from '@/lib/roomEventHistory'
 import { roomMessageDisplayText } from '@/lib/roomReplies'
 import { roomProcessingByEvent, type VisibleProcessing } from '@/lib/roomProcessing'
-import { ChoiceSelect } from '@/components/ui/choice-select'
 import { Spinner } from '@/components/Spinner'
 import { MoreVerticalIcon, SearchIcon, SettingsIcon } from '@/components/icons'
 
@@ -82,50 +80,6 @@ function RoomSidebar({ rooms, selectedRoomId, selectedMembers, onSelect, onCreat
             </details> : null}
         </div>
     </aside>
-}
-
-export function CreateRoom(props: { onCreated: (roomId: string) => void; onSettings: () => void; onCancel: () => void }) {
-    const rt = useRoomText()
-    const { api } = useAppContext()
-    const queryClient = useQueryClient()
-    const [name, setName] = useState('New room')
-    const [directory, setDirectory] = useState('')
-    const [managerProvider,setManagerProvider] = useState<'codex'|'claude'>('codex')
-    const command=useRef(uuid())
-    const machines=useQuery({queryKey:['room-native-create-machines'],queryFn:()=>api.getMachines()})
-    const selectedMachine=machines.data?.machines.find(machine=>machine.id===machines.data?.localRoomRunnerId)
-    const mutation = useMutation({
-        mutationFn: () => api.createRoom({ commandId: command.current, name, directory, arrangement: '',
-            managerProvider }),
-        onSuccess: async ({ snapshot }) => {
-            await Promise.all([queryClient.invalidateQueries({ queryKey: queryKeys.rooms }),
-                queryClient.invalidateQueries({ queryKey: queryKeys.room(snapshot.room.id) }),
-                queryClient.invalidateQueries({ queryKey: queryKeys.roomEvents(snapshot.room.id) })])
-            props.onCreated(snapshot.room.id)
-        }
-    })
-    const submit = (event: FormEvent) => {
-        event.preventDefault()
-        if (!name.trim()||!directory||!selectedMachine) return
-        mutation.mutate()
-    }
-    return (
-        <main className="app-scroll-y relative flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--app-subtle-bg)]">
-            <header className="flex justify-end gap-2 border-b border-[var(--app-border)] bg-[var(--app-bg)] px-3 py-2 pt-[calc(0.5rem+env(safe-area-inset-top))] sm:px-4 lg:gap-1 lg:py-1" aria-label={rt("Room navigation")}><RoomNavigationActions onSettings={props.onSettings} /><RoomReturnButton onClick={props.onCancel} disabled={mutation.isPending} /></header>
-            <div className="app-scroll-y flex flex-1 items-start justify-center p-4 sm:p-8">
-            <div className="ui-dialog w-full max-w-xl overflow-hidden">
-                <form onSubmit={submit} className="ui-form space-y-5 p-5 sm:p-6">
-                    <div><h2 className="ui-page-title">{rt("New Room")}</h2><p className="mt-1.5 text-sm text-[var(--app-hint)]">{rt("Choose where the Manager works.")}</p></div>
-                    <label className="block text-sm font-medium">{rt("Room name")}<input autoFocus value={name} onChange={e => {setName(e.target.value);command.current=uuid()}} className="ui-field" /></label>
-                    <div><p className="mb-2 text-sm font-medium">{rt("Manager root")}</p>{selectedMachine?<RoomDirectoryPicker api={api} machineId={selectedMachine.id} home={selectedMachine.metadata?.homeDir} value={directory} onChange={path=>{setDirectory(path);command.current=uuid()}}/>:null}</div>
-                    <label className="block text-sm">{rt("Manager provider")}<ChoiceSelect label={rt("Manager provider")} value={managerProvider} onChange={value=>{setManagerProvider(value as 'codex'|'claude');command.current=uuid()}} options={[{value:'codex',label:'Codex'},{value:'claude',label:'Claude'}]}/></label>
-                    {!selectedMachine?<p role="status" className="text-sm text-[var(--app-hint)]">{machines.isPending?rt("Connecting to this computer…"):rt("The local Agent service is unavailable or ambiguous.")}</p>:null}
-                    {mutation.error ? <p role="alert" className="rounded-xl bg-red-500/10 px-3 py-2 text-sm text-red-600">{mutation.error.message}</p> : null}
-                    <button disabled={mutation.isPending || !name.trim()||!directory||!selectedMachine} className="ui-button ui-button-primary w-full sm:w-auto">{mutation.isPending ? rt("Starting Manager…") : rt("Create Room and Manager")}</button>
-                </form>
-            </div></div>
-        </main>
-    )
 }
 
 export function eventText(event: RoomEvent, members: RoomMember[]): string {
@@ -964,7 +918,6 @@ export default function RoomsPage() {
     const match = matchRoute({ to: '/rooms/$roomId' })
     const selectedRoomId = match ? match.roomId : null
     const [creating, setCreating] = useState(false)
-    const [emptyCreateDismissed,setEmptyCreateDismissed] = useState(false)
     const rooms = useQuery({ queryKey: queryKeys.rooms, queryFn: () => api.getRooms() })
     const list = [...(rooms.data?.rooms ?? []), ...(rooms.data?.deletedRooms ?? [])]
     const firstRoomId = list[0]?.id
@@ -973,14 +926,14 @@ export default function RoomsPage() {
     }, [creating, firstRoomId, navigate, selectedRoomId])
     if (rooms.isLoading) return <div className="flex h-full items-center justify-center text-sm text-[var(--app-hint)]">{rt("Loading rooms…")}</div>
     if (rooms.error) return <div role="alert" className="p-6 text-sm text-red-600">{rooms.error.message}</div>
-    if (creating || (!selectedRoomId && list.length === 0 && !emptyCreateDismissed)) return <CreateRoom onCancel={() => {setCreating(false);setEmptyCreateDismissed(true)}} onCreated={roomId => { setCreating(false); navigate({ to: '/rooms/$roomId', params: { roomId } }) }} onSettings={() => void navigate({ to: '/settings', search: selectedRoomId ? { returnRoom: selectedRoomId } : {} })} />
-    if (!selectedRoomId && list.length === 0) return <main className="flex h-full flex-col bg-[var(--app-bg)]">
-        <header className="flex justify-end border-b border-[var(--app-border)] p-3"><RoomNavigationActions onSettings={() => void navigate({to:'/settings'})}/></header>
-        <div className="flex flex-1 flex-col items-center justify-center gap-3"><p className="text-sm text-[var(--app-hint)]">{rt("No rooms yet")}</p><button type="button" className="ui-button" onClick={() => setCreating(true)}>{rt("New Room")}</button></div>
-    </main>
-    if (!selectedRoomId && firstRoomId) return <div className="flex h-full items-center justify-center text-sm text-[var(--app-hint)]">{rt("Opening room…")}</div>
+    if (!creating && !selectedRoomId && firstRoomId) return <div className="flex h-full items-center justify-center text-sm text-[var(--app-hint)]">{rt("Opening room…")}</div>
     return (
         <div className="flex h-full min-h-0 flex-col bg-[var(--app-bg)] text-[var(--app-fg)]">
+            {creating ? <CreateRoomDialog onClose={()=>setCreating(false)} onCreated={roomId=>{setCreating(false);void navigate({to:'/rooms/$roomId',params:{roomId}})}}/>:null}
+            {!selectedRoomId ? <main className="flex min-h-0 flex-1 flex-col">
+                <header className="flex justify-end border-b border-[var(--app-border)] p-3"><RoomNavigationActions onSettings={()=>void navigate({to:'/settings'})}/></header>
+                <div className="flex flex-1 flex-col items-center justify-center gap-3"><p className="text-sm text-[var(--app-hint)]">{rt("No rooms yet")}</p><button type="button" className="ui-button" onClick={()=>setCreating(true)}>{rt("New Room")}</button></div>
+            </main>:null}
             {selectedRoomId ? <SelectedRoom roomId={selectedRoomId} rooms={list} inventory={[]} onSelectRoom={id => void navigate({ to: '/rooms/$roomId', params: { roomId: id }, replace: true })} onCreateRoom={() => setCreating(true)} onSettings={() => void navigate({ to: '/settings', search: { returnRoom: selectedRoomId } })} /> : null}
         </div>
     )
