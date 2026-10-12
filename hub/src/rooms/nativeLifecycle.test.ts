@@ -1296,3 +1296,29 @@ describe('reversible Task Agent archival', () => {
         } finally {f.db.close()}
     })
 })
+
+it('reserves adoption before launch across Rooms, keeps command idempotency and never changes existing identity',()=>{
+    const f=fixture(true)
+    try {
+        const resume={nativeSessionId:crypto.randomUUID(),providerStoreFingerprint:STORE_FINGERPRINT}
+        const input={commandId:crypto.randomUUID(),role:'worker' as const,displayName:'Adopted',provider:'codex' as const,workspace:'/tmp',machineId:'machine-1',contextPolicy:{mode:'off' as const},resume}
+        const first=f.store.native.reservePermanentAgent('test',f.room.id,1,input)
+        expect(f.store.native.reservePermanentAgent('test',f.room.id,1,input).inserted).toBe(false)
+        const other=f.store.createRoom('test',1,{commandId:crypto.randomUUID(),name:'Other',directory:'/tmp',arrangement:''}).snapshot.room
+        for(const state of ['reserved','starting','unknown_attempt']) {
+            f.db.prepare('UPDATE room_native_task_reservations SET state=? WHERE command_id=?').run(state,input.commandId)
+            expect(()=>f.store.native.reserveOwnerTaskAgent('test',other.id,1,{commandId:crypto.randomUUID(),displayName:input.displayName,provider:input.provider,workspace:input.workspace,machineId:input.machineId,resume,objective:'Existing task'})).toThrow('already belongs')
+        }
+        expect(f.db.prepare('SELECT count(*) AS n FROM room_native_task_reservations').get()).toEqual({n:1})
+        // A proven failed, unbound attempt can be adopted afresh. A bound stopped
+        // or removed member still owns its native identity.
+        f.db.prepare("UPDATE room_native_task_reservations SET state='failed' WHERE command_id=?").run(input.commandId)
+        expect(f.store.native.savedSessionUnavailable('machine-1','codex',resume.nativeSessionId,STORE_FINGERPRINT)).toBe(false)
+        f.db.prepare("UPDATE room_native_task_reservations SET state='completed',native_session_key=?,provider_store_fingerprint=?,machine_id=? WHERE command_id=?").run(resume.nativeSessionId,STORE_FINGERPRINT,'machine-1',input.commandId)
+        expect(()=>f.store.native.reservePermanentAgent('test',other.id,1,{...input,commandId:crypto.randomUUID()})).toThrow('already belongs')
+        expect(f.store.native.getReservation('test',f.room.id,input.commandId)?.memberId).toBe(first.reservation.memberId)
+        expect(f.store.native.savedSessionUnavailable('machine-1','claude',resume.nativeSessionId,STORE_FINGERPRINT)).toBe(false)
+        expect(f.store.native.savedSessionUnavailable('machine-1','codex',resume.nativeSessionId,'b'.repeat(64))).toBe(false)
+        expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+    }finally{f.db.close()}
+})

@@ -8,21 +8,6 @@ type AccountLoginPromptProps = {
     error?: string | null
 }
 
-function RoomMark() {
-    return (
-        <div className="relative mx-auto h-10 w-10" aria-hidden="true">
-            <div className="absolute inset-0 rounded-lg bg-[var(--app-secondary-bg)]" />
-            <svg viewBox="0 0 64 64" className="relative h-10 w-10 text-[var(--app-fg)]" fill="none">
-                <path d="M20 22 32 15l12 7v18l-12 7-12-7V22Z" stroke="currentColor" strokeWidth="2.5" />
-                <path d="m20 22 12 8 12-8M32 30v17" stroke="currentColor" strokeWidth="2" opacity=".7" />
-                <circle cx="20" cy="22" r="3.5" fill="currentColor" />
-                <circle cx="44" cy="22" r="3.5" fill="currentColor" />
-                <circle cx="32" cy="47" r="3.5" fill="currentColor" />
-            </svg>
-        </div>
-    )
-}
-
 export function AccountLoginPrompt({ onLogin, error: outerError }: AccountLoginPromptProps) {
     const { t } = useTranslation()
     const [username, setUsername] = useState('')
@@ -59,7 +44,7 @@ export function AccountLoginPrompt({ onLogin, error: outerError }: AccountLoginP
             </div>
 
             <section className="ui-dialog relative z-10 w-full max-w-[400px] p-6">
-                <RoomMark />
+                <img src="/icon.svg?v=agent-mark-v4" alt="Agent Room" className="mx-auto h-10 w-10 rounded-lg" />
                 <div className="mt-6 text-center">
                     <p className="text-xs font-medium text-[var(--app-hint)]">Agent Working Room</p>
                     <h1 className="ui-page-title mt-2">{t('login.account.title')}</h1>

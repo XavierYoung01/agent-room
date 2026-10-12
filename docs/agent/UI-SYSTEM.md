@@ -92,3 +92,8 @@ Telegram 自定义主题和 OLED 保留现有覆盖规则；新组件不得硬�
 
 ## 共享聊天输入框
 Room和Agent对话都使用ChatComposerSurface及同一编辑/工具/发送样式；灰色主题表面、20px圆角、编辑区padding12px/16px、工具区padding8px、无内部分隔线。输入字号max(16px,聊天字号)，工具/发送圆形32px、触屏44px。布局/工具排序/隐藏采用ComposerToolbarItems；窄屏工具横向滚动，发送固定可见。草稿、@和原生会话协议仍由各自聊天管理。
+
+## 设置与已有会话选择
+- Settings 保留现有 URL/分类，显示为与 Agent 聊天相同的覆盖弹窗；Room DOM、草稿和滚动保留。两处返回共用 RoomReturnButton，右侧中性描边、左箭头和短文案；不混用链接样式。
+- 添加常驻/任务 Agent 共用 New / Existing conversation 入口；已有会话按标题/时间显示，原生 UUID 只供悬浮核对，不堆在主标签。目录/provider 切换清空旧选择，列表有界滚动/搜索/分页，已占用会话禁用。
+- 登录与 Room 顶栏使用同一版本品牌图标；不重新绘制第二套标志。

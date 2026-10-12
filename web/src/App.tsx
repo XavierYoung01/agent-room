@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Outlet, useLocation, useRouter } from '@tanstack/react-router'
+import { useLocation, useRouter } from '@tanstack/react-router'
 import { useQueryClient } from '@tanstack/react-query'
 import { getTelegramWebApp, isTelegramApp } from '@/hooks/useTelegram'
 import { initializeChatSurfaceColors } from '@/hooks/useChatSurfaceColors'
@@ -24,6 +24,7 @@ import { VoiceProvider } from '@/lib/voice-context'
 import { requireHubUrlForLogin } from '@/lib/runtime-config'
 import { getAppGlobalSseSubscription } from '@/lib/appSseSubscriptions'
 import { LoginPrompt } from '@/components/LoginPrompt'
+import { RoomWorkspaceSurface } from '@/components/RoomWorkspaceSurface'
 import { AccountLoginPrompt } from '@/components/AccountLoginPrompt'
 import { InstallPrompt } from '@/components/InstallPrompt'
 import { OfflineBanner } from '@/components/OfflineBanner'
@@ -502,7 +503,7 @@ function AppInner() {
                 />
                 {!(pathname === '/rooms' || pathname.startsWith('/rooms/')) ? <RunnerVersionSkewBanner /> : null}
                 <div className="h-full min-h-0 flex flex-col">
-                    <Outlet />
+                    <RoomWorkspaceSurface />
                 </div>
                 <ToastContainer />
                 <InstallPrompt />

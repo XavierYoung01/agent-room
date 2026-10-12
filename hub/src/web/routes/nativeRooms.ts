@@ -17,6 +17,13 @@ import { launchReservedNativeTaskThroughRpc, inspectReservedNativeTaskThroughRpc
 import { realpathSync, statSync } from 'node:fs'
 
 /** Owner-facing native lifecycle. No terminal/tab identifier is accepted. */
+function nativeSessionInUse(engine: SyncEngine, machineId:string, provider:'claude'|'codex', nativeSessionId:string, fingerprint:string) {
+    return engine.getSessions().some(session=>session.active && session.metadata?.machineId===machineId &&
+        (provider==='claude'
+            ? session.metadata.claudeSessionId===nativeSessionId && session.metadata.claudeStoreFingerprint===fingerprint
+            : session.metadata.codexSessionId===nativeSessionId && session.metadata.codexStoreFingerprint===fingerprint))
+}
+
 export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngine | null): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
     const body = bodyLimit({ maxSize: 32*1024 })
@@ -219,7 +226,11 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
         if (!engine || !machine?.active || machine.namespace !== request.namespace || !machine.metadata?.capabilities?.includes('launch-native-room-task'))
             throw new RoomConflictError('Active same-namespace Runner required')
         requireLocalMachine(engine,request.namespace,request.machineId)
-        return c.json(await engine.listNativeRoomSessions({ ...request, workspace }))
+        const result = await engine.listNativeRoomSessions({ ...request, workspace })
+        return c.json({...result,sessions:result.sessions.map(session=>({...session,
+            unavailable:store.rooms.native.savedSessionUnavailable(request.machineId,request.provider,
+                session.nativeSessionId,session.providerStoreFingerprint) || nativeSessionInUse(engine,request.machineId,request.provider,session.nativeSessionId,session.providerStoreFingerprint)
+        }))})
     })
     app.post('/rooms/:id/native/agents', body, async c => {
         const raw=await c.req.json()
@@ -234,6 +245,9 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
         if (!engine || !machine?.active || machine.namespace !== c.get('namespace') || !machine.metadata?.capabilities?.includes('launch-native-room-task'))
             throw new RoomConflictError('Active same-namespace Runner required')
         requireLocalMachine(engine,c.get('namespace'),request.machineId)
+        if(request.resume&&!store.rooms.native.getReservation(c.get('namespace'),room.id,request.commandId)&&
+            nativeSessionInUse(engine,request.machineId,request.provider,request.resume.nativeSessionId,request.resume.providerStoreFingerprint))
+            throw new RoomConflictError('This conversation is already running; open its existing Agent instead')
         const { reservation, inserted } = store.rooms.native.reservePermanentAgent(c.get('namespace'),c.req.param('id'),c.get('userId'),request)
         if (!inserted) return c.json({ reservation, inspectionRequired:reservation.state !== 'active' })
         await launchReservedNativeTaskThroughRpc(store.rooms.native,c.get('namespace'),c.req.param('id'),request.commandId,request.machineId,engine)
@@ -241,7 +255,10 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
         return c.json({ member },201)
     })
     app.post('/rooms/:id/native/task-agents', body, async c => {
-        const request=RoomOwnerTaskAgentRequestSchema.parse(await c.req.json())
+        const raw=await c.req.json()
+        if(raw.resume&&raw.confirmPreviousProcessEnded!==true)throw new RoomConflictError('Explicit confirmation that the previous process has ended is required to adopt a saved session')
+        const {confirmPreviousProcessEnded,...payload}=raw
+        const request=RoomOwnerTaskAgentRequestSchema.parse(payload)
         const engine=getEngine(),machine=engine?.getMachine(request.machineId)
         if(!engine||!machine?.active||machine.namespace!==c.get('namespace')||
             !machine.metadata?.capabilities?.includes('launch-native-room-task'))
@@ -249,6 +266,9 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
         const room=requireOwner(c.get('namespace'),c.req.param('id'),c.get('userId')).room
         const workspace=existingDirectory(request.workspace)
         requireLocalMachine(engine,c.get('namespace'),request.machineId)
+        if(request.resume&&!store.rooms.native.getReservation(c.get('namespace'),room.id,request.commandId)&&
+            nativeSessionInUse(engine,request.machineId,request.provider,request.resume.nativeSessionId,request.resume.providerStoreFingerprint))
+            throw new RoomConflictError('This conversation is already running; open its existing Agent instead')
         const {reservation,inserted}=store.rooms.native.reserveOwnerTaskAgent(c.get('namespace'),room.id,c.get('userId'),request)
         if(!inserted)return c.json({reservation,inspectionRequired:reservation.state!=='active'})
         await launchReservedNativeTaskThroughRpc(store.rooms.native,c.get('namespace'),room.id,request.commandId,machine.id,engine)

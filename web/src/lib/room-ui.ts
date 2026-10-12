@@ -3,6 +3,21 @@ import { I18nContext } from './i18n-context'
 
 // UI-only catalog. Never translate persisted messages, provider payloads or state keys.
 const zhRoomUI: Record<string, string> = {
+    "Conversation": "会话",
+    "Existing conversation": "已有会话",
+    "Saved sessions": "已有会话",
+    "Search conversations": "搜索会话",
+    "Choose a folder to find conversations.": "选择目录以查找会话。",
+    "Loading conversations…": "正在加载会话…",
+    "Could not load conversations.": "无法加载会话。",
+    "Already in use": "已在使用",
+    "Date unavailable": "时间未知",
+    "No matching conversations": "没有匹配的会话",
+    "No saved conversations in this folder": "此目录没有已有会话",
+    "Open conversation": "打开会话",
+    "Create Agent": "创建 Agent",
+    "Select a session and confirm its original process has ended.": "请选择会话，并确认原进程已结束。",
+    "Connection is not confirmed. Check the Agent before trying again.": "连接尚未确认，请先检查 Agent。",
     "Close new Room": "关闭新建房间",
     "No rooms yet": "还没有房间",
     "Reply list unavailable.": "无法读取待回复列表。",

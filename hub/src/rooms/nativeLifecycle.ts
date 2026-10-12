@@ -619,6 +619,16 @@ export class RoomNativeLifecycleStore {
         })()
     }
 
+    /** A native identity belongs to one member even after stop/archive. Pending
+     * adoption also reserves it, before any provider process can be launched. */
+    savedSessionUnavailable(machineId: string, provider: 'claude'|'codex', nativeSessionId: string, fingerprint: string): boolean {
+        return Boolean(this.db.prepare(`SELECT 1 FROM room_native_task_reservations
+            WHERE COALESCE(machine_id,dispatch_machine_id)=? AND provider=? AND (
+                (native_session_key=? AND provider_store_fingerprint=?) OR
+                (resume_session_id=? AND resume_store_fingerprint=? AND state!='failed')
+            ) LIMIT 1`).get(machineId,provider,nativeSessionId,fingerprint,nativeSessionId,fingerprint))
+    }
+
     /** Owner creation uses the same durable launch/enrollment path as delegated
      * workers. An empty Manager placeholder may be adopted, never a live legacy Manager. */
     reservePermanentAgent(namespace: string, roomId: string, ownerUserId: number,
@@ -643,6 +653,9 @@ export class RoomNativeLifecycleStore {
                 throw new RoomConflictError('Command ID already belongs to a Room event')
             if (!this.db.prepare('SELECT 1 FROM machines WHERE id=? AND namespace=? AND active=1').get(input.machineId, namespace))
                 throw new RoomConflictError('An active same-namespace Runner is required')
+            if (input.resume && this.savedSessionUnavailable(input.machineId,input.provider,
+                input.resume.nativeSessionId,input.resume.providerStoreFingerprint))
+                throw new RoomConflictError('This conversation already belongs to an Agent or is being adopted; open the existing Agent instead')
             const manager = this.db.prepare('SELECT session_id,machine_id,state,control_epoch FROM room_members WHERE id=? AND room_id=?')
                 .get(room.manager_member_id, roomId) as { session_id: string | null; machine_id: string | null; state: string; control_epoch: number }
             if (input.role === 'manager' && (manager.session_id || manager.machine_id ||

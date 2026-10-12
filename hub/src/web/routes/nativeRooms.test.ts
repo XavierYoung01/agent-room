@@ -40,6 +40,7 @@ function fixture(directory='/tmp') {
         getOnlineMachinesByNamespace: (namespace:string) => namespace==='test'?[{id:'machine',namespace:'test',active:true,metadata:{host:hostname(),capabilities:['launch-native-room-task']}}]:[],
         getMachine: (id:string) => id==='machine' ? { id,active:true,namespace:'test',metadata:{capabilities:['launch-native-room-task']} } : {id,active:true,namespace:'other'},
         getSessionByNamespace: () => nativeSession,
+        getSessions: () => nativeSession ? [nativeSession] : [],
         nativeSessionRoomOwner: (sessionId:string,namespace:string) => rooms.nativeSessionRoomOwner(namespace,sessionId),
         applySessionConfig: async(sessionId:string,config:unknown) => {configRequests.push({sessionId,config})},
         getMessagesPage: (sessionId:string,options:unknown) => {
@@ -410,4 +411,46 @@ it('archives a running Task without stop RPC, preserves owner chat/control, and 
         expect(f.stops()).toBe(0);expect(f.launches()).toBe(0)
         expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
     } finally {f.db.close()}
+})
+
+it.each(['agents','task-agents'])('requires owner confirmation and rejects duplicate adoption before another paid launch (%s)',async(kind)=>{
+    const f=fixture()
+    try {
+        const resume={nativeSessionId:crypto.randomUUID(),providerStoreFingerprint:'a'.repeat(64)}
+        const input={commandId:crypto.randomUUID(),displayName:'Existing',provider:'codex',workspace:'/tmp',machineId:'machine',resume,...(kind==='agents'?{role:'worker'}:{objective:'Inspect fixture'})}
+        const send=(payload:unknown,headers={})=>f.app.request(`/rooms/${f.room.id}/native/${kind}`,{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(payload)})
+        expect((await send(input)).status).toBe(409)
+        expect((await send({...input,confirmPreviousProcessEnded:true},{uid:'2'})).status).toBe(403)
+        expect((await send({...input,confirmPreviousProcessEnded:true},{ns:'other'})).status).toBe(404)
+        expect(f.launches()).toBe(0)
+        expect((await send({...input,confirmPreviousProcessEnded:true})).status).toBe(503)
+        expect((await send({...input,confirmPreviousProcessEnded:true})).status).toBe(200)
+        expect((await send({...input,commandId:crypto.randomUUID(),confirmPreviousProcessEnded:true})).status).toBe(409)
+        expect(f.launches()).toBe(1)
+        expect(f.rooms.native.getReservation('test',f.room.id,input.commandId)).toMatchObject({resume,lifecycle:kind==='agents'?'permanent':'task'})
+        expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+    }finally{f.db.close()}
+})
+
+
+it.each(['claude','codex'])('blocks an active HAPI conversation before paid adoption (%s)',async(provider)=>{
+    const f=fixture()
+    try {
+        const nativeSessionId=crypto.randomUUID(),fingerprint='a'.repeat(64)
+        f.setNativeSession({id:'already-running',active:true,thinking:false,thinkingAt:0,metadata:{path:'/tmp',machineId:'machine',[provider+'SessionId']:nativeSessionId,[provider+'StoreFingerprint']:fingerprint} as any})
+        const response=await f.app.request(`/rooms/${f.room.id}/native/agents`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...f.input,provider,confirmPreviousProcessEnded:true,resume:{nativeSessionId,providerStoreFingerprint:fingerprint}})})
+        expect(response.status).toBe(409);expect(f.launches()).toBe(0)
+        expect(f.db.prepare('SELECT count(*) AS n FROM room_native_task_reservations').get()).toEqual({n:0})
+    }finally{f.db.close()}
+})
+it('serializes concurrent standing/task adoption commands before any second process launch',async()=>{
+    const f=fixture()
+    try {
+        const resume={nativeSessionId:crypto.randomUUID(),providerStoreFingerprint:'a'.repeat(64)}
+        const request=(path:string)=>f.app.request(`/rooms/${f.room.id}/native/${path}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({commandId:crypto.randomUUID(),displayName:'Adopted',provider:'codex',workspace:'/tmp',machineId:'machine',confirmPreviousProcessEnded:true,resume,...(path==='agents'?{role:'worker'}:{objective:'Inspect'})})})
+        const responses=await Promise.all([request('agents'),request('task-agents')])
+        expect(responses.map(response=>response.status).sort()).toEqual([409,503])
+        expect(f.launches()).toBe(1)
+        expect(f.db.prepare('SELECT count(*) AS n FROM room_native_task_reservations').get()).toEqual({n:1})
+    }finally{f.db.close()}
 })

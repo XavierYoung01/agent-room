@@ -27,3 +27,9 @@ describe('AccountLoginPrompt', () => {
         expect(screen.getByRole('alert')).toHaveTextContent('Invalid username, password, or Agent Room access.')
     })
 })
+
+
+it('uses the current Room icon asset on account login',()=>{
+    renderPrompt()
+    expect(screen.getByRole('img',{name:'Agent Room'})).toHaveAttribute('src','/icon.svg?v=agent-mark-v4')
+})

@@ -910,23 +910,23 @@ function SelectedRoom(props: { roomId: string; rooms: RoomRecord[]; inventory: R
     )
 }
 
-export default function RoomsPage() {
+export default function RoomsPage({background=false,roomId}:{background?:boolean;roomId?:string|null}={}) {
     const rt = useRoomText()
     const { api } = useAppContext()
     const navigate = useNavigate()
     const matchRoute = useMatchRoute()
     const match = matchRoute({ to: '/rooms/$roomId' })
-    const selectedRoomId = match ? match.roomId : null
+    const selectedRoomId = roomId !== undefined ? roomId : match ? match.roomId : null
     const [creating, setCreating] = useState(false)
     const rooms = useQuery({ queryKey: queryKeys.rooms, queryFn: () => api.getRooms() })
     const list = [...(rooms.data?.rooms ?? []), ...(rooms.data?.deletedRooms ?? [])]
     const firstRoomId = list[0]?.id
     useEffect(() => {
-        if (!creating && !selectedRoomId && firstRoomId) void navigate({ to: '/rooms/$roomId', params: { roomId: firstRoomId }, replace: true })
-    }, [creating, firstRoomId, navigate, selectedRoomId])
+        if (!background && !creating && !selectedRoomId && firstRoomId) void navigate({ to: '/rooms/$roomId', params: { roomId: firstRoomId }, replace: true })
+    }, [background, creating, firstRoomId, navigate, selectedRoomId])
     if (rooms.isLoading) return <div className="flex h-full items-center justify-center text-sm text-[var(--app-hint)]">{rt("Loading rooms…")}</div>
     if (rooms.error) return <div role="alert" className="p-6 text-sm text-red-600">{rooms.error.message}</div>
-    if (!creating && !selectedRoomId && firstRoomId) return <div className="flex h-full items-center justify-center text-sm text-[var(--app-hint)]">{rt("Opening room…")}</div>
+    if (!background && !creating && !selectedRoomId && firstRoomId) return <div className="flex h-full items-center justify-center text-sm text-[var(--app-hint)]">{rt("Opening room…")}</div>
     return (
         <div className="flex h-full min-h-0 flex-col bg-[var(--app-bg)] text-[var(--app-fg)]">
             {creating ? <CreateRoomDialog onClose={()=>setCreating(false)} onCreated={roomId=>{setCreating(false);void navigate({to:'/rooms/$roomId',params:{roomId}})}}/>:null}

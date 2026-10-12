@@ -1,7 +1,6 @@
 import { Navigate, createRootRoute, createRoute, createRouter, redirect } from '@tanstack/react-router'
 import { App } from '@/App'
 import { getScrollRestorationKey } from '@/lib/scrollRestorationKey'
-import RoomsPage from '@/routes/rooms'
 import SettingsLayout from '@/routes/settings/layout'
 import SettingsHubPage from '@/routes/settings'
 import SettingsGeneralPage from '@/routes/settings/general'
@@ -30,13 +29,13 @@ const indexRoute = createRoute({
 const roomsRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/rooms',
-    component: RoomsPage,
+    component: () => null,
 })
 
 const roomDetailRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/rooms/$roomId',
-    component: RoomsPage,
+    component: () => null,
 })
 
 const sessionsRoute = createRoute({
