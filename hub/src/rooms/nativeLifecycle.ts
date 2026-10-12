@@ -737,6 +737,11 @@ export class RoomNativeLifecycleStore {
                 throw new RoomConflictError('Native resume identity unavailable')
             if(!this.db.prepare("SELECT 1 FROM room_native_member_operations WHERE room_id=? AND member_id=? AND state='stopped' AND expected_epoch=?").get(roomId,memberId,expectedEpoch-1) && !this.db.prepare("SELECT 1 FROM room_native_boot_recoveries WHERE room_id=? AND member_id=? AND previous_epoch=?").get(roomId,memberId,expectedEpoch-1))
                 throw new RoomConflictError('Old native execution exit is not verified')
+            const unfinished = this.db.prepare(`SELECT command_id,state FROM room_native_task_reservations
+                WHERE room_id=? AND member_id=? AND state NOT IN ('completed','failed') LIMIT 1`)
+                .get(roomId, memberId) as { command_id: string; state: string } | undefined
+            if (unfinished) throw new RoomConflictError('An earlier resume is unfinished. Inspect that attempt before trying again.',
+                { commandId: unfinished.command_id, state: unfinished.state, inspectionRequired: true })
             const now=Date.now()
             this.db.prepare(`INSERT INTO room_native_task_reservations
                 (room_id,command_id,request_hash,launch_nonce,member_id,target_control_epoch,assignment_id,manager_member_id,

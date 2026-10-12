@@ -1251,6 +1251,29 @@ describe('reversible Task Agent archival', () => {
             expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
         } finally {f.db.close()}
     })
+    it.each(['reserved', 'starting', 'unknown_attempt'] as const)('rejects another resume command while the original is %s without inserting or replaying', state => {
+        const f = fixture(true)
+        try {
+            const a = enrolled(f), stopId = crypto.randomUUID()
+            f.store.native.reserveMemberStop('test', f.room.id, 1, a.member.id,
+                { commandId: stopId, expectedControlEpoch: 0, action: 'stop' })
+            f.store.native.beginMemberStop(f.room.id, stopId)
+            f.store.native.finishMemberStop(f.room.id, stopId, 'stopped')
+            const original = f.store.native.reservePermanentResume('test', f.room.id, 1,
+                a.member.id, crypto.randomUUID(), 1).reservation
+            if (state !== 'reserved') f.store.native.markLaunchStarted(f.room.id, original.commandId)
+            if (state === 'unknown_attempt') f.store.native.markLaunchUnknown(f.room.id, original.commandId)
+            const count = f.db.prepare('SELECT count(*) AS n FROM room_native_task_reservations').get()
+            expect(() => f.store.native.reservePermanentResume('test', f.room.id, 1,
+                a.member.id, crypto.randomUUID(), 1)).toThrow('An earlier resume is unfinished')
+            expect(f.db.prepare('SELECT count(*) AS n FROM room_native_task_reservations').get()).toEqual(count)
+            expect(f.store.native.reservePermanentResume('test', f.room.id, 1,
+                a.member.id, original.commandId, 1)).toMatchObject({ inserted: false, reservation: { state } })
+            expect(f.store.getSnapshot('test', f.room.id).members.find(m => m.id === a.member.id))
+                .toMatchObject({ sessionId: a.receipt.hapiSessionId, state: 'offline', controlEpoch: 1 })
+            expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+        } finally { f.db.close() }
+    })
     it('keeps removed identities out of roster but available for historical avatars; resumes a verified stopped Task with unchanged IDs',()=>{
         const f=fixture(true)
         try {

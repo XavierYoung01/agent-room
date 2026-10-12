@@ -276,6 +276,13 @@ describe('native Room owner API',()=> {
             expect(f.inspections).toHaveLength(2)
             expect(f.stops()).toBe(1)
             expect(f.rooms.getSnapshot('test',f.room.id).members.find(m=>m.id===member.id)).toMatchObject({state:'offline',controlEpoch:1})
+            const resumeId = crypto.randomUUID()
+            expect((await post(root+'/resume', { commandId: resumeId, expectedControlEpoch: 1 })).status).toBe(503)
+            const duplicate = await post(root+'/resume', { commandId: crypto.randomUUID(), expectedControlEpoch: 1 })
+            expect(duplicate.status).toBe(409)
+            expect(await duplicate.json()).toMatchObject({ error: 'An earlier resume is unfinished. Inspect that attempt before trying again.',
+                current: { commandId: resumeId, state: 'unknown_attempt', inspectionRequired: true } })
+            expect(f.launches()).toBe(1)
             f.db.prepare('UPDATE room_members SET control_epoch=2 WHERE id=?').run(member.id)
             expect((await post(root+'/stop/inspect',input)).status).toBe(409)
             expect(f.inspections).toHaveLength(2)
