@@ -44,6 +44,23 @@
 }
 
 @layer components {
+    /* Clip child surfaces at all four corners, including narrow screens. */
+    .ui-workspace-dialog {
+        position: fixed;
+        inset: .5rem;
+        z-index: 50;
+        display: flex;
+        min-height: 0;
+        flex-direction: column;
+        overflow: hidden;
+        border-radius: var(--ui-radius-panel);
+        clip-path: inset(0 round var(--ui-radius-panel));
+        background: var(--ui-surface);
+    }
+    @media (min-width: 640px) {
+        .ui-workspace-dialog { inset: 1rem; }
+    }
+
     .ui-button, .ui-icon-button, .ui-menu-item {
         display: inline-flex;
         align-items: center;

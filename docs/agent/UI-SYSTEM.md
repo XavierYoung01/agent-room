@@ -97,3 +97,5 @@ Room和Agent对话都使用ChatComposerSurface及同一编辑/工具/发送样�
 - Settings 保留现有 URL/分类，显示为与 Agent 聊天相同的覆盖弹窗；Room DOM、草稿和滚动保留。两处返回共用 RoomReturnButton，右侧中性描边、左箭头和短文案；不混用链接样式。
 - 添加常驻/任务 Agent 共用 New / Existing conversation 入口；已有会话按标题/时间显示，原生 UUID 只供悬浮核对，不堆在主标签。目录/provider 切换清空旧选择，列表有界滚动/搜索/分页，已占用会话禁用。
 - 登录与 Room 顶栏使用同一版本品牌图标；不重新绘制第二套标志。
+
+- Settings/Agent聊天共用ui-workspace-dialog：四角12px并裁切子背景，手机外距8px、桌面16px。Settings容器/页面不叠加居中宽度上限；内容内距手机12px、桌面24px。
