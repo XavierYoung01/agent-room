@@ -256,7 +256,7 @@ export class ApiClient {
         return await this.request('/api/rooms')
     }
 
-    async deleteRoom(roomId: string, confirmation: string, commandId: string): Promise<{ snapshot: RoomSnapshot; event: RoomEvent; inserted: boolean }> {
+    async deleteRoom(roomId: string, confirmation: string, commandId: string): Promise<{ snapshot: RoomSnapshot; event: RoomEvent|null; inserted: boolean; archiveState?:'waiting'|'archived'; pendingAgents?:Array<{memberId:string;displayName:string;state:string}> }> {
         return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/delete`, {
             method: 'POST', body: JSON.stringify({ confirmation, commandId })
         })

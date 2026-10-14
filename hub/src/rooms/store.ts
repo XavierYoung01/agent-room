@@ -1126,8 +1126,49 @@ export class RoomStore {
         })()
     }
 
+    private hasConfirmedArchiveStop(member:RoomMember):boolean {
+        return member.state==='offline' && Boolean(this.db.prepare(`SELECT 1 FROM room_native_member_operations o
+            WHERE o.room_id=? AND o.member_id=? AND o.state='stopped' AND o.expected_epoch=?
+                AND json_extract(o.request_json,'$.hapiSessionId')=?
+                AND NOT EXISTS (SELECT 1 FROM room_native_task_reservations r WHERE r.room_id=o.room_id
+                    AND r.member_id=o.member_id AND r.state IN ('reserved','starting','active','unknown_attempt','cancel_requested','settling','blocked')) LIMIT 1`)
+            .get(member.roomId,member.id,member.controlEpoch-1,member.sessionId));
+    }
+
+    /** Atomically hold every target before the first external native stop. */
+    reserveRoomArchiveStops(namespace:string,roomId:string,userId:number,input:{commandId:string;confirmation:string}) {
+        return this.db.transaction(()=>{
+            const room=this.requireRoom(namespace,roomId);
+            if(room.owner_user_id!==userId)throw new RoomAuthorizationError('Room owner required');
+            const prior=this.db.prepare('SELECT kind FROM room_events WHERE room_id=? AND command_id=?').get(roomId,input.commandId) as {kind:string}|undefined;
+            if(prior){if(prior.kind!=='room_deleted')throw new RoomConflictError('Command ID already used');if(room.lifecycle_state!=='deleted')throw new RoomConflictError('Room was restored; confirm a new archive');return []}
+            if(room.lifecycle_state!=='active')throw new RoomConflictError('Room is not active');
+            if(input.confirmation!==room.name)throw new RoomValidationError('Room name changed; confirm again');
+            const members=this.getSnapshot(namespace,roomId).members;
+            if(members.some(member=>member.sessionId&&member.executionBackend!=='native-hapi'&&member.state!=='offline'))
+                throw new RoomConflictError('An external Agent cannot be paused here; detach it before archiving');
+            return members.filter(member=>member.executionBackend==='native-hapi'&&!this.hasConfirmedArchiveStop(member)).map(member=>{
+                const digest=createHash('sha256').update(`archive:${input.commandId}:${member.id}`).digest('hex');
+                const commandId=`${digest.slice(0,8)}-${digest.slice(8,12)}-4${digest.slice(13,16)}-a${digest.slice(17,20)}-${digest.slice(20,32)}`;
+                const stop=this.native.reserveMemberStop(namespace,roomId,userId,member.id,{commandId,expectedControlEpoch:member.controlEpoch,action:'stop'});
+                if(stop.action!=='stop')throw new RoomConflictError(`${member.displayName} has another unfinished operation; inspect it first`);
+                return {...stop,memberId:member.id,displayName:member.displayName};
+            });
+        })();
+    }
+
+    finishRoomArchive(namespace:string,roomId:string,userId:number,input:{commandId:string;confirmation:string}) {
+        return this.db.transaction(()=>{
+            const snapshot=this.getSnapshot(namespace,roomId);
+            if(snapshot.room.lifecycleState==='active'&&snapshot.members.some(member=>
+                member.executionBackend==='native-hapi'&&!this.hasConfirmedArchiveStop(member)))
+                throw new RoomConflictError('An Agent is still running or changed; check archive again');
+            return this.deleteRoom(namespace,roomId,userId,{...input,nativeAgentsStopped:true});
+        })();
+    }
+
     /** Soft deletion changes Room routing, never terminal or member ownership. */
-    deleteRoom(namespace: string, roomId: string, userId: number, input: { commandId: string; confirmation: string }):
+    deleteRoom(namespace: string, roomId: string, userId: number, input: { commandId: string; confirmation: string; nativeAgentsStopped?: boolean }):
         { snapshot: RoomSnapshot; event: RoomEvent; inserted: boolean; affectedTabs: string[] } {
         return this.db.transaction(() => {
             const room = this.requireRoom(namespace, roomId)
@@ -1183,7 +1224,7 @@ export class RoomStore {
                 .run(now, now, roomId)
             const event = this.insertEvent(roomId, input.commandId, humanActor(userId), 'room_deleted',
                 { ownedMembersPreserved: counts.owned ?? 0, attachedMembersPreserved: counts.attached ?? 0,
-                    pendingDeliveriesCanceled: true, inFlightDeliveriesMarkedUnknown: true, terminalsStopped: false })
+                    pendingDeliveriesCanceled: true, inFlightDeliveriesMarkedUnknown: true, terminalsStopped: false, ...(input.nativeAgentsStopped?{nativeAgentsStopped:true}:{}) })
             return { snapshot: this.getSnapshot(namespace, roomId), event, inserted: true, affectedTabs }
         })()
     }

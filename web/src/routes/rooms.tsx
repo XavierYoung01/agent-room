@@ -89,7 +89,7 @@ export function eventText(event: RoomEvent, members: RoomMember[]): string {
     if (event.kind === 'room_created') return 'Room created.'
     if (event.kind === 'room_renamed') return 'Room renamed.'
     if (event.kind === 'room_settings_updated') return event.payload.autoSupervision ? 'Automatic supervision enabled.' : 'Automatic supervision disabled.'
-    if (event.kind === 'room_deleted') return 'Room archived. Messages, deliveries and automation are paused; terminal sessions continue running.'
+    if (event.kind === 'room_deleted') return event.payload.nativeAgentsStopped ? 'Room archived. Agents stopped; conversations retained.' : 'Room archived. Messages, deliveries and automation are paused; terminal sessions continue running.'
     if (event.kind === 'room_restored') return 'Room restored. Canceled deliveries were not replayed.'
     if (event.kind === 'room_termination_requested') return 'Owner requested Room closure and exact cleanup of Room-created Agents. External Agents remain running.'
     if (event.kind === 'room_termination_updated') return `Room Agent cleanup: ${String(event.payload.state ?? 'updated')}. An unresolved result is not proof that a process stopped.`
@@ -639,7 +639,7 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
                             {props.members.find(member => member.id === receipt.recipientIds[0])?.displayName ?? 'Agent'}: {presentation.label}
                         </span>
                     })}</div> : null}
-                    {isRoomConversationMessage(event) ? <div className="mt-1 flex items-center gap-3 text-xs">{!props.readOnly ? <><button type="button" disabled={referenceEventIds.length >= 20 && !referenceEventIds.includes(event.id)} onClick={() => handOffToEvent(event.id)} className="text-[var(--app-hint)] hover:text-[var(--app-link)]">{rt("Hand off…")}</button></> : null}<div className="ml-auto flex min-w-0 items-center justify-end gap-2"><RoomMessageReaders readers={(readersByEvent.get(event.id) ?? []).filter(reader => reader.memberId !== event.actor.id)} members={avatarMembers} />{ownerUnread ? <button type="button" aria-label={`Mark message #${event.seq} as read`} disabled={markRead.isPending} onClick={() => markRead.mutate(event.id)} className="shrink-0 text-[var(--app-hint)] hover:text-[var(--app-link)] disabled:opacity-50">{markRead.isPending && markRead.variables === event.id ? rt("Saving…") : rt("Mark read")}</button> : null}</div></div> : null}
+                    {isRoomConversationMessage(event) ? <div className="mt-1 flex items-center gap-3 text-xs">{!props.readOnly ? <><button type="button" disabled={referenceEventIds.length >= 20 && !referenceEventIds.includes(event.id)} onClick={() => handOffToEvent(event.id)} className="text-[var(--app-hint)] hover:text-[var(--app-link)]">{rt("Forward")}</button></> : null}<div className="ml-auto flex min-w-0 items-center justify-end gap-2"><RoomMessageReaders readers={(readersByEvent.get(event.id) ?? []).filter(reader => reader.memberId !== event.actor.id)} members={avatarMembers} />{ownerUnread ? <button type="button" aria-label={`Mark message #${event.seq} as read`} disabled={markRead.isPending} onClick={() => markRead.mutate(event.id)} className="shrink-0 text-[var(--app-hint)] hover:text-[var(--app-link)] disabled:opacity-50">{markRead.isPending && markRead.variables === event.id ? rt("Saving…") : rt("Mark read")}</button> : null}</div></div> : null}
                     {markRead.isError && markRead.variables === event.id ? <p role="alert" className="mt-1 text-right text-xs text-[var(--ui-warning)]">{rt("Could not mark read. Try again.")}</p> : null}
                 </article> }), [
         displayedEvents, props.members, avatarMembers, eventById, props.roomId, highlightedEventId,
@@ -790,7 +790,11 @@ export function RoomLifecycleControls(props: { room: RoomRecord; members?: RoomM
         mutationFn: () => props.room.lifecycleState === 'deleted'
             ? api.restoreRoom(props.room.id, commandId.current ??= uuid())
             : api.deleteRoom(props.room.id, props.room.name, commandId.current ??= uuid()),
-        onSuccess: async () => {
+        onSuccess: async result => {
+            if ('archiveState' in result && result.archiveState==='waiting') {
+                await queryClient.invalidateQueries({queryKey:queryKeys.room(props.room.id)})
+                return
+            }
             setOpen(false)
             commandId.current = null
             await Promise.all([
@@ -819,9 +823,10 @@ export function RoomLifecycleControls(props: { room: RoomRecord; members?: RoomM
     <Dialog.Root open={open} onOpenChange={value => { if(mutation.isPending&&!value)return;setOpen(value); if (!value) commandId.current = null }}>
         <Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-40 bg-black/40" /><Dialog.Content onEscapeKeyDown={event=>{if(mutation.isPending)event.preventDefault()}} onInteractOutside={event=>{if(mutation.isPending)event.preventDefault()}} className="ui-dialog fixed left-1/2 top-1/2 z-50 w-[min(92vw,28rem)] -translate-x-1/2 -translate-y-1/2 p-5">
             <Dialog.Title className="ui-dialog-title break-words">{rt("Archive room")} “{props.room.name}”?</Dialog.Title>
-            <Dialog.Description className="mt-2 text-sm text-[var(--app-hint)]">{rt("Messages and automation pause. Agents keep running. You can restore this Room.")}</Dialog.Description>
-            {mutation.error ? <p role="alert" className="mt-2 text-xs text-[var(--ui-danger)]">{mutation.error.message}</p> : null}
-            <div className="mt-4 flex justify-end gap-2"><Dialog.Close asChild><button type="button" disabled={mutation.isPending} className="ui-button">{rt("Cancel")}</button></Dialog.Close><button type="button" disabled={mutation.isPending} onClick={() => mutation.mutate()} className="ui-button ui-button-primary">{mutation.isPending ? rt("Archiving…") : rt("Confirm")}</button></div>
+            <Dialog.Description className="mt-2 text-sm text-[var(--app-hint)]">{rt("Stops Agents and pauses Room messages. Conversations are kept for restoring.")}</Dialog.Description>
+            {'archiveState' in (mutation.data??{}) && (mutation.data as {archiveState?:string}).archiveState==='waiting'?<div role="status" className="mt-3 rounded-lg border border-[var(--app-border)] p-3 text-sm"><p>{rt("Archive is waiting for Agents to stop. Check again; an uncertain stop is not repeated.")}</p>{((mutation.data as {pendingAgents?:Array<{displayName:string;state:string}>}).pendingAgents??[]).map((agent,index)=><p key={index} className="mt-1 text-xs text-[var(--app-hint)]">{agent.displayName} · {rt(agent.state==='unknown'?"Stop not confirmed":"Waiting")}</p>)}</div>:null}
+                            {mutation.error ? <p role="alert" className="mt-2 text-xs text-[var(--ui-danger)]">{mutation.error.message}</p> : null}
+            <div className="mt-4 flex justify-end gap-2"><Dialog.Close asChild><button type="button" disabled={mutation.isPending} className="ui-button">{rt("Cancel")}</button></Dialog.Close><button type="button" disabled={mutation.isPending} onClick={() => mutation.mutate()} className="ui-button ui-button-primary">{mutation.isPending ? rt("Archiving…") : 'archiveState' in (mutation.data??{}) && (mutation.data as {archiveState?:string}).archiveState==='waiting' ? rt("Check again") : rt("Confirm")}</button></div>
         </Dialog.Content></Dialog.Portal>
     </Dialog.Root><RoomPurgeDialog room={props.room} open={purgeOpen} onOpenChange={setPurgeOpen} /></>
 }

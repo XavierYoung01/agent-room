@@ -1,3 +1,4 @@
+import { archiveRoomWithPausedAgents } from '../../rooms/archiveRoom'
 import { localRoomRunner } from '../../rooms/localRunner'
 import { createNativeRoomsRoutes } from './nativeRooms'
 import { Hono } from 'hono'
@@ -98,11 +99,13 @@ export function createRoomsRoutes(store: Store, getSseManager: () => SSEManager 
         const parsed = RoomDeleteRequestSchema.safeParse(await c.req.json().catch(() => null))
         if (!parsed.success) return c.json({ error: 'Confirm the exact room name with a UUID command ID' }, 422)
         try {
-            const result = store.rooms.deleteRoom(c.get('namespace'), c.req.param('id'), c.get('userId'), parsed.data)
-            if (result.inserted) {
+            if (!sameOrigin(c)) return c.json({error:'Cross-origin request denied'},403)
+            if (process.env.AGENT_ROOM_NATIVE_FALLBACK==='1') return c.json({error:'Room archive is paused in data-preserving fallback mode'},503)
+            const result = await archiveRoomWithPausedAgents(store.rooms,c.get('namespace'),c.req.param('id'),c.get('userId'),parsed.data,getSyncEngine?.()??null)
+            if (result.inserted && result.event) {
                 broadcast(c.get('namespace'), result.event)
             }
-            return c.json({ snapshot: result.snapshot, event: result.event, inserted: result.inserted }, result.inserted ? 201 : 200)
+            return c.json(result, result.archiveState==='waiting'?202:result.inserted?201:200)
         } catch (error) { return roomError(c, error) }
     })
 

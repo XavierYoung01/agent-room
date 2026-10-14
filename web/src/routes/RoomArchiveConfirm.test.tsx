@@ -26,3 +26,9 @@ it('failed archive stays visible and reuses the same command on an explicit retr
  fireEvent.click(screen.getByRole('button',{name:'Confirm'}));await screen.findByRole('alert');expect(api.deleteRoom).toHaveBeenCalledTimes(1)
  fireEvent.click(screen.getByRole('button',{name:'Confirm'}));await waitFor(()=>expect(api.deleteRoom).toHaveBeenCalledTimes(2));expect(api.deleteRoom.mock.calls[1]).toEqual(api.deleteRoom.mock.calls[0])
 })
+
+it('keeps the archive dialog open for an uncertain Agent and only checks on explicit retry',async()=>{
+ api.deleteRoom.mockResolvedValueOnce({archiveState:'waiting',pendingAgents:[{displayName:'Alex',state:'unknown'}]}).mockResolvedValue({archiveState:'archived'});mount();await open();fireEvent.click(screen.getByRole('button',{name:'Confirm'}));
+ await screen.findByText('Alex · Stop not confirmed');expect(screen.getByRole('dialog')).toBeDefined();expect(api.deleteRoom).toHaveBeenCalledTimes(1);
+ fireEvent.click(screen.getByRole('button',{name:'Check again'}));await waitFor(()=>expect(screen.queryByRole('dialog')).toBeNull());expect(api.deleteRoom.mock.calls[1]).toEqual(api.deleteRoom.mock.calls[0]);
+});

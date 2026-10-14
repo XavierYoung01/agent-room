@@ -90,3 +90,4 @@
 - T-098 显式文档协作及Agent单列表 [2026-10-14] 去Task/Artifact登记，保历史，Manager直接创建人名Agent并归档；schema15身份保持上线。
 - T-099 去回复及待回复流程 [2026-10-14] 去Reply/待回复，保owner未读、多引用转发、紧凑历史文件位置/下载。
 - T-100 原生会话命名 [2026-10-14] 新Manager/Agent默认Room - Agent原生会话名，设置可改；已有/resume不覆盖。
+- T-101 Room归档暂停Agent [2026-10-15] 确认native Agent停止后归档、会话保留、unknown不重发；转发去省略号。
