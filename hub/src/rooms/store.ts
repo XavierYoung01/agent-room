@@ -1309,6 +1309,10 @@ export class RoomStore {
             const event = this.insertEvent(roomId, input.commandId, humanActor(userId), 'room_created', {
                 name: input.name, directory: input.directory, arrangement: input.arrangement, arrangementRevision: 1, managerMemberId: managerId
             })
+            // Persist the new native Room default using the settings format that
+            // prior schema14 releases already understand. Existing Rooms stay unchanged.
+            if (input.native) this.insertEvent(roomId, null, humanActor(userId), 'room_settings_updated',
+                { autoSupervision: false, expectedRevision: 0, initial: true })
             this.db.prepare('INSERT INTO room_member_read_state(member_id, room_id, read_seq) VALUES (?, ?, ?)').run(managerId, roomId, event.seq)
             return { snapshot: this.getSnapshot(namespace, roomId), event, inserted: true }
         })()

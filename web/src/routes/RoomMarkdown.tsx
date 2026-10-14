@@ -2,6 +2,7 @@ import { useOpenExternalLinksInNewTab } from '@/hooks/useOpenExternalLinksInNewT
 import { memo, useMemo } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import remarkCjkFriendly from 'remark-cjk-friendly'
 
 const components: Components = {
     h1: ({ children }) => <h1 className="mb-3 mt-1 text-xl font-bold leading-tight">{children}</h1>,
@@ -29,5 +30,5 @@ export const RoomMarkdown = memo(function RoomMarkdown({ text }: { text: string 
             ? <a href={href} target={openExternalLinksInNewTab ? '_blank' : undefined} rel="noopener noreferrer" className="font-medium text-[var(--app-link)] underline underline-offset-2 hover:opacity-80">{children}</a>
             : <span>{children}</span>
     }), [openExternalLinksInNewTab])
-    return <div className="max-w-full overflow-x-auto break-words"><ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={configuredComponents}>{text}</ReactMarkdown></div>
+    return <div className="max-w-full overflow-x-auto break-words"><ReactMarkdown remarkPlugins={[remarkGfm, remarkCjkFriendly]} skipHtml components={configuredComponents}>{text}</ReactMarkdown></div>
 })

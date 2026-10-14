@@ -3,6 +3,8 @@ import { I18nContext } from './i18n-context'
 
 // UI-only catalog. Never translate persisted messages, provider payloads or state keys.
 const zhRoomUI: Record<string, string> = {
+    "Confirm": "确定",
+    "Messages and automation pause. Agents keep running. You can restore this Room.": "消息和自动化将暂停，Agent继续运行。房间可恢复。",
     "Conversation": "会话",
     "Existing conversation": "已有会话",
     "Saved sessions": "已有会话",

@@ -4,6 +4,7 @@ import {useMutation,useQuery,useQueryClient} from '@tanstack/react-query'
 import {useAppContext} from '@/lib/app-context'
 import {useRoomText} from '@/lib/room-ui'
 import {queryKeys} from '@/lib/query-keys'
+import {CloseIcon} from '@/components/icons'
 import {ChoiceSelect} from '@/components/ui/choice-select'
 import {RoomDirectoryPicker} from './RoomDirectoryPicker'
 const uuid=()=>crypto.randomUUID()
@@ -42,7 +43,7 @@ export function CreateRoomDialog(props: { onCreated: (roomId: string) => void; o
             <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--app-border)] px-5 py-3">
                 <Dialog.Title className="ui-dialog-title">{rt("New Room")}</Dialog.Title>
                 <Dialog.Close asChild><button type="button" disabled={mutation.isPending} aria-label={rt("Close new Room")} className="ui-icon-button">
-                    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="h-4 w-4"><path d="m6 6 12 12M18 6 6 18" strokeLinecap="round" /></svg>
+                    <CloseIcon className="h-4 w-4"/>
                 </button></Dialog.Close>
             </header>
             <form onSubmit={submit} className="ui-form flex min-h-0 flex-col">

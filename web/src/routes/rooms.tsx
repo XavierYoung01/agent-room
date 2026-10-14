@@ -350,7 +350,7 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
     }, [props.readOnly])
     const eventById = useMemo(() => new Map(props.events.map(event => [event.id, event])), [props.events])
     const visibleEventIds = useMemo(() => new Set(props.events.map(event => event.id)), [props.events])
-    const renderableEvents = useMemo(() => props.events.filter(event => event.kind !== 'processing_updated' && event.kind !== 'room_recipients_updated' && event.kind !== 'owner_reply_dismissed'
+    const renderableEvents = useMemo(() => props.events.filter(event => !(event.kind === 'room_settings_updated' && event.payload.initial === true) && event.kind !== 'processing_updated' && event.kind !== 'room_recipients_updated' && event.kind !== 'owner_reply_dismissed'
         && (event.kind !== 'delivery_updated' || ((!event.causeEventId || !visibleEventIds.has(event.causeEventId))
             && (event.payload.state === 'failed' || (event.payload.state === 'unknown' && !isClaudeAwaitingNativeTurn('unknown', typeof event.payload.reason === 'string' ? event.payload.reason : null)))))), [props.events, visibleEventIds])
     const displayedEvents = useMemo(() => renderableEvents.slice(-displayLimit), [renderableEvents, displayLimit])
@@ -777,7 +777,7 @@ export function RoomPurgeDialog(props: { room: RoomRecord; open: boolean; onOpen
     </Dialog.Portal></Dialog.Root>
 }
 
-function RoomLifecycleControls(props: { room: RoomRecord; members?: RoomMember[]; compact?: boolean }) {
+export function RoomLifecycleControls(props: { room: RoomRecord; members?: RoomMember[]; compact?: boolean }) {
     const rt = useRoomText()
     const { api } = useAppContext()
     const queryClient = useQueryClient()
@@ -786,23 +786,14 @@ function RoomLifecycleControls(props: { room: RoomRecord; members?: RoomMember[]
     const [newName, setNewName] = useState(props.room.name)
     const [menuOpen, setMenuOpen] = useState(false)
     const [purgeOpen, setPurgeOpen] = useState(false)
-    const [confirmation, setConfirmation] = useState('')
-    const roomSnapshot = useQuery({ queryKey: queryKeys.room(props.room.id), queryFn: () => api.getRoom(props.room.id), enabled: open && !props.members })
-    const members = props.members ?? roomSnapshot.data?.snapshot.members
-    const archiveImpact = useQuery({ queryKey: ['room-archive-impact', props.room.id],
-        queryFn: () => api.getRoomArchiveImpact(props.room.id), enabled: open && props.room.lifecycleState === 'active', staleTime: 0 })
-    const monitorReminders = useQuery({ queryKey: queryKeys.roomReminders(props.room.id),
-        queryFn: () => api.getRoomReminders(props.room.id), enabled: open && props.room.lifecycleState === 'active', staleTime: 0 })
-    const activeReminders = monitorReminders.data?.reminders.filter(item => item.state === 'armed' || item.state === 'delivering').length ?? 0
     const commandId = useRef<string | null>(null)
     const renameCommandId = useRef<string | null>(null)
     const mutation = useMutation({
         mutationFn: () => props.room.lifecycleState === 'deleted'
             ? api.restoreRoom(props.room.id, commandId.current ??= uuid())
-            : api.deleteRoom(props.room.id, confirmation, commandId.current ??= uuid()),
+            : api.deleteRoom(props.room.id, props.room.name, commandId.current ??= uuid()),
         onSuccess: async () => {
             setOpen(false)
-            setConfirmation('')
             commandId.current = null
             await Promise.all([
                 queryClient.invalidateQueries({ queryKey: queryKeys.rooms }),
@@ -827,17 +818,12 @@ function RoomLifecycleControls(props: { room: RoomRecord; members?: RoomMember[]
     if (props.room.lifecycleState === 'deleted') return <div className="min-w-0"><Popover.Root><Popover.Trigger asChild><button type="button" aria-label={`Actions for ${props.room.name}`} className={props.compact ? 'ui-icon-button' : roomToolbarButton}><MoreVerticalIcon className="h-5 w-5 lg:h-4 lg:w-4" /></button></Popover.Trigger><Popover.Portal><Popover.Content align="end" sideOffset={8} className="ui-action-menu z-50"><Popover.Close asChild><button type="button" disabled={mutation.isPending} onClick={() => mutation.mutate()} className="ui-menu-item">{rt("Restore room")}</button></Popover.Close><Popover.Close asChild><button type="button" onClick={() => setPurgeOpen(true)} className="ui-menu-item ui-button-danger">{rt("Delete")}</button></Popover.Close></Popover.Content></Popover.Portal></Popover.Root>{mutation.error ? <p role="alert" className="mt-1 text-xs text-red-600">{mutation.error.message}</p> : null}<RoomPurgeDialog room={props.room} open={purgeOpen} onOpenChange={setPurgeOpen} /></div>
     return <><Popover.Root open={menuOpen} onOpenChange={setMenuOpen}><RoomToolbarTooltip label="Room actions"><Popover.Trigger asChild><button type="button" aria-label={`Actions for ${props.room.name}`} aria-expanded={menuOpen} className={props.compact ? 'flex h-10 w-10 shrink-0 items-center justify-center rounded-lg focus-visible:ring-2 focus-visible:ring-[var(--app-link)]' : roomToolbarButton}><MoreVerticalIcon className="h-5 w-5 lg:h-4 lg:w-4" /></button></Popover.Trigger></RoomToolbarTooltip><Popover.Portal><Popover.Content align="end" sideOffset={8} className="ui-action-menu z-50"><button type="button" onClick={() => { setMenuOpen(false); setNewName(props.room.name); setRenameOpen(true) }} className="ui-menu-item">{rt("Rename room")}</button><button type="button" onClick={() => { setMenuOpen(false); setOpen(true) }} className="ui-menu-item">{rt("Archive room")}</button><button type="button" onClick={() => { setMenuOpen(false); setPurgeOpen(true) }} className="ui-menu-item ui-button-danger">{rt("Delete")}</button></Popover.Content></Popover.Portal></Popover.Root>
     <Dialog.Root open={renameOpen} onOpenChange={value => { setRenameOpen(value); if (!value) renameCommandId.current = null }}><Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-40 bg-black/40"/><Dialog.Content className="fixed left-1/2 top-1/2 z-50 w-[min(92vw,28rem)] -translate-x-1/2 -translate-y-1/2 ui-dialog ui-form p-5"><Dialog.Title className="font-semibold">{rt("Rename room")}</Dialog.Title><Dialog.Description className="mt-1 text-sm text-[var(--app-hint)]">{rt("Only this Room's display name changes.")}</Dialog.Description><label className="mt-4 block text-sm">{rt("Room name")}<input autoFocus value={newName} onChange={event => { setNewName(event.target.value); renameCommandId.current = null }} maxLength={120} className="ui-field mt-2"/></label>{renameMutation.error ? <p role="alert" className="mt-2 text-xs text-red-600">{renameMutation.error.message}</p> : null}<div className="mt-4 flex justify-end gap-2"><Dialog.Close asChild><button type="button" className="ui-button ui-button-ghost">{rt("Cancel")}</button></Dialog.Close><button type="button" disabled={!newName.trim() || newName.trim() === props.room.name || renameMutation.isPending} onClick={() => renameMutation.mutate()} className="min-h-10 rounded-lg bg-[var(--app-button)] px-4 text-[var(--app-button-text)] disabled:opacity-40">{rt("Save")}</button></div></Dialog.Content></Dialog.Portal></Dialog.Root>
-    <Dialog.Root open={open} onOpenChange={value => { setOpen(value); if (!value) { setConfirmation(''); commandId.current = null } }}>
-        <Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-40 bg-black/40" /><Dialog.Content className="fixed left-1/2 top-1/2 z-50 w-[min(92vw,32rem)] -translate-x-1/2 -translate-y-1/2 rounded-[22px] border border-[var(--app-border)] bg-[var(--app-dialog-bg)] p-6 shadow-[0_28px_90px_rgba(2,8,23,.32)]">
-            <Dialog.Title className="break-words text-lg font-semibold">{rt("Archive")}{props.room.name}?</Dialog.Title>
-            <Dialog.Description className="mt-2 text-sm leading-6 text-[var(--app-hint)]">This archives the room and pauses chat, reminders, Manager wake and deliveries. Native sessions keep running. History and members remain available for recovery; canceled deliveries will not be replayed.</Dialog.Description>
-            <p className="mt-3 text-xs text-[var(--app-hint)]">{members ? `${members.filter(member => member.origin === 'owned').length} Room-owned members and ${members.filter(member => member.origin === 'attached').length} external members remain linked.` : 'Checking linked members…'} {rt("Owner control remains paused until explicitly released.")}</p>
-            {archiveImpact.data?.socketWatchTarget ? <p role="alert" className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-900 dark:text-amber-200">This room is the socket-watch alert target. Move the watcher to another active room before archiving; otherwise its incidents cannot appear in chat. A local macOS notification is only a best-effort fallback.</p> : null}
-            {activeReminders ? <p role="alert" className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-900 dark:text-amber-200">Monitor has {activeReminders} active reminder{activeReminders === 1 ? '' : 's'} targeting this room. Cancel or move them before archiving; a later delivery will receive 409.</p> : null}
-            {archiveImpact.error || monitorReminders.error ? <p role="alert" className="mt-3 text-xs text-amber-800 dark:text-amber-200">Could not check every alert target. Review socket-watch and Monitor before archiving.</p> : null}
-            <label className="mt-4 block text-sm font-medium">Type the exact room name<input autoFocus aria-label="Confirm room name" value={confirmation} onChange={event => setConfirmation(event.target.value)} className="mt-2 w-full rounded-xl border border-[var(--app-border)] bg-transparent px-3 py-2 outline-none focus:border-red-500" /></label>
-            {mutation.error ? <p role="alert" className="mt-2 text-xs text-red-600">{mutation.error.message}</p> : null}
-            <div className="mt-5 flex justify-end gap-2"><Dialog.Close asChild><button type="button" className="rounded-lg px-3 py-2 text-sm">{rt("Cancel")}</button></Dialog.Close><button type="button" disabled={confirmation !== props.room.name || mutation.isPending || !members} onClick={() => mutation.mutate()} className="rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-40">{mutation.isPending ? rt("Archiving…") : rt("Archive room")}</button></div>
+    <Dialog.Root open={open} onOpenChange={value => { if(mutation.isPending&&!value)return;setOpen(value); if (!value) commandId.current = null }}>
+        <Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-40 bg-black/40" /><Dialog.Content onEscapeKeyDown={event=>{if(mutation.isPending)event.preventDefault()}} onInteractOutside={event=>{if(mutation.isPending)event.preventDefault()}} className="ui-dialog fixed left-1/2 top-1/2 z-50 w-[min(92vw,28rem)] -translate-x-1/2 -translate-y-1/2 p-5">
+            <Dialog.Title className="ui-dialog-title break-words">{rt("Archive room")} “{props.room.name}”?</Dialog.Title>
+            <Dialog.Description className="mt-2 text-sm text-[var(--app-hint)]">{rt("Messages and automation pause. Agents keep running. You can restore this Room.")}</Dialog.Description>
+            {mutation.error ? <p role="alert" className="mt-2 text-xs text-[var(--ui-danger)]">{mutation.error.message}</p> : null}
+            <div className="mt-4 flex justify-end gap-2"><Dialog.Close asChild><button type="button" disabled={mutation.isPending} className="ui-button">{rt("Cancel")}</button></Dialog.Close><button type="button" disabled={mutation.isPending} onClick={() => mutation.mutate()} className="ui-button ui-button-primary">{mutation.isPending ? rt("Archiving…") : rt("Confirm")}</button></div>
         </Dialog.Content></Dialog.Portal>
     </Dialog.Root><RoomPurgeDialog room={props.room} open={purgeOpen} onOpenChange={setPurgeOpen} /></>
 }

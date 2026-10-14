@@ -44,20 +44,20 @@ describe('Native request control prompt',()=>{
 describe('Closing a native conversation releases control',()=>{
  it('releases only the held member and epoch before closing, never sends input',async()=>{
   const view=make({...member,automationHeld:true})
-  fireEvent.click(screen.getByRole('button',{name:'Back to Room'}))
+  fireEvent.click(screen.getByRole('button',{name:'Close'}))
   await waitFor(()=>expect(f.close).toHaveBeenCalledOnce())
   expect(f.api.nativeRoom).toHaveBeenCalledExactlyOnceWith('room','agents/member/control',{held:false,expectedControlEpoch:7})
   view.client.clear()
  })
  it('closes without a control mutation when it has no control',async()=>{
-  const view=make();fireEvent.click(screen.getByRole('button',{name:'Back to Room'}))
+  const view=make();fireEvent.click(screen.getByRole('button',{name:'Close'}))
   await waitFor(()=>expect(f.close).toHaveBeenCalledOnce())
   expect(f.api.nativeRoom).not.toHaveBeenCalled();view.client.clear()
  })
  it('keeps the chat open after a rejected release and does not retry a new epoch',async()=>{
   f.api.nativeRoom.mockRejectedValueOnce(new Error('Native member session identity changed'))
   const view=make({...member,automationHeld:true})
-  fireEvent.click(screen.getByRole('button',{name:'Back to Room'}))
+  fireEvent.click(screen.getByRole('button',{name:'Close'}))
   await screen.findByText(/Could not release control. Chat remains open/)
   expect(f.close).not.toHaveBeenCalled();expect(f.api.nativeRoom).toHaveBeenCalledTimes(1)
   expect(f.api.nativeRoom.mock.calls[0][2]).toEqual({held:false,expectedControlEpoch:7});view.client.clear()
@@ -66,7 +66,7 @@ describe('Closing a native conversation releases control',()=>{
   let settle!:()=>void
   f.api.nativeRoom.mockImplementationOnce(()=>new Promise<void>(resolve=>{settle=resolve}))
   const view=make({...member,automationHeld:true})
-  fireEvent.click(screen.getByRole('button',{name:'Back to Room'}))
+  fireEvent.click(screen.getByRole('button',{name:'Close'}))
   await screen.findByRole('button',{name:'Releasing…'})
   fireEvent.keyDown(document,{key:'Escape',code:'Escape'})
   expect(f.api.nativeRoom).toHaveBeenCalledTimes(1);expect(f.close).not.toHaveBeenCalled()
@@ -75,8 +75,8 @@ describe('Closing a native conversation releases control',()=>{
  it('releases a just-acquired control even before the next Room snapshot arrives',async()=>{
   const view=make();fireEvent.click(screen.getByRole('button',{name:'Take control'}))
   await waitFor(()=>expect(f.api.nativeRoom).toHaveBeenCalledTimes(1))
-  await waitFor(()=>expect(screen.getByRole('button',{name:'Back to Room'})).not.toBeDisabled())
-  fireEvent.click(screen.getByRole('button',{name:'Back to Room'}))
+  await waitFor(()=>expect(screen.getByRole('button',{name:'Close'})).not.toBeDisabled())
+  fireEvent.click(screen.getByRole('button',{name:'Close'}))
   await waitFor(()=>expect(f.close).toHaveBeenCalledOnce())
   expect(f.api.nativeRoom).toHaveBeenLastCalledWith('room','agents/member/control',{held:false,expectedControlEpoch:7});view.client.clear()
  })

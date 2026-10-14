@@ -99,3 +99,5 @@ Room和Agent对话都使用ChatComposerSurface及同一编辑/工具/发送样�
 - 登录与 Room 顶栏使用同一版本品牌图标；不重新绘制第二套标志。
 
 - Settings/Agent聊天共用ui-workspace-dialog：四角12px并裁切子背景，手机外距8px、桌面16px。Settings容器/页面不叠加居中宽度上限；内容内距手机12px、桌面24px。
+
+- Settings/原生聊天关闭入口为右上角ui-icon-button + CloseIcon，不显示返回文案；聊天关闭仍先精确Release。Room归档只用简短说明/取消/确定，不要求输入名称或展示多路预检。

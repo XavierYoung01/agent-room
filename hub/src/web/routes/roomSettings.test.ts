@@ -39,7 +39,7 @@ test('bound native Manager gets ordinary input while disabled and one supervisio
         rooms.native.bindTaskSession('default', receipt)
         const issued = rooms.prepareNativeTaskEnrollment('default', room.id, reservation.commandId)
         rooms.activateNativeTaskEnrollment('default', room.id, reservation.commandId, issued.credentialId, issued.token, issued.hapiSessionId, 'private-runner')
-        const off = rooms.updateRoomSettings('default', room.id, 1, { commandId: id(), expectedRevision: 0, autoSupervision: false })
+        const off = rooms.updateRoomSettings('default', room.id, 1, { commandId: id(), expectedRevision: rooms.roomSettings('default',room.id,1).revision, autoSupervision: false })
         const ordinary = rooms.postHumanMessage('default', room.id, 1, { commandId: id(), text: 'Continue', recipientIds: [] })
         expect(ordinary.deliveries).toHaveLength(1)
         expect(ordinary.deliveries[0]!.sessionId).toBe(receipt.hapiSessionId)
@@ -140,4 +140,47 @@ test('Room settings API enforces owner/namespace, input bounds, exact idempotenc
         expect(store.rooms.roomSettings('default', other.id, 1)).toEqual({ autoSupervision: true, revision: 0 })
         expect((await app.request(path, { headers: await headers() })).headers.get('cache-control')).toBe('no-store')
     } finally { store.close() }
+})
+
+test('new native Room defaults off durably, creation retry does not reset an explicit choice, old Rooms stay unchanged',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'room-default-off-')),file=join(dir,'private.db');let store=new Store(file)
+ try{
+  const existing=create(store,'Existing'),input={commandId:id(),name:'New native',directory:'/tmp',arrangement:'',native:true}
+  const created=store.rooms.createRoom('default',1,input),room=created.snapshot.room
+  const settings=store.rooms.roomSettings('default',room.id,1)
+  expect(settings).toEqual({autoSupervision:false,revision:2})
+  expect(store.rooms.listEvents('default',room.id,0,100).events.find(event=>event.kind==='room_settings_updated')?.payload).toMatchObject({autoSupervision:false,initial:true})
+  post(store,room.id);expect(store.rooms.latestManagerSupervision('default',room.id,1)).toBeNull();expect(store.rooms.claimDueSupervisionWakes(Date.now()+7200000)).toHaveLength(0)
+  expect(store.rooms.roomSettings('default',existing.id,1)).toEqual({autoSupervision:true,revision:0})
+  expect(()=>store.rooms.roomSettings('default',room.id,2)).toThrow('Only the room owner')
+  store.close();store=new Store(file);expect(store.rooms.roomSettings('default',room.id,1)).toEqual(settings)
+  const enabled=store.rooms.updateRoomSettings('default',room.id,1,{commandId:id(),expectedRevision:settings.revision,autoSupervision:true})
+  expect(store.rooms.createRoom('default',1,input).inserted).toBe(false)
+  expect(store.rooms.roomSettings('default',room.id,1)).toEqual(enabled.settings)
+  post(store,room.id);expect(store.rooms.activeManagerSupervision('default',room.id,1)).not.toBeNull()
+  const db=new Database(file);try{expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([])}finally{db.close()}
+ }finally{store.close();rmSync(dir,{recursive:true,force:true})}
+})
+
+test('native Room archive confirmation is owner-scoped/idempotent and preserves uncertain delivery fences without stopping Agents',async()=>{
+ const store=new Store(':memory:'),db=(store.rooms as unknown as {db:Database}).db,secret=new TextEncoder().encode('private-archive-confirmation')
+ const headers=async(uid=1,ns='default')=>({'content-type':'application/json',authorization:'Bearer '+await new SignJWT({uid,ns}).setProtectedHeader({alg:'HS256'}).setExpirationTime('1h').sign(secret)})
+ try{
+  const app=new Hono<WebAppEnv>();app.use('/api/*',createAuthMiddleware(secret));app.route('/api',createRoomsRoutes(store,()=>null))
+  const room=store.rooms.createRoom('default',1,{commandId:id(),name:'Native archive',directory:'/tmp',arrangement:'',native:true}).snapshot.room
+  const other=create(store,'Other'),before=store.rooms.getSnapshot('default',room.id).members
+  const states=['pending','sending','unknown'],deliveryIds=states.map(state=>{
+   const event=post(store,room.id).event,delivery=id()
+   db.prepare(`INSERT INTO room_deliveries(id,room_id,event_id,member_id,session_id,control_epoch,state,created_at,updated_at) VALUES(?,?,?,?,'private-native-session',0,?,1,1)`).run(delivery,room.id,event.id,room.managerMemberId,state)
+   return delivery
+  })
+  const input={commandId:id(),confirmation:room.name},path=`/api/rooms/${room.id}/delete`
+  const send=async(uid=1,ns='default')=>app.request(path,{method:'POST',headers:await headers(uid,ns),body:JSON.stringify(input)})
+  expect((await send(2)).status).toBe(403);expect((await send(1,'other')).status).toBe(404)
+  expect((await send()).status).toBe(201);expect((await send()).status).toBe(200)
+  expect(store.rooms.getSnapshot('default',room.id).members).toEqual(before)
+  expect(deliveryIds.map(delivery=>store.rooms.getDeliveryById(delivery)?.state)).toEqual(['canceled','unknown','unknown'])
+  store.rooms.restoreRoom('default',room.id,1,id());expect(store.rooms.claimNextDelivery()).toBeNull()
+  expect(store.rooms.getSnapshot('default',other.id).room.lifecycleState).toBe('active');expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+ }finally{store.close()}
 })

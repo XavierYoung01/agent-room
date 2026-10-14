@@ -4,6 +4,7 @@ import { useInfiniteQuery, useMutation } from '@tanstack/react-query'
 import type { RoomRecord } from '@hapi/protocol/rooms'
 import { useAppContext } from '@/lib/app-context'
 import { useRoomText } from '@/lib/room-ui'
+import { CloseIcon } from '@/components/icons'
 import { ChoiceSelect } from '@/components/ui/choice-select'
 import { RoomDirectoryPicker } from './RoomDirectoryPicker'
 
@@ -41,7 +42,7 @@ export function AddRoomAgentDialog({room,lifecycle,machineId,home,onClose,onCrea
         <Dialog.Content aria-describedby={undefined} className="ui-dialog ui-form fixed left-1/2 top-1/2 z-50 flex max-h-[calc(100dvh-2rem)] w-[min(92vw,32rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden">
             <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--app-border)] p-4">
                 <Dialog.Title className="ui-dialog-title">{rt(lifecycle==='permanent'?'Add standing Agent':'Add task Agent')}</Dialog.Title>
-                <button type="button" className="ui-icon-button" aria-label={rt('Close Add Agent')} disabled={create.isPending} onClick={close}>×</button>
+                <button type="button" className="ui-icon-button" aria-label={rt('Close Add Agent')} disabled={create.isPending} onClick={close}><CloseIcon className="h-4 w-4"/></button>
             </header>
             <form className="flex min-h-0 flex-col" onSubmit={event=>{event.preventDefault();if(inFlight.current)return;inFlight.current=true;void create.mutateAsync().catch(()=>{}).finally(()=>{inFlight.current=false})}}>
                 <div className="app-scroll-y min-h-0 overflow-y-auto p-4"><fieldset disabled={create.isPending} className="min-w-0 space-y-3">
