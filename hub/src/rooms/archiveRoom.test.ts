@@ -6,6 +6,20 @@ function fixture(){const db=new Database(':memory:');db.exec("CREATE TABLE sessi
 function agent(roomId=room.id,name='Alex'){const r=store.native.reservePermanentAgent('test',roomId,1,{commandId:crypto.randomUUID(),role:name==='Manager'?'manager':'worker',displayName:name,provider:'codex',workspace:'/tmp',machineId:'machine',contextPolicy:{mode:'off'}}).reservation;store.native.markLaunchStarted(roomId,r.commandId);const receipt={roomId,commandId:r.commandId,memberId:r.memberId,launchNonce:r.launchNonce,provider:'codex' as const,nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:'a'.repeat(64),hapiSessionId:crypto.randomUUID(),machineId:'machine',runnerGeneration:'r1'};db.prepare('INSERT INTO sessions VALUES(?,?,?,?)').run(receipt.hapiSessionId,'test','machine',JSON.stringify({startedBy:'runner',machineId:'machine',codexSessionId:receipt.nativeSessionKey,codexStoreFingerprint:receipt.providerStoreFingerprint,capabilities:{concurrentClients:true}}));store.native.bindTaskSession('test',receipt);const issued=store.prepareNativeTaskEnrollment('test',roomId,r.commandId);store.activateNativeTaskEnrollment('test',roomId,r.commandId,issued.credentialId,issued.token,receipt.hapiSessionId,'r1');return {r,receipt}}
 return {db,store,room,agent,input:{commandId:crypto.randomUUID(),confirmation:'Private'}}}
 describe('Room archive pauses native Agents',()=>{
+ it('can archive again after an exact failed resume is settled, without repeating Stop',async()=>{const f=fixture();try{
+  const a=f.agent(f.room.id,'Manager');let stops=0;
+  const engine={stopNativeRoomSession:async(request:any)=>{stops++;return {operationId:request.operationId,hapiSessionId:request.hapiSessionId,state:'stopped' as const}}};
+  await archiveRoomWithPausedAgents(f.store,'test',f.room.id,1,f.input,engine);
+  f.store.restoreRoom('test',f.room.id,1,crypto.randomUUID());
+  const resume=f.store.native.reservePermanentResume('test',f.room.id,1,a.r.memberId,crypto.randomUUID(),1).reservation;
+  f.store.native.markLaunchStarted(f.room.id,resume.commandId);f.store.native.markLaunchUnknown(f.room.id,resume.commandId);
+  const next={...f.input,commandId:crypto.randomUUID()};
+  await expect(archiveRoomWithPausedAgents(f.store,'test',f.room.id,1,next,engine)).rejects.toThrow('attested launch receipt');
+  f.store.native.settleExitedResume('test',{...a.receipt,commandId:resume.commandId,launchNonce:resume.launchNonce,runnerGeneration:'r2',reason:'verified_exit'});
+  expect((await archiveRoomWithPausedAgents(f.store,'test',f.room.id,1,next,engine)).archiveState).toBe('archived');
+  expect(stops).toBe(1);
+  expect(f.store.getSnapshot('test',f.room.id).members.find(m=>m.id===a.r.memberId)).toMatchObject({state:'offline',controlEpoch:1,sessionId:a.receipt.hapiSessionId});
+ }finally{f.db.close()}});
  it('holds all targets before stopping, archives after exact receipts and keeps neighbor/context identities',async()=>{const f=fixture();try{const a=f.agent(f.room.id,'Manager'),b=f.agent(f.room.id,'Casey'),other=f.store.createRoom('test',1,{commandId:crypto.randomUUID(),name:'Neighbor',directory:'/tmp',arrangement:''}).snapshot.room,n=f.agent(other.id,'Neighbor');const calls:string[]=[];
  const engine={stopNativeRoomSession:async(request:any)=>{expect(f.store.getSnapshot('test',f.room.id).members.filter(m=>m.executionBackend==='native-hapi').every(m=>m.automationHeld)).toBe(true);calls.push(request.hapiSessionId);return {operationId:request.operationId,hapiSessionId:request.hapiSessionId,state:'stopped' as const}}};
  const result=await archiveRoomWithPausedAgents(f.store,'test',f.room.id,1,f.input,engine);expect(result.archiveState).toBe('archived');expect(result.snapshot.room.lifecycleState).toBe('deleted');expect(calls.sort()).toEqual([a.receipt.hapiSessionId,b.receipt.hapiSessionId].sort());expect(result.event?.payload.nativeAgentsStopped).toBe(true);

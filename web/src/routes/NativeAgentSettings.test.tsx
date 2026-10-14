@@ -12,6 +12,17 @@ const member={id:'m',displayName:'Manager',kind:'manager',provider:'claude',exec
 const delegation={revision:7,policy:{managerMayCreateTaskAgents:false,allowedProviders:['claude'],allowedWorkspaceRoots:['/private'],maxConcurrent:2,maxPerAssignment:1,maxTotal:9,maxTokensPerTask:23000,allowUnknownProviderResource:false}} as NativeRoomState['delegation']
 function mount(m=member,busy=false){const callbacks={onConfig:vi.fn(),onContext:vi.fn(),onDelegation:vi.fn(),onRelease:vi.fn(),onStop:vi.fn()};render(<NativeAgentSettings member={m} busy={busy} workspace="/private" delegation={delegation} {...callbacks}/>);return callbacks}
 describe('native state and settings',()=>{
+    it('allows online old wrappers to rename without requiring resume',()=>{
+        const rename=vi.fn()
+        render(<NativeAgentSettings member={member} delegation={delegation} busy={false} workspace="/private"
+            onConfig={()=>{}} onContext={()=>{}} onDelegation={()=>{}} onRelease={()=>{}} onStop={()=>{}} onSessionRename={rename}/>)
+        const input=screen.getByRole('textbox',{name:'Session name'}) as HTMLInputElement
+        expect(input.disabled).toBe(false)
+        fireEvent.change(input,{target:{value:'Room - Alex'}})
+        fireEvent.click(screen.getAllByRole('button',{name:'Save'})[0])
+        expect(rename).toHaveBeenCalledWith('Room - Alex')
+        expect(screen.queryByText('Resume this Agent to rename its session.')).toBeNull()
+    })
     it('owner control never replaces native Online/Working/Needs input',()=>{
         expect(nativeMemberStatus(member)).toBe('Online');expect(compactMemberStatus(member).label).toBe('Online')
         expect(compactMemberStatus({...member,session:{...member.session!,thinking:true}}).label).toBe('Working')
@@ -84,12 +95,12 @@ it('Task archival does not claim the native session was stopped',()=>{
     expect(nativeMemberStatus({...task,state:'offline'})).toBe('Archived · Stopped')
 })
 
-it('saves an explicit native session title with the unified field and locks legacy wrappers',()=>{
+it('saves an explicit native session title and allows online legacy wrappers through Runner',()=>{
     const onSessionRename=vi.fn(),m={...member,session:{...member.session!,metadata:{...member.session!.metadata,nativeSessionRenameVersion:1,nativeSessionTitle:'Room - Manager'}}} as NativeRoomMember;
     const callbacks={onConfig:vi.fn(),onContext:vi.fn(),onDelegation:vi.fn(),onRelease:vi.fn(),onStop:vi.fn()};
     render(<NativeAgentSettings member={m} busy={false} workspace="/private" delegation={delegation} {...callbacks} onSessionRename={onSessionRename}/>);
     const field=screen.getByRole('textbox',{name:'Session name'});expect((field as HTMLInputElement).value).toBe('Room - Manager');expect(field.className).toContain('ui-field');
     fireEvent.change(field,{target:{value:'Custom title'}});fireEvent.click(field.parentElement!.querySelector('button')!);expect(onSessionRename).toHaveBeenCalledWith('Custom title');
     cleanup();render(<NativeAgentSettings member={member} busy={false} workspace="/private" delegation={delegation} {...callbacks} onSessionRename={onSessionRename}/>);
-    expect((screen.getByRole('textbox',{name:'Session name'}) as HTMLInputElement).disabled).toBe(true);expect(screen.getByText('Resume this Agent to rename its session.')).toBeDefined();
+    expect((screen.getByRole('textbox',{name:'Session name'}) as HTMLInputElement).disabled).toBe(false);expect(screen.queryByText('Resume this Agent to rename its session.')).toBeNull();
 });

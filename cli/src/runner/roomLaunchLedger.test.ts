@@ -23,6 +23,28 @@ const receipt = { hapiSessionId: 'hapi-1', nativeSessionId: randomUUID(),
     providerStoreFingerprint: 'a'.repeat(64), machineId: 'machine-1', runnerGeneration: randomUUID() }
 
 describe('Runner native Room launch fence', () => {
+    it('settles an exact unknown resume only after durable exit verification, including restart', async () => {
+        const {file}=fixture(), original=request(), ledger=RoomLaunchLedger.open(file)
+        await ledger.runOnce(original,async()=>receipt)
+        const resumed={...original,commandId:randomUUID(),launchNonce:randomUUID(),
+            resume:{nativeSessionId:receipt.nativeSessionId,providerStoreFingerprint:receipt.providerStoreFingerprint}}
+        await ledger.runOnce(resumed,async()=>{throw Error('cached identity-less reply')})
+        expect(await ledger.inspectResumeFailure(resumed,async()=>false)).toBeNull()
+        await expect(ledger.inspectResumeFailure({...resumed,memberId:randomUUID()},async()=>true)).rejects.toThrow('identity')
+        const proof=await ledger.inspectResumeFailure(resumed,async id=>id===receipt.hapiSessionId)
+        expect(proof).toMatchObject({reason:'verified_exit',hapiSessionId:receipt.hapiSessionId,
+            nativeSessionKey:receipt.nativeSessionId,commandId:resumed.commandId})
+        ledger.close()
+        const reopened=RoomLaunchLedger.open(file)
+        expect(await reopened.inspectResumeFailure(resumed,async()=>true)).toEqual(proof)
+        expect(await reopened.inspectResumeFailure(resumed,async()=>false)).toBeNull()
+        let spawned=0
+        expect((await reopened.runOnce(resumed,async()=>{spawned++;return receipt})).state).toBe('unknown_attempt')
+        expect(spawned).toBe(0)
+        const fresh={...resumed,commandId:randomUUID(),launchNonce:randomUUID()}
+        expect((await reopened.runOnce(fresh,async()=>receipt)).state).toBe('bound')
+        reopened.close()
+    })
     it('reuses HAPI identity only for the exact attested Room member and provider session', async () => {
         const { file } = fixture(), original = request(), ledger = RoomLaunchLedger.open(file)
         await ledger.runOnce(original, async () => receipt)

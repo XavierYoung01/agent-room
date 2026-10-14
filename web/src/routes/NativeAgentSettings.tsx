@@ -26,10 +26,9 @@ export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,o
     return <div className="mt-5 space-y-4">
         {onSessionRename?<SettingsSection><SettingsRow label={rt("Session name")} trailing={<div className="flex w-48 min-w-0 items-center gap-2">
             <input className="ui-field min-w-0 flex-1" aria-label={rt("Session name")} maxLength={512} value={sessionTitle} onChange={event=>setSessionTitle(event.target.value)}
-                disabled={disabled||member.session?.metadata?.nativeSessionRenameVersion!==1}/>
-            <button type="button" className="ui-button ui-button-ghost shrink-0" disabled={disabled||!sessionTitle.trim()||member.session?.metadata?.nativeSessionRenameVersion!==1}
+                disabled={disabled}/>
+            <button type="button" className="ui-button ui-button-ghost shrink-0" disabled={disabled||!sessionTitle.trim()}
                 onClick={()=>onSessionRename(sessionTitle.trim())}>{rt("Save")}</button></div>}/>
-            {member.session?.active&&member.session.metadata?.nativeSessionRenameVersion!==1?<p className="px-3 pb-3 text-xs text-[var(--app-hint)]">{rt("Resume this Agent to rename its session.")}</p>:null}
         </SettingsSection>:null}
         <SettingsSection>
             <SettingsRow label={rt("Permissions")} description={member.provider==='codex'&&member.session?.thinking?rt("Applies to the next turn."):undefined} trailing={

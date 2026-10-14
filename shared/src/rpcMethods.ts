@@ -4,6 +4,7 @@ export const RPC_METHODS = {
     Switch: 'switch',
     SetSessionConfig: 'set-session-config',
     RenameNativeSession: 'rename-native-session',
+    RenameNativeRoomSession: 'rename-native-room-session',
     KillSession: 'killSession',
     HandoffLocal: 'handoff-local',
     SpawnHappySession: 'spawn-happy-session',

@@ -1020,9 +1020,24 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
       if (sharedRuntime) {
         try {
           const { runtimeControl } = await import('@/codex/shared/frontend');
-          await runtimeControl(sharedRuntime, 'hapi/stopSession', sessionId);
+          const result = await runtimeControl(sharedRuntime, 'hapi/stopSession', sessionId);
+          if (!result || typeof result !== 'object' || !('stopped' in result) || result.stopped !== true)
+            return 'still_alive';
           const tracked = pidToTrackedSession.get(sharedRuntime.pid);
           if (tracked?.sharedSessions) delete tracked.sharedSessions[sessionId];
+          if (tracked?.happySessionId === sessionId) tracked.happySessionId = undefined;
+          if (tracked?.requestedHappySessionId === sessionId) tracked.requestedHappySessionId = undefined;
+          if (pidToRequestedSessionId.get(sharedRuntime.pid) === sessionId) pidToRequestedSessionId.delete(sharedRuntime.pid);
+          if (pidToConfirmedSessionId.get(sharedRuntime.pid) === sessionId) pidToConfirmedSessionId.delete(sharedRuntime.pid);
+          if (existingSessionIdByChildPid.get(sharedRuntime.pid) === sessionId) existingSessionIdByChildPid.delete(sharedRuntime.pid);
+          // Stop is root-scoped: the host may stay alive for other sessions.
+          // Its old cached spawn ACK must not masquerade as a resumed child.
+          spawnSession.onChildExited(sessionId);
+          for (const [pid, record] of persistedResumeProcesses) {
+            if (record.requestedSessionId === sessionId) persistedResumeProcesses.delete(pid);
+          }
+          persistResumeProcesses();
+          rememberVerifiedExit(sessionId);
           return 'stopped';
         } catch { return 'still_alive'; }
       }
@@ -1273,6 +1288,17 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
       'room-native-launches', 'launches.db'));
     const runnerGeneration = newRunnerGeneration();
     const nativeRoomPathPolicy = new MachinePathPolicy({ workspaceRoots });
+    const verifiedNativeGone = async (id: string): Promise<boolean> => {
+      if (!hasVerifiedExit(id)) return false;
+      if ([...persistedResumeProcesses.values()].some(record =>
+        record.requestedSessionId === id && isProcessAlive(record.pid))) return false;
+      if ([...pidToTrackedSession.values()].some(session =>
+        isProcessAlive(session.pid) && (session.sharedSessions
+          ? Boolean(session.sharedSessions[id])
+          : session.happySessionId === id || session.requestedHappySessionId === id))) return false;
+      return !(await readRuntimes()).some(runtime => runtime.hub === configuration.apiUrl &&
+        runtime.authHash === runtimeAuthHash() && runtime.sessions[id]?.active && runtimeMayBeAlive(runtime));
+    };
 
     // Create realtime machine session
     const apiMachine = api.machineSyncClient(machine, { workspaceRoots });
@@ -1291,6 +1317,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
         const record = nativeRoomLedger.inspect(request);
         if (!record) return { state: 'absent' };
         if (record.state === 'starting') return { state: 'starting' };
+        const proof = await nativeRoomLedger.inspectResumeFailure(request, verifiedNativeGone);
+        if (proof) return { state: 'failed', proof };
         if (record.state === 'unknown_attempt' || !record.receipt)
           return { state: 'unknown_attempt' };
         return { state: 'bound', receipt: {
@@ -1303,8 +1331,12 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
           runnerGeneration: record.receipt.runnerGeneration
         } };
       },
+      renameNativeRoomSession: async request => {
+        const { renameNativeRoomSession } = await import('./nativeRoomRename');
+        return renameNativeRoomSession(nativeRoomLedger, request);
+      },
       stopNativeRoomSession: request => nativeRoomLedger.stopOnce(request, stopSession,
-        async id => hasVerifiedExit(id)),
+        verifiedNativeGone),
       purgeNativeRoomLedger: request => nativeRoomLedger.purgeRoom(request, stopSession),
       stopSession,
       requestShutdown: () => requestShutdown('hapi-app')

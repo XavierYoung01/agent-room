@@ -1,4 +1,5 @@
 import type { RoomNativeStopRequest } from '@hapi/protocol/roomAgentPolicy'
+import { RoomNativeLaunchFailureProofSchema, type RoomNativeLaunchFailureProof } from '@hapi/protocol/roomAgentPolicy'
 import { Database } from 'bun:sqlite'
 import { createHash, randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
@@ -824,6 +825,30 @@ export class RoomNativeLifecycleStore {
 
     markLaunchUnknown(roomId: string, commandId: string): RoomNativeTaskReservation {
         return this.transition(roomId, commandId, 'starting', 'unknown_attempt')
+    }
+
+    /** Only authenticated Runner proof for an exact, still-offline resume can
+     * release admission. Keep the failed reservation as audit history. */
+    settleExitedResume(namespace: string, raw: RoomNativeLaunchFailureProof): RoomNativeTaskReservation {
+        const proof = RoomNativeLaunchFailureProofSchema.parse(raw)
+        return this.db.transaction(() => {
+            const row = this.getReservation(namespace, proof.roomId, proof.commandId)
+            const member = this.db.prepare('SELECT session_id,control_epoch,state FROM room_members WHERE room_id=? AND id=?')
+                .get(proof.roomId, proof.memberId) as {session_id:string|null;control_epoch:number;state:string}|undefined
+            const prior = this.db.prepare(`SELECT 1 FROM room_native_task_reservations WHERE room_id=? AND member_id=?
+                AND provider=? AND workspace=? AND hapi_session_id=? AND native_session_key=?
+                AND provider_store_fingerprint=? AND machine_id=? AND state='completed'`)
+                .get(proof.roomId, proof.memberId, proof.provider, row?.workspace ?? '', proof.hapiSessionId,
+                    proof.nativeSessionKey, proof.providerStoreFingerprint, proof.machineId)
+            if (!row || !row.resume || !['starting','unknown_attempt'].includes(row.state) ||
+                row.memberId !== proof.memberId || row.launchNonce !== proof.launchNonce ||
+                row.provider !== proof.provider || row.dispatchMachineId !== proof.machineId ||
+                row.resume.nativeSessionId !== proof.nativeSessionKey || row.resume.providerStoreFingerprint !== proof.providerStoreFingerprint ||
+                member?.session_id !== proof.hapiSessionId || member.state !== 'offline' ||
+                member.control_epoch !== row.targetControlEpoch || !prior)
+                throw new RoomConflictError('Exited resume proof differs from the current fixed Agent identity')
+            return this.transition(proof.roomId, proof.commandId, row.state, 'failed')
+        })()
     }
 
     /** Bind a delayed exact Runner receipt. It never invokes create/resume or replays the launch. */

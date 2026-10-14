@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { closeSync, constants, lstatSync, mkdirSync, openSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createHash } from 'node:crypto'
-import type { RoomNativeStopRequest, RoomNativeTaskDispatch, RoomNativeLedgerPurge } from '@hapi/protocol/roomAgentPolicy'
+import type { RoomNativeStopRequest, RoomNativeTaskDispatch, RoomNativeLedgerPurge, RoomNativeLaunchFailureProof } from '@hapi/protocol/roomAgentPolicy'
 
 export type RoomLaunchRequest = {
     namespace: string
@@ -92,6 +92,9 @@ export class RoomLaunchLedger {
                 state TEXT NOT NULL CHECK(state IN ('running','unknown','file_pending','complete')),
                 records INTEGER NOT NULL DEFAULT 0)`) 
             db.prepare("UPDATE room_stops SET state='unknown' WHERE state='stopping'").run()
+            db.exec(`CREATE TABLE IF NOT EXISTS room_launch_failures (
+                room_id TEXT NOT NULL, command_id TEXT NOT NULL, proof_json TEXT NOT NULL,
+                PRIMARY KEY(room_id,command_id))`)
             const columns = db.prepare('PRAGMA table_info(room_launches)').all() as Array<{name:string}>
             if (!columns.some(c => c.name === 'resume_json')) db.exec('ALTER TABLE room_launches ADD COLUMN resume_json TEXT')
             // A lost Runner may have launched a child. Never infer that a
@@ -138,6 +141,30 @@ export class RoomLaunchLedger {
                 return receipt.hapiSessionId
         }
         return undefined
+    }
+
+    /** A failed resume remains audited. No timer, missing socket or absent RPC
+     * can clear it: the Runner must prove the fixed HAPI execution has exited.
+     * The exit tombstone is invalidated before each actual child spawn. */
+    async inspectResumeFailure(request: RoomNativeTaskDispatch,
+        verifiedGone: (hapiSessionId: string) => Promise<boolean>): Promise<RoomNativeLaunchFailureProof | null> {
+        const record = this.inspect(request)
+        if (!record || record.state !== 'unknown_attempt' || !record.resume) return null
+        const hapiSessionId = this.resumeHapiSessionId(record)
+        if (!hapiSessionId || !await verifiedGone(hapiSessionId)) return null
+        // Recheck the tuple after the asynchronous process inspection.
+        if (this.inspect(request)?.state !== 'unknown_attempt') return null
+        const proof: RoomNativeLaunchFailureProof = {
+            roomId: record.roomId, commandId: record.commandId, memberId: record.memberId,
+            launchNonce: record.launchNonce, provider: record.provider,
+            nativeSessionKey: record.resume.nativeSessionId,
+            providerStoreFingerprint: record.resume.providerStoreFingerprint,
+            hapiSessionId, machineId: record.machineId, runnerGeneration: record.runnerGeneration,
+            reason: 'verified_exit'
+        }
+        this.db.prepare('INSERT OR IGNORE INTO room_launch_failures VALUES (?,?,?)')
+            .run(record.roomId, record.commandId, JSON.stringify(proof))
+        return proof
     }
 
     /** Commit before any provider or child process call. */
@@ -225,6 +252,8 @@ export class RoomLaunchLedger {
         if (!prior) this.db.prepare("INSERT INTO room_ledger_purges VALUES (?,?,?,?,?,'running',0)")
             .run(request.roomId, request.namespace, request.machineId, request.commandId, hash)
         for (const row of rows) {
+            if (this.db.prepare('SELECT 1 FROM room_launch_failures WHERE room_id=? AND command_id=?')
+                .get(row.room_id, row.command_id)) continue
             if (row.state !== 'bound' || !row.receipt_json) {
                 this.db.prepare("UPDATE room_ledger_purges SET state='unknown' WHERE room_id=?").run(request.roomId)
                 return { roomId: request.roomId, commandId: request.commandId, state: 'unknown' as const, records: rows.length }
@@ -252,10 +281,12 @@ export class RoomLaunchLedger {
         this.db.transaction(() => {
             this.db.exec('PRAGMA secure_delete=ON')
             for (const row of rows) {
+                if (!row.receipt_json) continue
                 const receipt = JSON.parse(row.receipt_json!) as RoomLaunchReceipt
                 this.db.prepare('DELETE FROM room_stops WHERE hapi_session_id=?').run(receipt.hapiSessionId)
             }
             this.db.prepare('DELETE FROM room_launches WHERE room_id=?').run(request.roomId)
+            this.db.prepare('DELETE FROM room_launch_failures WHERE room_id=?').run(request.roomId)
             this.db.prepare("UPDATE room_ledger_purges SET state='file_pending',records=? WHERE room_id=?")
                 .run(rows.length, request.roomId)
         })()

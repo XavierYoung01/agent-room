@@ -37,13 +37,16 @@ function fixture(directory='/tmp') {
     let aborts = 0
     let onInspect = () => {}
     let defaultReported = true
+    let machineRename = false
     const engine = {
         getOnlineMachinesByNamespace: (namespace:string) => namespace==='test'?[{id:'machine',namespace:'test',active:true,metadata:{host:hostname(),capabilities:['launch-native-room-task']}}]:[],
-        getMachine: (id:string) => id==='machine' ? { id,active:true,namespace:'test',metadata:{capabilities:['launch-native-room-task']} } : {id,active:true,namespace:'other'},
+        getMachine: (id:string) => id==='machine' ? { id,active:true,namespace:'test',metadata:{capabilities:['launch-native-room-task',...(machineRename?['rename-native-room-session']:[])]} } : {id,active:true,namespace:'other'},
         getSessionByNamespace: () => nativeSession,
         getSessions: () => nativeSession ? [nativeSession] : [],
         nativeSessionRoomOwner: (sessionId:string,namespace:string) => rooms.nativeSessionRoomOwner(namespace,sessionId),
         renameNativeSession:async(sessionId:string,nativeSessionId:string,title:string)=>{renameRequests.push({sessionId,nativeSessionId,title});return {nativeSessionId,title}},
+        renameNativeRoomSession:async(request:{hapiSessionId:string;nativeSessionKey:string;title:string})=>{renameRequests.push({sessionId:request.hapiSessionId,nativeSessionId:request.nativeSessionKey,title:request.title});return {success:true,title:request.title}},
+        renameSession:async()=>{},
         applySessionConfig: async(sessionId:string,config:unknown) => {configRequests.push({sessionId,config})},
         getMessagesPage: (sessionId:string,options:unknown) => {
             pageRequests.push({sessionId,options})
@@ -71,6 +74,7 @@ function fixture(directory='/tmp') {
         renameRequests,
         setNativeSession: (value: typeof nativeSession) => { nativeSession = value },
         setDefaultReported:(value:boolean)=>{defaultReported=value},
+        setMachineRename:(value:boolean)=>{machineRename=value},
         inspections,setStopOutcome:(value:'stopped'|'unknown')=>{stopOutcome=value},
         aborts:()=>aborts, onInspect:(callback:()=>void)=>{onInspect=callback},
         setAbortError: (value: Error|null) => { abortError = value }}
@@ -141,6 +145,11 @@ describe('native Room owner API',()=> {
             const rename=(value:unknown,headers:Record<string,string>={})=>f.app.request(path+'/session-name',{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(value)})
             const title={expectedControlEpoch:member.controlEpoch,title:'Native - Reader'}
             expect((await rename(title)).status).toBe(409) // legacy wrapper: no fabricated success
+            f.setMachineRename(true)
+            expect((await rename(title,{uid:'2'})).status).toBe(403)
+            expect((await rename(title,{ns:'other'})).status).toBe(404)
+            expect((await rename(title)).status).toBe(200) // old live wrapper, official Runner metadata API
+            expect(f.renameRequests.splice(0)).toEqual([{sessionId:receipt.hapiSessionId,nativeSessionId:receipt.nativeSessionKey,title:title.title}])
             f.setNativeSession({id:receipt.hapiSessionId,active:true,thinking:false,thinkingAt:0,metadata:{path:'/tmp',flavor:'codex',nativeSessionRenameVersion:1,capabilities:{concurrentClients:true}}})
             expect((await rename(title,{uid:'2'})).status).toBe(403)
             expect((await rename(title,{ns:'other'})).status).toBe(404)

@@ -1968,6 +1968,9 @@ export class SyncEngine {
     async renameNativeSession(sessionId: string, nativeSessionId: string, title: string) {
         return this.rpcGateway.renameNativeSession(sessionId, nativeSessionId, title);
     }
+    async renameNativeRoomSession(request: import('@hapi/protocol/roomAgentPolicy').RoomNativeSessionRenameRequest) {
+        return this.rpcGateway.renameNativeRoomSession(request);
+    }
 
     async renameSession(sessionId: string, name: string): Promise<void> {
         await this.sessionCache.renameSession(sessionId, name)

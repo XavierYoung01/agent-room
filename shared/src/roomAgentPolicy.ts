@@ -129,16 +129,31 @@ export const RoomNativeTaskLaunchReceiptSchema = z.object({
 }).strict()
 export type RoomNativeTaskLaunchReceipt = z.infer<typeof RoomNativeTaskLaunchReceiptSchema>
 
+export const RoomNativeLaunchFailureProofSchema = RoomNativeTaskLaunchReceiptSchema.extend({
+    reason: z.literal('verified_exit')
+}).strict()
+export type RoomNativeLaunchFailureProof = z.infer<typeof RoomNativeLaunchFailureProofSchema>
+
 export const RoomNativeTaskLaunchResultSchema = z.discriminatedUnion('state', [
     z.object({ state: z.literal('bound'), receipt: RoomNativeTaskLaunchReceiptSchema }).strict(),
     z.object({ state: z.literal('unknown_attempt') }).strict()
 ])
 export const RoomNativeTaskInspectionResultSchema = z.discriminatedUnion('state', [
+    z.object({ state: z.literal('failed'), proof: RoomNativeLaunchFailureProofSchema }).strict(),
     z.object({ state: z.literal('bound'), receipt: RoomNativeTaskLaunchReceiptSchema }).strict(),
     z.object({ state: z.literal('unknown_attempt') }).strict(),
     z.object({ state: z.literal('starting') }).strict(),
     z.object({ state: z.literal('absent') }).strict()
 ])
+
+export const RoomNativeSessionRenameRequestSchema = z.object({
+    launch: RoomNativeTaskDispatchSchema,
+    hapiSessionId: z.string().min(1).max(512),
+    nativeSessionKey: z.string().min(1).max(512),
+    providerStoreFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+    title: z.string().trim().min(1).max(512).refine(value => !/[\r\n\x00-\x1f]/.test(value))
+}).strict()
+export type RoomNativeSessionRenameRequest = z.infer<typeof RoomNativeSessionRenameRequestSchema>
 
 export type RoomManagerLease = {
     roomId: string

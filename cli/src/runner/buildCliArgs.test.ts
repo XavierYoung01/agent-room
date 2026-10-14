@@ -6,6 +6,16 @@ import { join } from 'node:path'
 import { buildCliArgs, classifyRecoveredProcessGeneration, createSpawnDeduplicator, releaseRecoveredSpawnDedupe } from './run'
 
 describe('buildCliArgs', () => {
+    it('can resume a stopped shared root immediately without clearing its neighboring root', async () => {
+        let spawned=0
+        const dedupe=createSpawnDeduplicator(async options=>{spawned++;return {type:'success',sessionId:options.existingSessionId!,nativeSessionId:'fixed-native',providerStoreFingerprint:'a'.repeat(64)}})
+        dedupe.recoverChild('target',{type:'success',sessionId:'target'})
+        dedupe.recoverChild('neighbor',{type:'success',sessionId:'neighbor'})
+        dedupe.onChildExited('target') // exact hapi/stopSession acknowledgement, host can remain alive
+        expect(await dedupe({directory:'/tmp',existingSessionId:'target'})).toMatchObject({nativeSessionId:'fixed-native'})
+        expect(await dedupe({directory:'/tmp',existingSessionId:'neighbor'})).toEqual({type:'success',sessionId:'neighbor'})
+        expect(spawned).toBe(1)
+    })
     it('adds --permission-mode for valid permission mode', () => {
         const args = buildCliArgs('claude', {
             directory: '/tmp',

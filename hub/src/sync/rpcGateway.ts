@@ -1,4 +1,6 @@
 import { RoomNativeStopRequestSchema, RoomNativeStopResultSchema, type RoomNativeStopRequest } from '@hapi/protocol/roomAgentPolicy'
+import { RoomNativeSessionRenameRequestSchema, type RoomNativeSessionRenameRequest } from '@hapi/protocol/roomAgentPolicy'
+import { z } from 'zod'
 import { RoomNativeLedgerPurgeSchema, RoomNativeLedgerPurgeResultSchema,
     type RoomNativeLedgerPurge } from '@hapi/protocol/roomAgentPolicy'
 import { RoomNativeSavedQuerySchema, RoomNativeSavedResultSchema, type RoomNativeSavedQuery } from '@hapi/protocol/roomAgentPolicy'
@@ -143,6 +145,11 @@ export class RpcGateway {
     async stopNativeRoomSession(raw:RoomNativeStopRequest) {
         const request=RoomNativeStopRequestSchema.parse(raw)
         return RoomNativeStopResultSchema.parse(await this.machineRpc(request.launch.machineId,RPC_METHODS.StopNativeRoomSession,request))
+    }
+    async renameNativeRoomSession(raw: RoomNativeSessionRenameRequest) {
+        const request = RoomNativeSessionRenameRequestSchema.parse(raw)
+        return z.object({success:z.literal(true),title:z.literal(request.title)}).strict().parse(
+            await this.machineRpc(request.launch.machineId, RPC_METHODS.RenameNativeRoomSession, request))
     }
     async purgeNativeRoomLedger(raw: RoomNativeLedgerPurge) {
         const request = RoomNativeLedgerPurgeSchema.parse(raw)

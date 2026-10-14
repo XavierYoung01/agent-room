@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import plistlib
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
@@ -16,6 +17,60 @@ import package
 
 
 class DeploymentTests(unittest.TestCase):
+    def test_live_upgrade_has_backups_before_first_service_write(self):
+        app = self.root / 'Agent Room Runner.app'; app.mkdir()
+        (app / 'retained').write_bytes(b'exact-signed-old-bundle')
+        self.plist.write_bytes(plistlib.dumps({'Label':deploy.LABEL,'AbandonProcessGroup':True,
+            'ProgramArguments':[str(app / 'Contents/MacOS/AgentRoomRunner'),'--run']}))
+        prior = {**self.manifest, 'requirement':'private requirement'}
+        access = self.root / 'access.json'
+        deploy.write(access, {'ok':True,'launcherSha256':'launcher','path':str(Path.home() / 'External/Outputs'),'checkedAt':time.time()})
+        journal = self.root / 'live'; calls = []
+        def command(*args):
+            calls.append(args)
+            if 'bootout' in args:
+                self.assertEqual(len(deploy.read(journal / 'ready.json')['backups']),3)
+                self.assertEqual((journal / 'previous.app/retained').read_bytes(),b'exact-signed-old-bundle')
+                self.assertEqual(self.plist.read_bytes(),(journal / 'before.plist').read_bytes())
+            return subprocess.CompletedProcess(args,0,stdout=b'')
+        with patch.object(deploy,'APP',app), patch.object(deploy,'runner_executable',return_value=app / 'Contents/Helpers/hapi'), \
+                patch.object(package,'run',side_effect=command), patch.object(deploy,'wait_runner_exit'), \
+                patch.object(deploy,'upgrade') as upgraded, patch.object(deploy,'probe') as probed, \
+                patch.object(deploy,'wait_runner_active',return_value={**self.before,'runnerPid':10}):
+            deploy.live_upgrade(app, self.manifest, prior, journal, self.monitor, access)
+        upgraded.assert_called_once(); probed.assert_called_once()
+        self.assertEqual(deploy.read(journal / 'active.json')['agents'],self.before['agents'])
+        self.assertEqual([call[1] for call in calls if call[0]=='/bin/launchctl'],['bootout','bootstrap'])
+
+    def test_live_upgrade_without_fresh_access_proof_never_stops_runner(self):
+        app=self.root / 'Agent Room Runner.app'; app.mkdir()
+        self.plist.write_bytes(plistlib.dumps({'Label':deploy.LABEL,'AbandonProcessGroup':True,
+            'ProgramArguments':[str(app / 'Contents/MacOS/AgentRoomRunner'),'--run']}))
+        receipt=self.root / 'bad-access.json'; deploy.write(receipt,{'ok':False})
+        with patch.object(deploy,'APP',app), patch.object(package,'run') as run:
+            with self.assertRaisesRegex(ValueError,'Fresh independent'):
+                deploy.live_upgrade(app,self.manifest,{**self.manifest,'requirement':'private'},self.root / 'live',self.monitor,receipt)
+        self.assertFalse(any('bootout' in call.args for call in run.call_args_list))
+
+    def test_live_recovery_restores_exact_bundle_without_restoring_database(self):
+        app=self.root / 'Agent Room Runner.app'; app.mkdir(); (app / 'code').write_bytes(b'new')
+        journal=self.root / 'live'; journal.mkdir()
+        previous=journal / 'previous.app'; previous.mkdir(); (previous / 'code').write_bytes(b'exact old signed bytes')
+        deploy.write(journal / 'before.json',self.before)
+        deploy.write(journal / 'previous-build.json',self.manifest)
+        deploy.write(journal / 'next-build.json',self.manifest)
+        (journal / 'before.plist').write_bytes(self.plist.read_bytes())
+        with closing(sqlite3.connect(self.monitor)) as db:
+            db.execute('insert into retained values(2,"post upgrade write")');db.commit()
+        with patch.object(deploy,'APP',app), patch.object(deploy.subprocess,'run',return_value=subprocess.CompletedProcess([],1)), \
+                patch.object(package,'run',return_value=subprocess.CompletedProcess([],0,stdout=b'')), \
+                patch.object(deploy,'wait_runner_active',return_value=self.before):
+            deploy.restore_live_upgrade(journal)
+        self.assertEqual((app / 'code').read_bytes(),b'exact old signed bytes')
+        self.assertEqual((journal / 'failed.app/code').read_bytes(),b'new')
+        with closing(sqlite3.connect(self.monitor)) as db:
+            self.assertEqual(db.execute('select value from retained where id=2').fetchone(),('post upgrade write',))
+
     def setUp(self):
         os.umask(0o077)
         self.temp = tempfile.TemporaryDirectory(prefix='runner-deploy-test-')
@@ -40,7 +95,7 @@ class DeploymentTests(unittest.TestCase):
                 db.commit()
         for target, value in [('ROOT', self.root), ('PLIST', self.plist)]:
             p = patch.object(deploy, target, value); p.start(); self.addCleanup(p.stop)
-        for name in ['source_gate', 'app_gate']:
+        for name in ['source_gate', 'app_gate', 'assert_no_inflight_native_launches']:
             p = patch.object(deploy, name); p.start(); self.addCleanup(p.stop)
         for name, value in [('snapshot', self.before), ('runner_executable', self.prior)]:
             p = patch.object(deploy, name, return_value=value); p.start(); self.addCleanup(p.stop)

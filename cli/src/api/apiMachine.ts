@@ -1,4 +1,5 @@
-import { RoomNativeStopRequestSchema, RoomNativeLedgerPurgeSchema,
+import { RoomNativeStopRequestSchema, RoomNativeLedgerPurgeSchema, RoomNativeSessionRenameRequestSchema,
+    type RoomNativeSessionRenameRequest, type RoomNativeLaunchFailureProof,
     type RoomNativeStopRequest, type RoomNativeLedgerPurge } from '@hapi/protocol/roomAgentPolicy'
 import { RoomNativeSavedQuerySchema } from '@hapi/protocol/roomAgentPolicy'
 import { listNativeSavedSessions } from '@/runner/nativeSavedSessions'
@@ -81,7 +82,9 @@ type MachineRpcHandlers = {
         { state: 'bound'; receipt: RoomNativeTaskLaunchReceipt } | { state: 'unknown_attempt' }>
     inspectNativeRoomTask?: (request: RoomNativeTaskDispatch) => Promise<
         { state: 'absent' | 'starting' | 'unknown_attempt' } |
+        { state: 'failed'; proof: RoomNativeLaunchFailureProof } |
         { state: 'bound'; receipt: RoomNativeTaskLaunchReceipt }>
+    renameNativeRoomSession?: (request: RoomNativeSessionRenameRequest) => Promise<{success:true;title:string}>
     stopNativeRoomSession?: (request:RoomNativeStopRequest)=>Promise<{operationId:string;hapiSessionId:string;state:'stopped'|'unknown'}>
     purgeNativeRoomLedger?: (request: RoomNativeLedgerPurge) => Promise<{roomId:string;commandId:string;state:'complete'|'unknown';records:number}>
     stopSession: (sessionId: string) => Promise<'stopped' | 'already_gone' | 'still_alive'>
@@ -427,7 +430,7 @@ export class ApiMachineClient {
         return this.pathPolicy.isWithinSpawnRoots(resolvedCwd)
     }
 
-    setRPCHandlers({ spawnSession, launchNativeRoomTask, inspectNativeRoomTask,
+    setRPCHandlers({ spawnSession, launchNativeRoomTask, inspectNativeRoomTask, renameNativeRoomSession,
         stopSession, stopNativeRoomSession, purgeNativeRoomLedger, requestShutdown }: MachineRpcHandlers): void {
         const validateNativeIdentity = (params: unknown) => {
             const request = RoomNativeTaskDispatchSchema.parse(params)
@@ -468,6 +471,15 @@ export class ApiMachineClient {
             this.rpcHandlerManager.registerHandler(RPC_METHODS.InspectNativeRoomTask,
                 async (params: unknown) => await inspectNativeRoomTask(validateNativeIdentity(params)))
         }
+        if (renameNativeRoomSession) this.rpcHandlerManager.registerHandler(RPC_METHODS.RenameNativeRoomSession,
+            async (params: unknown) => {
+                const request = RoomNativeSessionRenameRequestSchema.parse(params)
+                validateNativeIdentity(request.launch)
+                const path = await this.pathPolicy.resolveForCheck(request.launch.workspace)
+                if (path !== request.launch.workspace || !this.pathPolicy.isWithinSpawnRoots(path))
+                    throw new Error('Native naming workspace is outside Runner roots')
+                return renameNativeRoomSession(request)
+            })
         this.rpcHandlerManager.registerHandler(RPC_METHODS.SpawnHappySession, async (params: any) => {
             const { directory, sessionId, existingSessionId, resumeSessionId, machineId, approvedNewDirectoryCreation, agent, model, effort, modelReasoningEffort, yolo, permissionMode, serviceTier, collaborationMode, copilotAgentMode, token, sessionType, worktreeName, startingMode, forkSession } = params || {}
 

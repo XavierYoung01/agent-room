@@ -120,9 +120,11 @@ export async function inspectReservedNativeTaskThroughRpc(store: RoomNativeLifec
     namespace: string, roomId: string, commandId: string,
     transport: NativeTaskTransport): Promise<RoomNativeTaskReservation> {
     const reservation = store.getReservation(namespace, roomId, commandId)
+    if (reservation?.state === 'failed' && reservation.resume) return reservation
     if (!reservation || !['starting', 'unknown_attempt'].includes(reservation.state))
         throw new Error('Native task has no unsettled launch to inspect')
     const result = await transport.inspectNativeRoomTask(exactCommand(namespace, reservation))
+    if (result.state === 'failed') return store.settleExitedResume(namespace, result.proof)
     if (result.state === 'bound') return store.bindTaskSession(namespace, result.receipt)
     if (reservation.state === 'starting') return store.markLaunchUnknown(roomId, commandId)
     return reservation

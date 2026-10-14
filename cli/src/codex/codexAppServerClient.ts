@@ -340,8 +340,8 @@ export class CodexAppServerClient extends JsonLineParser {
         this.writePayload({ id, result });
     }
 
-    async request<T = unknown>(method: string, params?: unknown): Promise<T> {
-        return await this.sendRequest(method, params, { timeoutMs: 20_000 }) as T;
+    async request<T = unknown>(method: string, params?: unknown, options?: {timeoutMs?:number}): Promise<T> {
+        return await this.sendRequest(method, params, { timeoutMs: options?.timeoutMs ?? 20_000 }) as T;
     }
 
     async initialize(params: InitializeParams): Promise<InitializeResponse> {

@@ -171,14 +171,26 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
         const engine = getEngine(), r = target.reservation;
         const session = engine?.getSessionByNamespace(r.hapiSessionId!, namespace);
         if (!engine || !session?.active) throw new RoomConflictError('Connect or resume this Agent before renaming its session');
-        if (session.metadata?.nativeSessionRenameVersion !== 1)
-            throw new RoomConflictError('Resume this same Agent to enable native session naming');
         await engine.inspectNativeRoomEnrollment({ binding: { namespace, roomId, commandId: r.commandId,
             memberId, launchNonce: r.launchNonce, provider: r.provider, workspace: r.workspace,
             machineId: r.machineId!, runnerGeneration: r.runnerGeneration!, ...(r.resume ? {resume:r.resume} : {}) },
             hapiSessionId:r.hapiSessionId!,nativeSessionKey:r.nativeSessionKey!,providerStoreFingerprint:r.providerStoreFingerprint!,credentialId:target.credentialId });
         store.rooms.nativeOwnerSession(namespace, roomId, userId, memberId, input.expectedControlEpoch);
-        const result = await engine.renameNativeSession(r.hapiSessionId!, r.nativeSessionKey!, input.title);
+        let result: {nativeSessionId:string;title:string};
+        if (session.metadata?.nativeSessionRenameVersion === 1) {
+            result = await engine.renameNativeSession(r.hapiSessionId!, r.nativeSessionKey!, input.title);
+        } else {
+            const machine = engine.getMachine(r.machineId!);
+            if (!machine?.active || machine.namespace !== namespace ||
+                !machine.metadata?.capabilities?.includes('rename-native-room-session'))
+                throw new RoomConflictError('The local Runner needs an update before this Agent can rename its session');
+            const named = await engine.renameNativeRoomSession({launch:{namespace,roomId,commandId:r.commandId,
+                memberId,launchNonce:r.launchNonce,provider:r.provider,workspace:r.workspace,machineId:r.machineId!,
+                ...(r.resume?{resume:r.resume}:{})},hapiSessionId:r.hapiSessionId!,nativeSessionKey:r.nativeSessionKey!,
+                providerStoreFingerprint:r.providerStoreFingerprint!,title:input.title});
+            result = {nativeSessionId:r.nativeSessionKey!,title:named.title};
+            await engine.renameSession(r.hapiSessionId!, input.title);
+        }
         store.rooms.nativeOwnerSession(namespace, roomId, userId, memberId, input.expectedControlEpoch);
         return c.json(result);
     });

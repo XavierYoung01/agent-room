@@ -264,7 +264,7 @@ describe('native Room lifecycle v11 admission ledger', () => {
         expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
     })
 
-    it('resumes a stopped permanent member with the same native identity and a new credential generation', () => {
+    it('resumes a stopped permanent member with the same native identity and a new credential generation', async () => {
         const f=fixture()
         const r=f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'manager',displayName:'Manager',provider:'codex',workspace:'/tmp',machineId:'machine-1',contextPolicy:{mode:'off'}}).reservation
         f.store.native.markLaunchStarted(f.room.id,r.commandId)
@@ -279,11 +279,25 @@ describe('native Room lifecycle v11 admission ledger', () => {
         const next=f.store.native.reservePermanentResume('test',f.room.id,1,member.id,crypto.randomUUID(),member.controlEpoch+1).reservation
         expect(next.resume?.nativeSessionId).toBe(receipt.nativeSessionKey)
         f.store.native.markLaunchStarted(f.room.id,next.commandId)
-        const resumed={...receipt,commandId:next.commandId,launchNonce:next.launchNonce,hapiSessionId:receipt.hapiSessionId,runnerGeneration:'runner-2'}
+        f.store.native.markLaunchUnknown(f.room.id,next.commandId)
+        const proof={...receipt,commandId:next.commandId,launchNonce:next.launchNonce,runnerGeneration:'runner-2',reason:'verified_exit' as const}
+        expect(()=>f.store.native.settleExitedResume('other',proof)).toThrow()
+        expect(()=>f.store.native.settleExitedResume('test',{...proof,hapiSessionId:'neighbor'})).toThrow('identity')
+        expect(()=>f.store.native.settleExitedResume('test',{...proof,nativeSessionKey:crypto.randomUUID()})).toThrow('identity')
+        f.db.prepare("UPDATE room_members SET state='ready' WHERE id=?").run(member.id)
+        expect(()=>f.store.native.settleExitedResume('test',proof)).toThrow('identity')
+        f.db.prepare("UPDATE room_members SET state='offline' WHERE id=?").run(member.id)
+        expect((await inspectReservedNativeTaskThroughRpc(f.store.native,'test',f.room.id,next.commandId,{
+            launchNativeRoomTask:async()=>{throw Error('inspection must not launch')},
+            inspectNativeRoomTask:async()=>({state:'failed',proof})})).state).toBe('failed')
+        expect(()=>f.store.native.settleExitedResume('test',proof)).toThrow()
+        const retry=f.store.native.reservePermanentResume('test',f.room.id,1,member.id,crypto.randomUUID(),member.controlEpoch+1).reservation
+        f.store.native.markLaunchStarted(f.room.id,retry.commandId)
+        const resumed={...receipt,commandId:retry.commandId,launchNonce:retry.launchNonce,hapiSessionId:receipt.hapiSessionId,runnerGeneration:'runner-2'}
         expect(()=>f.store.native.bindTaskSession('test',{...resumed,hapiSessionId:'wrong-new-hapi'})).toThrow('changed the HAPI identity')
         f.store.native.bindTaskSession('test',resumed)
-        const fresh=f.store.prepareNativeTaskEnrollment('test',f.room.id,next.commandId)
-        expect(f.store.activateNativeTaskEnrollment('test',f.room.id,next.commandId,fresh.credentialId,fresh.token,fresh.hapiSessionId,'runner-2')).toMatchObject({id:member.id,controlEpoch:member.controlEpoch+1,state:'ready'})
+        const fresh=f.store.prepareNativeTaskEnrollment('test',f.room.id,retry.commandId)
+        expect(f.store.activateNativeTaskEnrollment('test',f.room.id,retry.commandId,fresh.credentialId,fresh.token,fresh.hapiSessionId,'runner-2')).toMatchObject({id:member.id,controlEpoch:member.controlEpoch+1,state:'ready'})
         expect(()=>f.store.readForWorker(issued.token,0,1)).toThrow('Invalid or revoked')
         expect(f.db.prepare('SELECT generation FROM room_native_manager_leases WHERE room_id=?').get(f.room.id)).toEqual({generation:2})
         expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])

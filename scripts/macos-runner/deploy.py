@@ -101,6 +101,123 @@ def upgrade(candidate, manifest, previous_manifest, journal):
     write(journal / 'upgraded.json', {'at': time.time(), 'previousRequirementAccepted': True, 'osGrantRetention': 'requires-new-independent-probe'})
 
 
+def wait_runner_exit(pid):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        try: os.kill(pid, 0)
+        except ProcessLookupError: return
+        time.sleep(.1)
+    raise ValueError('Runner has not exited; no force kill or bundle replacement')
+
+
+def assert_no_inflight_native_launches():
+    for path, query in [
+        (ROOT / 'state/hapi.db', "SELECT count(*) FROM room_native_task_reservations WHERE state IN ('reserved','starting')"),
+        (ROOT / 'state/hapi.db', "SELECT count(*) FROM room_native_member_operations WHERE state IN ('waiting','stopping')"),
+        (ROOT / 'native-runner/room-native-launches/launches.db', "SELECT count(*) FROM room_launches WHERE state='starting'")]:
+        if db_rows(path, query) != [(0,)]: raise ValueError('Native launch/stop is in flight; inspect before Runner upgrade')
+
+
+def wait_runner_active(before, manifest):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            after = snapshot()
+            if after['runnerPid'] == before['runnerPid']:
+                time.sleep(.2); continue
+            state = read(ROOT / 'native-runner/runner.state.json')
+            request = urllib.request.Request(f'http://127.0.0.1:{state["httpPort"]}/list', data=b'{}',
+                headers={'Content-Type': 'application/json'})
+            with urllib.request.urlopen(request, timeout=2) as response: json.load(response)
+            same_identity(before, after)
+            if runner_executable(after['runnerPid']) != APP / 'Contents/Helpers/hapi':
+                raise ValueError('Runner executable is not the signed helper')
+            app_gate(APP, manifest)
+            return after
+        except (FileNotFoundError, OSError, TimeoutError): pass
+        time.sleep(.2)
+    raise ValueError('Runner not healthy; preserve journal and inspect recovery')
+
+
+def live_upgrade(candidate, manifest, previous_manifest, journal, monitor_db, access_receipt):
+    """Exact same-identity upgrade; restart only Runner, never its detached Agents."""
+    source_gate(manifest)
+    app_gate(APP, previous_manifest)
+    app_gate(candidate, manifest)
+    package.run('codesign', '--verify', '--deep', '--strict', '-R', '=' + previous_manifest['requirement'], candidate)
+    config = plistlib.loads(PLIST.read_bytes())
+    if (config.get('Label') != LABEL or config.get('AbandonProcessGroup') is not True or
+            config.get('ProgramArguments', [])[:2] != [str(APP / 'Contents/MacOS/AgentRoomRunner'), '--run']):
+        raise ValueError('Runner is not the expected stable app service')
+    receipt = read(access_receipt)
+    required_path = str(Path.home() / 'External/Outputs')
+    if (not receipt.get('ok') or receipt.get('launcherSha256') != previous_manifest['launcherSha256'] or
+            receipt.get('path') != required_path or not 0 <= time.time() - receipt['checkedAt'] < 1800):
+        raise ValueError('Fresh independent previous-app access receipt required')
+    before = snapshot()
+    assert_no_inflight_native_launches()
+    if runner_executable(before['runnerPid']) != APP / 'Contents/Helpers/hapi':
+        raise ValueError('Live Runner is not the exact installed app')
+    journal.mkdir(mode=0o700, parents=True, exist_ok=False)
+    package.private_write(journal / 'before.plist', PLIST.read_bytes())
+    write(journal / 'before.json', before)
+    write(journal / 'previous-build.json', previous_manifest)
+    write(journal / 'next-build.json', manifest)
+    # Verify exact signed recovery bytes before the first service write.
+    shutil.copytree(APP, journal / 'previous.app')
+    app_gate(journal / 'previous.app', previous_manifest)
+    backups = journal / 'backups'; backups.mkdir(mode=0o700)
+    hashes = {}
+    for name, path in {'hapi': ROOT / 'state/hapi.db',
+            'runner': ROOT / 'native-runner/room-native-launches/launches.db', 'monitor': monitor_db}.items():
+        if not path.is_file() or path.is_symlink(): raise ValueError('Unsafe backup DB: ' + name)
+        target = backups / (name + '.db')
+        with contextlib.closing(sqlite3.connect(path)) as src, contextlib.closing(sqlite3.connect(target)) as dst:
+            src.execute('PRAGMA query_only=ON'); src.backup(dst)
+            if dst.execute('PRAGMA integrity_check').fetchall() != [('ok',)]: raise ValueError('Invalid backup: ' + name)
+        target.chmod(0o600); hashes[name] = package.digest(target)
+    write(journal / 'ready.json', {'backups': hashes, 'beforePlist': package.digest(PLIST), 'at': time.time()})
+    same_identity(before, snapshot())
+    assert_no_inflight_native_launches()
+    source_gate(manifest); app_gate(APP, previous_manifest); app_gate(candidate, manifest)
+    if package.digest(PLIST) != package.digest(journal / 'before.plist'): raise ValueError('Runner plist changed')
+    package.private_write(journal / 'switch.started', b'Runner-only signed upgrade\n')
+    package.run('/bin/launchctl', 'bootout', DOMAIN + '/' + LABEL)
+    wait_runner_exit(before['runnerPid'])
+    # upgrade also refuses any remaining process inside the app bundle.
+    upgrade(candidate, manifest, previous_manifest, journal / 'bundle')
+    probe(manifest, journal / 'access', Path(required_path))
+    package.run('/bin/launchctl', 'bootstrap', DOMAIN, PLIST)
+    after = wait_runner_active(before, manifest)
+    write(journal / 'active.json', after)
+
+
+def restore_live_upgrade(journal):
+    before = read(journal / 'before.json')
+    previous = read(journal / 'previous-build.json')
+    next_build = read(journal / 'next-build.json')
+    source_gate(next_build)
+    app_gate(journal / 'previous.app', previous)
+    app_gate(APP, next_build)
+    if PLIST.read_bytes() != (journal / 'before.plist').read_bytes(): raise ValueError('Runner config changed')
+    if (journal / 'active.json').exists(): same_identity(before, snapshot())
+    present = subprocess.run(['/bin/launchctl', 'list', LABEL], capture_output=True).returncode == 0
+    if present:
+        current_pid = read(ROOT / 'native-runner/runner.state.json')['pid']
+        package.run('/bin/launchctl', 'bootout', DOMAIN + '/' + LABEL)
+        wait_runner_exit(current_pid)
+    # Exact prior signed bundle, no database restoration or regenerated code.
+    processes = package.run('/bin/ps', '-axo', 'comm=').stdout.decode().splitlines()
+    if any(line.strip().startswith(str(APP) + '/') for line in processes): raise ValueError('App still in use')
+    retained = journal / 'failed.app'
+    if retained.exists(): raise ValueError('Recovery already attempted; inspect journal')
+    APP.rename(retained)
+    shutil.copytree(journal / 'previous.app', APP)
+    app_gate(APP, previous)
+    package.run('/bin/launchctl', 'bootstrap', DOMAIN, PLIST)
+    write(journal / 'restored.json', wait_runner_active(before, previous))
+
+
 def probe(manifest, journal, path):
     """Independent launchd job, not a child of an FDA-enabled developer terminal."""
     app_gate(APP, manifest)
@@ -314,7 +431,7 @@ def rollback(journal):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['install', 'upgrade', 'probe', 'prepare', 'activate', 'rollback'])
+    parser.add_argument('action', choices=['install', 'upgrade', 'live-upgrade', 'restore-live', 'probe', 'prepare', 'activate', 'rollback'])
     parser.add_argument('--manifest', type=Path)
     parser.add_argument('--journal', type=Path, required=True)
     parser.add_argument('--candidate', type=Path)
@@ -325,10 +442,12 @@ def main():
     args = parser.parse_args()
     if args.action == 'activate': activate(args.journal, args.access_receipt)
     elif args.action == 'rollback': rollback(args.journal)
+    elif args.action == 'restore-live': restore_live_upgrade(args.journal)
     else:
         manifest = read(args.manifest)
         if args.action == 'install': install(args.candidate, manifest, args.journal)
         elif args.action == 'upgrade': upgrade(args.candidate, manifest, read(args.previous_manifest), args.journal)
+        elif args.action == 'live-upgrade': live_upgrade(args.candidate, manifest, read(args.previous_manifest), args.journal, args.monitor_db, args.access_receipt)
         elif args.action == 'probe': probe(manifest, args.journal, args.path)
         elif args.action == 'prepare': prepare(manifest, args.journal, args.monitor_db)
     print(json.dumps({'ok': True, 'action': args.action}))

@@ -97,5 +97,18 @@ upgrade must retain the same certificate and pass the previous requirement; do n
 replace an active app using the first-install command. Stage and separately gate
 such an upgrade, preserving a signed prior app for rollback.
 
+For an already active stable app, `live-upgrade` validates the exact old/new
+signed bundles and a fresh independent access receipt from the installed old
+app. It pins the unchanged service configuration, takes fresh three-DB backups,
+and retains the exact signed previous bundle before stopping only the Runner.
+It refuses replacement while any old app process remains alive, then replaces
+the bundle, repeats the independent access probe without changing TCC, and
+starts the same launchd service. Existing Agent PIDs, native/HAPI identities,
+Hub and Monitor must remain unchanged. Every command needs private evidence.
+`restore-live --journal ...` restores that exact signed bundle and service,
+keeping all post-cut database writes; it never restores database backups.
+Failure before swap may leave the old service unloaded: inspect the journal
+and bootstrap the unchanged old service, rather than launching a second Runner.
+
 References: [Apple file permissions](https://developer.apple.com/forums/thread/678819),
 [Apple code signing requirements and self-signed identities](https://developer.apple.com/library/archive/documentation/Security/Conceptual/CodeSigningGuide/Procedures/Procedures.html).
