@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import {
     Dialog,
     DialogContent,
@@ -38,6 +38,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
     } = props
 
     const [error, setError] = useState<string | null>(null)
+    const confirming = useRef(false)
 
     // Clear error when dialog opens/closes
     useEffect(() => {
@@ -46,7 +47,13 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
         }
     }, [isOpen])
 
+    const close = () => {
+        if (!isPending && !confirming.current) onClose()
+    }
+
     const handleConfirm = async () => {
+        if (isPending || confirming.current) return
+        confirming.current = true
         setError(null)
         try {
             await onConfirm()
@@ -57,17 +64,19 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
                     ? err.message
                     : t('dialog.error.default')
             setError(message)
+        } finally {
+            confirming.current = false
         }
     }
 
     return (
-        <Dialog open={isOpen} onOpenChange={(open) => !open && onClose()}>
-            <DialogContent className="max-w-sm">
+        <Dialog open={isOpen} onOpenChange={(open) => !open && close()}>
+            <DialogContent className="z-[80] max-w-sm" overlayClassName="z-[70]" closeDisabled={isPending}>
                 <DialogHeader className={centerTitle ? 'pr-0' : undefined}>
                     <DialogTitle
                         className={centerTitle
                             ? 'min-h-6 px-10 text-center leading-6'
-                            : undefined}
+                            : 'break-words text-left'}
                     >
                         {title}
                     </DialogTitle>
@@ -77,7 +86,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
                 </DialogHeader>
 
                 {error ? (
-                    <div className="mt-3 rounded-md bg-red-50 p-3 text-sm text-red-600 dark:bg-red-900/20 dark:text-red-400">
+                    <div role="alert" className="mt-3 rounded-md bg-[var(--app-subtle-bg)] p-3 text-sm text-[var(--ui-danger)]">
                         {error}
                     </div>
                 ) : null}
@@ -86,7 +95,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
                     <Button
                         type="button"
                         variant="secondary"
-                        onClick={onClose}
+                        onClick={close}
                         disabled={isPending}
                     >
                         {t('button.cancel')}
