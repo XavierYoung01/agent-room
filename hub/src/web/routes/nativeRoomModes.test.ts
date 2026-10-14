@@ -20,10 +20,12 @@ for (const provider of ['claude','codex'] as const) for (const lostEnrollment of
             launchNativeRoomTask:async(input:Record<string,string>)=>{
                 events.push('launch')
                 const key=crypto.randomUUID(),sid=crypto.randomUUID(),fingerprint='a'.repeat(64)
-                db.prepare('INSERT INTO sessions VALUES (?,?,?,?)').run(sid,'test','runner',JSON.stringify({startedBy:'runner',machineId:'runner',[provider+'SessionId']:key,[provider+'StoreFingerprint']:fingerprint,capabilities:{concurrentClients:true},...(provider==='claude'?{claudeNativeIdentitySource:'sdk-session-start'}:{})}))
+                db.prepare('INSERT INTO sessions VALUES (?,?,?,?)').run(sid,'test','runner',JSON.stringify({startedBy:'runner',machineId:'runner',[provider+'SessionId']:key,[provider+'StoreFingerprint']:fingerprint,capabilities:{concurrentClients:true},nativeSessionRenameVersion:1,...(provider==='claude'?{claudeNativeIdentitySource:'sdk-session-start'}:{})}))
                 const {namespace,workspace,...identity}=input
                 return {state:'bound',receipt:{...identity,nativeSessionKey:key,providerStoreFingerprint:fingerprint,hapiSessionId:sid,runnerGeneration:'r1'}}
             },
+            getSession:(id:string)=>({metadata:JSON.parse((db.query('SELECT metadata FROM sessions WHERE id=?').get(id) as {metadata:string}).metadata)}),
+            renameNativeSession:async(_id:string,_nativeId:string,title:string)=>{events.push('title:'+title);return {nativeSessionId:_nativeId,title}},
             applySessionConfig:async(_id:string,config:{permissionMode:string})=>{events.push('mode:'+config.permissionMode)},
             enrollNativeRoomTask:async(input:{hapiSessionId:string;credentialId:string;binding:{runnerGeneration:string}})=>{
                 events.push('enroll');if(lostEnrollment)throw Error('lost enrollment response');return {...input,runnerGeneration:input.binding.runnerGeneration}
@@ -43,7 +45,7 @@ for (const provider of ['claude','codex'] as const) for (const lostEnrollment of
             const joined=rooms.listEvents('test',created.snapshot.room.id,0,10).events.find(event=>event.kind==='member_added')!
             expect(joined).toBeDefined()
             expect(broadcasts).toContainEqual({type:'room-event',namespace:'test',roomId:joined.roomId,eventId:joined.id,seq:joined.seq})
-            expect(events).toEqual(['launch','mode:'+(provider==='claude'?'bypassPermissions':'yolo'),'enroll'])
+            expect(events).toEqual(['launch','mode:'+(provider==='claude'?'bypassPermissions':'yolo'),'title:Private mode - Manager','enroll'])
             expect((await create()).status).toBe(200)
             expect(events.filter(value=>value.startsWith('mode:'))).toHaveLength(1)
             expect(events.filter(value=>value==='launch')).toHaveLength(1)

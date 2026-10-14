@@ -1,3 +1,4 @@
+import { registerNativeSessionRename } from '@/agent/nativeSessionRename';
 import { NATIVE_ROOM_PROTOCOL_VERSION, withNativeRoomInstructions } from '@/rooms/nativeInstructions'
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -192,6 +193,10 @@ export class SharedCodexRoot {
     async bind(threadId: string, response: Record<string, unknown>, subscribe: boolean): Promise<void> {
         if (this.threadId && this.threadId !== threadId) throw new Error('Cannot retarget a shared HAPI session');
         this.threadId = threadId;
+        registerNativeSessionRename(this.session, 'codex', async (nativeSessionId, title) => {
+            if (this.stopping || this.closed) throw new Error('Resume this Agent before renaming its session');
+            await this.client.request('thread/name/set', { threadId: nativeSessionId, name: title });
+        });
         this.queue = new SharedCodexQueue(this.client, threadId, join(this.host.directory, `${this.session.sessionId}.queue.json`),
             (ids, steered) => this.session.emitMessagesConsumed(ids, { steered }), ids => this.session.emitSteerIndeterminate(ids),
             (id, input) => this.session.syncNativeQueuedMessage(id, input === null ? null : inputText(input)),
@@ -280,7 +285,7 @@ export class SharedCodexRoot {
         }
         if (method === 'turn/completed') this.session.sendSessionEvent({ type: 'ready' });
         if (method === 'thread/name/updated' && (typeof p.threadName === 'string' || p.threadName === null)) {
-            const name = p.threadName ?? undefined; this.session.updateMetadata(metadata => ({ ...metadata, name }));
+            const name = p.threadName ?? undefined; this.session.updateMetadata(metadata => ({ ...metadata, name, nativeSessionTitle: name }));
         }
         if (method === 'thread/archived') { await this.host.end(this, false); return; }
         if (method === 'thread/queue/changed') await this.queue.reconcile();

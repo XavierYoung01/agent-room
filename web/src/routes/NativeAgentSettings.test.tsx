@@ -36,22 +36,22 @@ describe('native state and settings',()=>{
     it('keeps standing Agent thresholds visible and locks edits while busy',()=>{
         mount({...member,kind:'worker'},true)
         expect((screen.getByRole('slider',{name:'Compaction threshold'}) as HTMLInputElement).disabled).toBe(true)
-        expect(screen.queryByRole('switch',{name:'Task delegation'})).toBeNull()
+        expect(screen.queryByRole('switch',{name:'Agent delegation'})).toBeNull()
     })
     it('preserves delegation budgets while toggling only permission',()=>{
-        const c=mount();fireEvent.click(screen.getByRole('switch',{name:'Task delegation'}))
+        const c=mount();fireEvent.click(screen.getByRole('switch',{name:'Agent delegation'}))
         expect(c.onDelegation).toHaveBeenCalledWith({...delegation.policy,managerMayCreateTaskAgents:true})
     })
     it('restricts future delegated tasks to the selected provider without changing budgets',()=>{
         const c=mount()
-        fireEvent.click(screen.getByRole('combobox',{name:'Task Agent provider'}))
+        fireEvent.click(screen.getByRole('combobox',{name:'Delegated Agent provider'}))
         fireEvent.click(screen.getByRole('option',{name:'Codex'}))
         expect(c.onDelegation).toHaveBeenCalledWith({...delegation.policy,allowedProviders:['codex']})
-        expect(screen.getByRole('combobox',{name:'Task Agent provider'}).className).toContain('ui-field')
+        expect(screen.getByRole('combobox',{name:'Delegated Agent provider'}).className).toContain('ui-field')
     })
     it('does not offer a Manager delegation provider on a worker',()=>{
         mount({...member,kind:'worker'})
-        expect(screen.queryByRole('combobox',{name:'Task Agent provider'})).toBeNull()
+        expect(screen.queryByRole('combobox',{name:'Delegated Agent provider'})).toBeNull()
     })
 
     it('uses measured context, right aligned actions and validated threshold',()=>{
@@ -66,7 +66,7 @@ describe('native state and settings',()=>{
     it('does not estimate missing context and disables mutations while busy',()=>{
         mount({...member,session:{...member.session!,metadata:{...member.session!.metadata!,claudeSessionId:'different',nativeRoomContext:member.session!.metadata!.nativeRoomContext}}},true)
         expect(screen.queryByRole('progressbar')).toBeNull();expect(screen.getByText('Not reported')).toBeTruthy()
-        expect((screen.getByRole('switch',{name:'Task delegation'}) as HTMLInputElement).disabled).toBe(true)
+        expect((screen.getByRole('switch',{name:'Agent delegation'}) as HTMLInputElement).disabled).toBe(true)
     })
     it('never offers Codex raw modes to Claude or Claude modes to Codex',()=>{
         const claude=roomPermissionOptions('claude',member.session),codex=roomPermissionOptions('codex',{...member.session!,metadata:{capabilities:{concurrentClients:true}}} as never)
@@ -83,3 +83,13 @@ it('Task archival does not claim the native session was stopped',()=>{
     expect(nativeMemberStatus({...task,session:{...task.session,thinking:false}})).toBe('Archived · Online')
     expect(nativeMemberStatus({...task,state:'offline'})).toBe('Archived · Stopped')
 })
+
+it('saves an explicit native session title with the unified field and locks legacy wrappers',()=>{
+    const onSessionRename=vi.fn(),m={...member,session:{...member.session!,metadata:{...member.session!.metadata,nativeSessionRenameVersion:1,nativeSessionTitle:'Room - Manager'}}} as NativeRoomMember;
+    const callbacks={onConfig:vi.fn(),onContext:vi.fn(),onDelegation:vi.fn(),onRelease:vi.fn(),onStop:vi.fn()};
+    render(<NativeAgentSettings member={m} busy={false} workspace="/private" delegation={delegation} {...callbacks} onSessionRename={onSessionRename}/>);
+    const field=screen.getByRole('textbox',{name:'Session name'});expect((field as HTMLInputElement).value).toBe('Room - Manager');expect(field.className).toContain('ui-field');
+    fireEvent.change(field,{target:{value:'Custom title'}});fireEvent.click(field.parentElement!.querySelector('button')!);expect(onSessionRename).toHaveBeenCalledWith('Custom title');
+    cleanup();render(<NativeAgentSettings member={member} busy={false} workspace="/private" delegation={delegation} {...callbacks} onSessionRename={onSessionRename}/>);
+    expect((screen.getByRole('textbox',{name:'Session name'}) as HTMLInputElement).disabled).toBe(true);expect(screen.getByText('Resume this Agent to rename its session.')).toBeDefined();
+});

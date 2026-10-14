@@ -3,6 +3,13 @@ import { I18nContext } from './i18n-context'
 
 // UI-only catalog. Never translate persisted messages, provider payloads or state keys.
 const zhRoomUI: Record<string, string> = {
+    "Agent delegation": "Agent 委派",
+    "Delegated Agent provider": "子 Agent 提供方",
+    "Session name": "会话名称", "Resume this Agent to rename its session.": "恢复此 Agent 后可修改会话名称。",
+    "Standing Agent": "常驻 Agent",
+    "Saved file": "历史文件快照",
+    "Original path": "原文件位置",
+    "File details unavailable.": "无法读取文件信息。",
     "Confirm": "确定",
     "Messages and automation pause. Agents keep running. You can restore this Room.": "消息和自动化将暂停，Agent继续运行。房间可恢复。",
     "Conversation": "会话",

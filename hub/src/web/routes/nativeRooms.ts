@@ -163,6 +163,25 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
         if(!listing.success)throw new RoomConflictError(listing.error||'Cannot browse Room workspace')
         return c.json({path:current,directories:(listing.entries??[]).filter(entry=>entry.type==='directory').map(entry=>entry.name)})
     })
+    app.post('/rooms/:id/native/agents/:memberId/session-name', body, async c => {
+        const input = z.object({ expectedControlEpoch: z.number().int().nonnegative(),
+            title: z.string().trim().min(1).max(512).refine(value => !/[\r\n\x00-\x1f]/.test(value)) }).strict().parse(await c.req.json());
+        const namespace = c.get('namespace'), roomId = c.req.param('id'), memberId = c.req.param('memberId'), userId = c.get('userId');
+        const target = store.rooms.nativeOwnerSession(namespace, roomId, userId, memberId, input.expectedControlEpoch);
+        const engine = getEngine(), r = target.reservation;
+        const session = engine?.getSessionByNamespace(r.hapiSessionId!, namespace);
+        if (!engine || !session?.active) throw new RoomConflictError('Connect or resume this Agent before renaming its session');
+        if (session.metadata?.nativeSessionRenameVersion !== 1)
+            throw new RoomConflictError('Resume this same Agent to enable native session naming');
+        await engine.inspectNativeRoomEnrollment({ binding: { namespace, roomId, commandId: r.commandId,
+            memberId, launchNonce: r.launchNonce, provider: r.provider, workspace: r.workspace,
+            machineId: r.machineId!, runnerGeneration: r.runnerGeneration!, ...(r.resume ? {resume:r.resume} : {}) },
+            hapiSessionId:r.hapiSessionId!,nativeSessionKey:r.nativeSessionKey!,providerStoreFingerprint:r.providerStoreFingerprint!,credentialId:target.credentialId });
+        store.rooms.nativeOwnerSession(namespace, roomId, userId, memberId, input.expectedControlEpoch);
+        const result = await engine.renameNativeSession(r.hapiSessionId!, r.nativeSessionKey!, input.title);
+        store.rooms.nativeOwnerSession(namespace, roomId, userId, memberId, input.expectedControlEpoch);
+        return c.json(result);
+    });
     app.post('/rooms/:id/native/agents/:memberId/config',body,async c=> {
         const input=z.object({expectedControlEpoch:z.number().int().nonnegative(),
             permissionMode:z.enum(['default','acceptEdits','auto','bypassPermissions','plan','read-only','safe-yolo','yolo']).optional(),

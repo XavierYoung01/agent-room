@@ -30,7 +30,7 @@ export class HapiRoomDeliveryAdapter implements RoomDeliveryAdapter {
         if (envelope.notice && session.metadata?.nativeRoomNoticeProtocolVersion !== 1)
             return { status: 'deferred', reason: 'Notice waits for a notice-capable session; legacy input must not wake the Agent', retryAfterMs: 60_000 }
         const nativeImageReferences = envelope.images.length ? '\nRoom images: ' + envelope.images.map(image => JSON.stringify({
-            ...(session.metadata?.nativeRoomProtocolVersion === 2 ? {} : {roomId:delivery.roomId}), imageId:image.id, sha256:image.sha256
+            ...((session.metadata?.nativeRoomProtocolVersion === 2 || session.metadata?.nativeRoomProtocolVersion === 3) ? {} : {roomId:delivery.roomId}), imageId:image.id, sha256:image.sha256
         })).join(' ') : ''
         const inspection = this.store.nativeDeliveryInspection(delivery)
         if (!inspection && this.store.nativeDeliveryRequiresInspection(delivery))

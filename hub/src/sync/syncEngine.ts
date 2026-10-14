@@ -1965,6 +1965,10 @@ export class SyncEngine {
         await this.rpcGateway.switchSession(sessionId, to)
     }
 
+    async renameNativeSession(sessionId: string, nativeSessionId: string, title: string) {
+        return this.rpcGateway.renameNativeSession(sessionId, nativeSessionId, title);
+    }
+
     async renameSession(sessionId: string, name: string): Promise<void> {
         await this.sessionCache.renameSession(sessionId, name)
     }

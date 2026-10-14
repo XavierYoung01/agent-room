@@ -1,8 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
-import { readFile } from 'node:fs/promises'
-import { basename, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { configuration } from '@/configuration'
@@ -11,25 +9,23 @@ import { RoomMcpOperations } from './mcpOperations'
 type ToolResult = { content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>; isError?: boolean }
 
 /** Keep the Codex stdio allowlist aligned with the registered HTTP tools. */
-export const NATIVE_ROOM_MCP_TOOL_NAMES = ['room_message', 'room_forward', 'room_task_close', 'room_task', 'room_task_agent',
-    'room_operations', 'room_read', 'room_image', 'room_members', 'room_status', 'room_post', 'room_answer_question', 'room_complete', 'room_artifact'] as const
+export const NATIVE_ROOM_MCP_TOOL_NAMES = ['room_message', 'room_forward', 'room_agent', 'room_create_agent',
+    'room_operations', 'room_read', 'room_image', 'room_members', 'room_status', 'room_post', 'room_answer_question'] as const
 
 export const ROOM_TOOL_SCHEMAS = {
     room_operations: z.object({}),
-    room_task: z.object({commandId:z.string().uuid().optional(),retry:z.string().optional(),objective:z.string().min(1),specPath:z.string().min(1),acceptance:z.string().min(1)}),
-    room_task_close: z.object({commandId:z.string().uuid().optional(),retry:z.string().optional(),assignmentId:z.string().uuid(),outcome:z.string().min(1)}),
-    room_task_agent: z.object({commandId:z.string().uuid().optional(),retry:z.string().optional(),assignmentId:z.string().uuid(),provider:z.enum(['codex','claude']),workspace:z.string().min(1),objective:z.string().min(1),expectedOutput:z.string().min(1),maxTokens:z.number().int().positive()}),
+    room_agent: z.object({commandId:z.string().uuid().optional(),retry:z.string().optional(),agent:z.string().min(1),action:z.literal('archive'),expectedControlEpoch:z.number().int().nonnegative().optional()}),
+    room_create_agent: z.object({commandId:z.string().uuid().optional(),retry:z.string().optional(),provider:z.enum(['codex','claude']),workspace:z.string().min(1),displayName:z.string().min(1).max(80).optional(),objective:z.string().min(1).optional(),maxTokens:z.number().int().positive().optional()}),
     room_message: z.object({eventId:z.union([z.string().uuid(),z.number().int().positive()])}),
-    room_forward: z.object({commandId:z.string().uuid().optional(),retry:z.string().optional(),eventId:z.union([z.string().uuid(),z.number().int().positive()]).optional(),eventIds:z.array(z.union([z.string().uuid(),z.number().int().positive()])).min(1).max(20).optional(),reason:z.string().min(1),to:z.union([z.string().min(1),z.array(z.string().min(1)).min(1).max(32)]).optional(),recipientIds:z.array(z.string().uuid()).min(1).optional(),intent:z.enum(['action','notice']),assignmentId:z.string().uuid().optional()}),
+    room_forward: z.object({commandId:z.string().uuid().optional(),retry:z.string().optional(),eventId:z.union([z.string().uuid(),z.number().int().positive()]).optional(),eventIds:z.array(z.union([z.string().uuid(),z.number().int().positive()])).min(1).max(20).optional(),reason:z.string().min(1),to:z.union([z.string().min(1),z.array(z.string().min(1)).min(1).max(32)]).optional(),recipientIds:z.array(z.string().uuid()).min(1).optional(),intent:z.enum(['action','notice'])}),
     room_read: z.object({ afterSeq: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(200).default(100) }),
     room_image: z.object({ roomId: z.string().uuid().optional(), imageId: z.string().uuid() }),
     room_members: z.object({}),
     room_status: z.object({}),
     room_post: z.object({ text: z.string().min(1), to: z.union([z.string().min(1),z.array(z.string().min(1)).min(1).max(32)]).optional(), replyTo: z.number().int().positive().optional(), retry:z.string().optional(),
-            commandId:z.string().uuid().optional(),recipientIds:z.array(z.string().uuid()).optional(),assignmentId:z.string().uuid().optional(),externalEventId:z.string().uuid().optional(),replyToEventId:z.string().uuid().nullable().optional() }),
+            commandId:z.string().uuid().optional(),recipientIds:z.array(z.string().uuid()).optional(),externalEventId:z.string().uuid().optional(),replyToEventId:z.string().uuid().nullable().optional() }),
     room_answer_question: z.object({ commandId: z.string().uuid().optional(), retry: z.string().optional(), requestId: z.string().uuid(), answer: z.string().min(1) }),
-    room_complete: z.object({ commandId: z.string().uuid().optional(), retry: z.string().optional(), assignmentId: z.string().uuid(), status: z.enum(['completed', 'blocked', 'partial']), outcome: z.string().min(1), artifactIds: z.array(z.string().uuid()).default([]), nextOwnerId: z.string().uuid().nullable().optional() }),
-    room_artifact: z.object({ commandId: z.string().uuid().optional(), retry: z.string().optional(), path: z.string().min(1), displayPath: z.string().min(1).optional(), mimeType: z.string().min(1).default('application/octet-stream'), assignmentId: z.string().uuid().nullable().optional() }),
+
 } as const
 
 export async function fetchRoomImageMcp(baseUrl: string, credential: string, args: { roomId?: string; imageId: string },
@@ -111,18 +107,14 @@ export function registerRoomMcpTools(server: McpServer, baseUrl: string,
         title: 'Inspect Room operations', description: 'Inspect recent operation retry handles. A pending result is uncertain; never repeat it as a new call. Retry explicitly with the same arguments and retry handle.',
         annotations: {readOnlyHint:true}, inputSchema: ROOM_TOOL_SCHEMAS.room_operations as any
     }, async () => { try { if(!credentialProvider())throw Error('Room session is not enrolled');return {content:[{type:'text' as const,text:JSON.stringify(journal.list())}]} } catch(error) { return {content:[{type:'text' as const,text:String(error)}],isError:true} } })
-    server.registerTool<any, any>('room_task', {
-        title: 'Define a task', description: 'Native Manager only. Define scope and reference the task spec containing constraints and acceptance criteria. Task workers remain alive until Manager closes the task.',
-        inputSchema: ROOM_TOOL_SCHEMAS.room_task as any
-    }, (args:Record<string,unknown>)=>request('/api/room-tools/task',{method:'POST',body:JSON.stringify(args)}))
-    server.registerTool<any, any>('room_task_close', {
-        title:'Close a task',description:'Native Manager only. Record the accepted outcome, fence new child launches, and archive task members without stopping or deleting their conversations. Sending or unsettled stops block closure. The owner can restore or chat with archived Agents. Preserve work logs in git before removing task documents; this tool does not delete files.',
-        inputSchema:ROOM_TOOL_SCHEMAS.room_task_close as any
-    },(args:Record<string,unknown>)=>request('/api/room-tools/task-close',{method:'POST',body:JSON.stringify(args)}))
-    server.registerTool<any, any>('room_task_agent', {
-        title: 'Create a task worker', description: 'Native Manager only, within owner delegation and budget. Use the provider allowed by taskDelegation.policy.allowedProviders from room_members or room_read; the owner selection overrides your preference. Creates a separate task session, never a permanent Agent. Launch/enrollment sends NO task prompt; objective is registration metadata. Inspect taskInput for startupTaskInput and any existing Room handoff. Send exactly one room_post with assignmentId and the worker handle, or room_forward an existing complete specification with assignmentId. Never speculate about a startup prompt or send a duplicate after an uncertain result. After uncertainty use room_operations and the SAME retry handle and arguments; never create another task as a retry.',
-        inputSchema: ROOM_TOOL_SCHEMAS.room_task_agent as any
-    }, (args:Record<string,unknown>)=>request('/api/room-tools/task-agent',{method:'POST',body:JSON.stringify(args)}))
+    server.registerTool<any, any>('room_agent', {
+        title: 'Manage an Agent', description: "Manager only. After visibly accepting the work in a Room message, archive the delegated Agent by its stable handle. Pauses Room participation without stopping or deleting the conversation. Sending or unsettled stops block archive; permanent Agents and Manager cannot be archived. Only the owner can restore. No task registration or completion call is needed.",
+        inputSchema: ROOM_TOOL_SCHEMAS.room_agent as any
+    }, (args:Record<string,unknown>)=>request('/api/room-tools/agent',{method:'POST',body:JSON.stringify(args)}))
+    server.registerTool<any, any>('room_create_agent', {
+        title: 'Create an Agent', description: 'Native Manager only, within owner delegation and budget. Use the provider allowed by taskDelegation.policy.allowedProviders from room_members or room_read; the owner selection overrides your preference. Creates an independent native session; standing Agents are owner-created. No task registry or assignment ID is needed. Launch/enrollment sends NO task prompt; objective is optional metadata. Inspect handoff, then send exactly one room_post to the returned worker handle with its goal and any relevant real document paths, or room_forward an existing specification. Never speculate about a startup prompt or send a duplicate after an uncertain result. After uncertainty use room_operations and the SAME retry handle and arguments; never create another task as a retry.',
+        inputSchema: ROOM_TOOL_SCHEMAS.room_create_agent as any
+    }, (args:Record<string,unknown>)=>request('/api/room-tools/create-agent',{method:'POST',body:JSON.stringify(args)}))
     server.registerTool<any, any>('room_message', {
         title:'Read a referenced message',description:'Read a message by its Room number (eventId: 36), including a forwarded reference. Fetching the exact original is required before claiming to have read it.',annotations:{readOnlyHint:true},inputSchema:ROOM_TOOL_SCHEMAS.room_message as any
     },(args:{eventId:string|number})=>request('/api/room-tools/message/'+encodeURIComponent(String(args.eventId))))
@@ -158,27 +150,6 @@ export function registerRoomMcpTools(server: McpServer, baseUrl: string,
         title: 'Answer a Claude room question', description: 'Post one visible, attributed Manager answer to the exact pending Claude requestId. Only use for a safe, reversible listed choice; never confirm permissions, payment, deletion, or irreversible actions.',
         inputSchema: ROOM_TOOL_SCHEMAS.room_answer_question as any
     }, (args: Record<string, unknown>) => request('/api/room-tools/answer-question', { method: 'POST', body: JSON.stringify(args) }))
-    server.registerTool<any, any>('room_complete', {
-        title: 'Complete room assignment', description: 'Report the task result, verification and actual blockers concisely. Refer to worklog/artifacts instead of repeating the Room message. Turn identity is system-managed; do not supply or search for IDs. A report awaits Manager acceptance and is not task closure.',
-        inputSchema: ROOM_TOOL_SCHEMAS.room_complete as any
-    }, (args: Record<string, unknown>) => request('/api/room-tools/complete', { method: 'POST', body: JSON.stringify(args) }))
-    server.registerTool<any, any>('room_artifact', {
-        title: 'Submit room artifact', description: 'Snapshot a file from the shared room directory and attach it to an assignment.',
-        inputSchema: ROOM_TOOL_SCHEMAS.room_artifact as any
-    }, async (rawArgs: any): Promise<ToolResult> => {
-        const args = rawArgs as { commandId: string; path: string; displayPath?: string; mimeType: string; assignmentId?: string | null }
-        try {
-            const path = resolve(args.path)
-            const content = await readFile(path)
-            return request('/api/room-tools/artifacts', { method: 'POST', body: JSON.stringify({
-                commandId: args.commandId, retry:rawArgs.retry, assignmentId: args.assignmentId ?? null,
-                displayPath: args.displayPath ?? basename(path), originalPath: path,
-                mimeType: args.mimeType, contentBase64: content.toString('base64')
-            }) })
-        } catch (error) {
-            return { content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }], isError: true }
-        }
-    })
     return NATIVE_ROOM_MCP_TOOL_NAMES.filter(name => allowRoomImage || name !== 'room_image')
 }
 

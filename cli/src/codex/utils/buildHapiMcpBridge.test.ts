@@ -14,7 +14,7 @@ vi.mock('@/claude/utils/startHappyServer', () => ({
         harness.startOptions = options
         return {
             url: 'http://127.0.0.1:43006/',
-            toolNames: harness.roomTools ? ['room_read','room_post','room_task_agent','room_complete','room_artifact','display_media','external_write'] : options.skillLookup
+            toolNames: harness.roomTools ? ['room_read','room_post','room_create_agent','room_agent','display_media','external_write'] : options.skillLookup
                 ? ['change_title', 'display_image', 'display_video', 'display_media', 'skill_lookup']
                 : ['change_title', 'display_image', 'display_video', 'display_media'],
             stop: vi.fn()
@@ -100,7 +100,7 @@ describe('buildHapiMcpBridge skill lookup config', () => {
     it('explicitly approves Room communication without granting third-party tools', async () => {
         harness.roomTools = true
         const bridge = await buildHapiMcpBridge(createClient())
-        for (const name of ['room_read','room_post','room_task_agent','room_complete','room_artifact'])
+        for (const name of ['room_read','room_post','room_create_agent','room_agent'])
             expect(bridge.mcpServers.hapi.tools?.[name]).toEqual({approval_mode:'approve'})
         expect(bridge.mcpServers.hapi.tools?.external_write).toBeUndefined()
         expect(bridge.mcpServers.hapi.tools?.display_media).toEqual({approval_mode:'prompt'})

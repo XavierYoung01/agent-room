@@ -46,7 +46,7 @@ import { roomMentionHandles, requireKnownMentionHandles, requireVisibleRecipient
 import { RoomAuthorizationError, RoomConflictError, RoomNotFoundError, RoomValidationError } from './errors'
 import { removeRoomImageFile } from './roomImages'
 import { ROOM_PURGE_TABLE_SQL, ROOM_PURGE_INDEX_SQL, RoomPurgeStore } from './roomPurge'
-import { NATIVE_LIFECYCLE_SCHEMA_SQL, NATIVE_LIFECYCLE_ARCHIVE_SQL, RoomNativeLifecycleStore, inspectNativeLifecycleSchema,
+import { NATIVE_LIFECYCLE_SCHEMA_SQL, NATIVE_LIFECYCLE_ARCHIVE_SQL, NATIVE_DOCUMENT_WORKFLOW_SQL, RoomNativeLifecycleStore, inspectNativeLifecycleSchema,
     type RoomNativeTaskReservation } from './nativeLifecycle'
 import { buildRoomReplyCommand } from './onboarding'
 import type { RoomNativeEnrollmentInspectionRequest } from '@hapi/protocol/roomAgentPolicy'
@@ -638,6 +638,14 @@ export class RoomStore {
             this.db.exec(MESSAGE_READS_SQL)
             this.db.exec('UPDATE room_schema_meta SET version=14 WHERE singleton=1')
         })()
+        const v14 = this.db.prepare('SELECT version FROM room_schema_meta WHERE singleton=1').get() as { version: number }
+        if (v14?.version === 14) this.db.transaction(() => {
+            if (inspectNativeLifecycleSchema(this.db, 12) !== 'exact')
+                throw new Error('Native lifecycle schema differs before document workflow migration')
+            this.db.exec(NATIVE_DOCUMENT_WORKFLOW_SQL)
+            this.db.exec('UPDATE room_schema_meta SET version=15 WHERE singleton=1')
+        })()
+        if (inspectNativeLifecycleSchema(this.db, 15) !== 'exact') throw new Error('Native lifecycle schema differs from v15')
         const readersSchema = this.db.prepare("SELECT sql FROM sqlite_master WHERE name='room_message_readers' AND type='table'").get() as { sql: string } | undefined
         if (!readersSchema || normalizedSchemaSql(readersSchema.sql) !== normalizedSchemaSql(MESSAGE_READS_SQL))
             throw new Error('Room message readers schema differs from v14')
@@ -650,7 +658,7 @@ export class RoomStore {
         if (!purgeSchema || !purgeIndex || normalizedSchemaSql(purgeSchema.sql) !== normalizedSchemaSql(ROOM_PURGE_TABLE_SQL) ||
             normalizedSchemaSql(purgeIndex.sql) !== normalizedSchemaSql(ROOM_PURGE_INDEX_SQL))
             throw new Error('Room purge schema differs from the reviewed v13 schema')
-        if (inspectNativeLifecycleSchema(this.db) !== 'exact') throw new Error('Native Room lifecycle schema is missing')
+        if (inspectNativeLifecycleSchema(this.db, 15) !== 'exact') throw new Error('Native Room lifecycle schema is missing')
         if (!hasColumn('room_members', 'execution_backend'))
             throw new Error('Native Room execution backend column is missing')
         const machineIndex = this.db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_room_members_active_machine'")
@@ -1747,7 +1755,7 @@ export class RoomStore {
             { id: reservation.managerMemberId, kind: 'manager', displayName: manager.display_name },
             'member_added', { memberId: reservation.memberId, displayName, origin: 'owned',
                 executionBackend: 'native-hapi', lifecycle: reservation.lifecycle, state: 'enrollment-needed' },
-            [], { assignmentId: reservation.assignmentId })
+            [], { assignmentId: reservation.assignmentId ?? undefined })
         this.db.prepare('INSERT INTO room_member_read_state(member_id,room_id,read_seq) VALUES (?,?,?) ON CONFLICT(member_id) DO NOTHING')
             .run(reservation.memberId, reservation.roomId, event.seq)
         this.db.prepare('UPDATE room_rooms SET roster_version=roster_version+1 WHERE id=?')
@@ -3446,6 +3454,20 @@ export class RoomStore {
         })()
     }
 
+    archiveTaskAgentForManager(credential: string, input: { commandId: string; agent: string; expectedControlEpoch?: number }) {
+        return this.db.transaction(() => {
+            const context = this.nativeManagerContext(credential)
+            const snapshot = this.getSnapshot(context.namespace, context.roomId)
+            const target = snapshot.members.find(member => roomMemberHandle(member) === input.agent.replace(/^@/, ''))
+            if (!target) throw new RoomNotFoundError('Agent handle not found in this Room')
+            const result = this.native.archiveTaskAgent(context.namespace, context.roomId, snapshot.room.ownerUserId,
+                target.id, input.commandId, input.expectedControlEpoch ?? target.controlEpoch)
+            const row = this.db.prepare('SELECT * FROM room_events WHERE room_id=? AND command_id=?')
+                .get(context.roomId, input.commandId) as EventRow
+            return { ...result, namespace: context.namespace, event: mapEvent(row), inserted: result.archived }
+        })()
+    }
+
     taskHandoffStatus(credential: string, commandId: string) {
         const context = this.nativeManagerContext(credential)
         const reservation = this.native.getReservation(context.namespace, context.roomId, commandId)
@@ -3456,7 +3478,7 @@ export class RoomStore {
             JOIN room_events e ON e.id=d.event_id WHERE d.room_id=? AND d.member_id=? AND (e.assignment_id=? OR e.assignment_id IS NULL)
             ORDER BY e.seq DESC,d.created_at DESC,d.id DESC LIMIT 1`)
             .get(context.roomId,reservation.memberId,reservation.assignmentId) as {eventId:string;seq:number;deliveryState:string;controlEpoch:number;sessionId:string} | null
-        return { startupTaskInput: 'not-sent' as const, assignmentId: reservation.assignmentId,
+        return { startupTaskInput: 'not-sent' as const,
             memberId: reservation.memberId, handle: member ? roomMemberHandle(member) : null,
             roomHandoff: delivery ? {...delivery, currentBinding:delivery.controlEpoch === member?.controlEpoch && delivery.sessionId === member?.sessionId} : null,
             nextAction: delivery ? 'inspect_existing_handoff' : reservation.state === 'active' ? 'send_handoff' : 'inspect_enrollment' }
@@ -4132,7 +4154,7 @@ export class RoomStore {
         const session = recipient?.session_id && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'").get()
             ? this.db.prepare('SELECT metadata FROM sessions WHERE id=? AND namespace=?').get(recipient.session_id,row.namespace) as {metadata:string|null} | undefined : undefined
         const protocol = session?.metadata ? parseJson<Record<string,unknown>>(session.metadata).nativeRoomProtocolVersion : null
-        if (recipient?.execution_backend === 'native-hapi' && protocol === 2) {
+        if (recipient?.execution_backend === 'native-hapi' && (protocol === 2 || protocol === 3)) {
             const assignment = row.assignment_id ? ` · Task ${row.assignment_id}` : ''
             const cause = row.cause_event_id ? this.db.prepare('SELECT seq FROM room_events WHERE room_id=? AND id=?').get(row.room_id,row.cause_event_id) as {seq:number}|undefined : undefined
             const reference = cause ? ` · Reply to #${cause.seq}` : ''
@@ -4142,9 +4164,7 @@ export class RoomStore {
             return {delivery:mapDelivery(row),namespace:row.namespace,notice,images,assignmentId:row.assignment_id,rosterVersion:row.roster_version,
                 text:`Room #${row.event_seq} · ${row.actor_display_name}${assignment}${reference}\n\n${body}`}
         }
-        const contract = row.assignment_id
-            ? `\n\nRoom assignment: ${row.assignment_id}. Report the result once to the Manager. Then call room_complete with this assignment ID, status, a short outcome referencing that report, and artifacts. Turn identity is system-managed; do not supply or look for it. Keep the final response to a brief confirmation, not a copy of the report.`
-            : ''
+        const contract = ''
         const roster = row.roster_version !== row.delivered_roster_version
             ? `\nCurrent members (roster v${row.roster_version}): ${this.getSnapshot(row.namespace, row.room_id).members.map(member => `@${roomMemberHandle(member)} (${member.kind}, ${member.archivedAt?'archived':member.state})`).join(', ')}. Validate handles before addressing anyone; address the human owner as @owner.`
             : ''

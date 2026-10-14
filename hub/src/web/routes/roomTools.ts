@@ -4,14 +4,11 @@ import { RoomTaskAgentRequestSchema } from '@hapi/protocol/roomAgentPolicy'
 import { launchReservedNativeTaskThroughRpc, enrollReservedNativeTaskThroughRpc } from '../../rooms/nativeTaskLaunch'
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { RoomArtifactSubmitSchema, RoomCompletionRequestSchema, RoomEventPageQuerySchema, RoomReminderEventSchema, RoomWorkerPostSchema, type RoomAgentInventoryItem } from '@hapi/protocol/rooms'
+import { RoomEventPageQuerySchema, RoomReminderEventSchema, RoomWorkerPostSchema, type RoomAgentInventoryItem } from '@hapi/protocol/rooms'
 import type { Store } from '../../store'
 import { RoomAuthorizationError, RoomConflictError, RoomNotFoundError, RoomValidationError } from '../../store'
 import type { SSEManager } from '../../sse/sseManager'
 import type { WebAppEnv } from '../middleware/auth'
-import { createHash } from 'node:crypto'
-import { chmod, mkdir, rename, writeFile } from 'node:fs/promises'
-import { isAbsolute, join } from 'node:path'
 import { requireVisibleRecipientMentions, roomMentionedMembers } from '../../rooms/mentions'
 import { roomMemberStatuses, nativeRoomMemberStatuses } from '../../rooms/status'
 import type { CodexNativeRoomChannel } from '../../rooms/codexNative'
@@ -25,14 +22,14 @@ function token(header: string | undefined): string | null {
 
 export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManager | null, artifactRoot: string, wakeManager?: (namespace: string, roomId: string) => void, wakeDeliveries?: () => void, getInventory: () => Promise<RoomAgentInventoryItem[]> = async () => [], codexNative?: CodexNativeRoomChannel | null, getEngine?: () => SyncEngine | null): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
-    app.use('/room-tools/task*',async(c,next)=>{
+    for (const path of ['/room-tools/task','/room-tools/task-close','/room-tools/task-agent','/room-tools/create-agent','/room-tools/agent']) app.use(path,async(c,next)=>{
         if(process.env.AGENT_ROOM_NATIVE_FALLBACK==='1')return c.json({error:'Native delegation and lifecycle are paused in data-preserving fallback mode'},503)
         return next()
     })
     const run = async <T>(c: Parameters<Parameters<Hono<WebAppEnv>['onError']>[0]>[1], fn: (credential: string) => T | Promise<T>): Promise<Response> => {
         const credential = token(c.req.header('authorization'))
         if (!credential) return c.json({ error: 'Missing room worker credential' }, 401)
-        try { return c.json(await fn(credential)) }
+        try { const result = await fn(credential); return result instanceof Response ? result : c.json(result) }
         catch (error) {
             if (error instanceof RoomAuthorizationError) return c.json({ error: error.message }, 401)
             if (error instanceof RoomNotFoundError) return c.json({ error: error.message }, 404)
@@ -47,20 +44,19 @@ export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManag
         if (wake) wakeManager?.(result.namespace, result.event.roomId)
         return result
     }
-    app.post('/room-tools/task', async c => {
-        const input=z.object({commandId:z.string().uuid(),objective:z.string().min(1).max(20000),
-            specPath:z.string().min(1).max(4096),acceptance:z.string().min(1).max(4000)}).strict().safeParse(await c.req.json().catch(()=>null))
-        if (!input.success) return c.json({error:'Invalid task specification'},422)
-        return run(c,credential=>broadcast(store.rooms.createNativeAssignment(credential,input.data)))
+    for (const path of ['task', 'task-close', 'complete', 'artifacts']) app.post('/room-tools/' + path, c =>
+        run(c, credential => {
+            store.rooms.readForWorker(credential, Number.MAX_SAFE_INTEGER, 1)
+            return c.json({ error: 'This task workflow is retired. Use project documents and a visible room_post with file paths; use room_create_agent to create and room_agent to archive a task Agent.' }, 410)
+        }))
+    app.post('/room-tools/agent', async c => {
+        if(process.env.AGENT_ROOM_NATIVE_FALLBACK==='1')return c.json({error:'Agent lifecycle is paused in data-preserving fallback mode'},503)
+        const input = z.object({ commandId:z.string().uuid(),agent:z.string().min(1).max(120),action:z.literal('archive'),
+            expectedControlEpoch:z.number().int().nonnegative().optional() }).strict().safeParse(await c.req.json().catch(()=>null))
+        if (!input.success) return c.json({error:'Invalid Agent action'},422)
+        return run(c, credential => broadcast(store.rooms.archiveTaskAgentForManager(credential,input.data)))
     })
-    app.post('/room-tools/task-close', async c => {
-        const input=z.object({commandId:z.string().uuid(),assignmentId:z.string().uuid(),outcome:z.string().min(1).max(10000)}).strict().safeParse(await c.req.json().catch(()=>null))
-        if(!input.success)return c.json({error:'Invalid task close'},422)
-        return run(c,async credential=> {
-            return store.rooms.finishNativeTaskClose(credential,input.data)
-        })
-    })
-    app.post('/room-tools/task-agent', async c => {
+    app.post('/room-tools/:creating{task-agent|create-agent}', async c => {
         const input=RoomTaskAgentRequestSchema.safeParse(await c.req.json().catch(()=>null))
         if (!input.success) return c.json({error:'Invalid task-agent request'},422)
         return run(c,async credential=> {
@@ -70,10 +66,11 @@ export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManag
             const resource=limits.some(s=>s.phase==='limited'||s.phase==='recheck_due')?'limited':
                 limits.some(s=>s.phase==='recovered')?'available':'unknown'
             const created=store.rooms.native.reserveTaskAgent(context.namespace,context.roomId,context.credentialId,input.data,resource)
-            if (!created.inserted) return {reservation:created.reservation,inserted:false,taskInput:store.rooms.taskHandoffStatus(credential,input.data.commandId)}
+            if (!created.inserted) {const handoff=store.rooms.taskHandoffStatus(credential,input.data.commandId);return c.req.path.endsWith('/create-agent')?{inserted:false,creationState:created.reservation.state,handoff}:{reservation:created.reservation,inserted:false,taskInput:handoff}}
             await launchReservedNativeTaskThroughRpc(store.rooms.native,context.namespace,context.roomId,input.data.commandId,context.machineId,engine)
             const member=await enrollReservedNativeTaskThroughRpc(store.rooms,context.namespace,context.roomId,input.data.commandId,engine)
-            return {member,inserted:true,taskInput:store.rooms.taskHandoffStatus(credential,input.data.commandId)}
+            const handoff=store.rooms.taskHandoffStatus(credential,input.data.commandId)
+            return c.req.path.endsWith('/create-agent')?{member,inserted:true,handoff}:{member,inserted:true,taskInput:handoff}
         })
     })
     app.post('/room-tools/read-confirmation', async c => {
@@ -255,42 +252,6 @@ export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManag
             return result
         })
     })
-    app.post('/room-tools/complete', async (c) => {
-        const parsed = RoomCompletionRequestSchema.safeParse(await c.req.json().catch(() => null))
-        if (!parsed.success) return c.json({ error: 'Invalid body', issues: parsed.error.flatten() }, 400)
-        return run(c, credential => broadcast(store.rooms.completeWorkerAssignment(credential, parsed.data), true))
-    })
-
-    app.post('/room-tools/artifacts', async (c) => {
-        const parsed = RoomArtifactSubmitSchema.safeParse(await c.req.json().catch(() => null))
-        if (!parsed.success) return c.json({ error: 'Invalid body', issues: parsed.error.flatten() }, 400)
-        return run(c, async credential => {
-            const snapshot = store.rooms.readForWorker(credential, Number.MAX_SAFE_INTEGER, 1).snapshot
-            if (snapshot.room.lifecycleState !== 'active') throw new RoomConflictError('Restore this room before submitting an artifact')
-            // This endpoint receives snapshot bytes; it never opens the
-            // client-reported source path. Keep the source as provenance only.
-            if (!isAbsolute(parsed.data.originalPath) || parsed.data.originalPath.includes('\0')) {
-                throw new RoomValidationError('Artifact source path must be absolute')
-            }
-            const content = Buffer.from(parsed.data.contentBase64, 'base64')
-            if (content.byteLength === 0 || content.byteLength > 2 * 1024 * 1024) throw new RoomValidationError('Artifact snapshots must be between 1 byte and 2 MiB')
-            const hash = createHash('sha256').update(content).digest('hex')
-            await mkdir(artifactRoot, { recursive: true, mode: 0o700 })
-            const snapshotPath = join(artifactRoot, hash)
-            const tempPath = join(artifactRoot, `.${hash}.${crypto.randomUUID()}.tmp`)
-            await writeFile(tempPath, content, { mode: 0o600, flag: 'wx' })
-            await rename(tempPath, snapshotPath).catch(async error => {
-                if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-            })
-            await chmod(snapshotPath, 0o600)
-            return broadcast(store.rooms.submitArtifactRecord(credential, {
-                commandId: parsed.data.commandId, assignmentId: parsed.data.assignmentId,
-                contentHash: hash, displayPath: parsed.data.displayPath, originalPath: parsed.data.originalPath,
-                snapshotPath, mimeType: parsed.data.mimeType, size: content.byteLength
-            }))
-        })
-    })
-
     app.post('/room-reminders/events', async (c) => {
         const authorization = c.req.header('authorization')
         const reminderToken = authorization?.startsWith('Bearer reminder_') ? authorization.slice('Bearer '.length) : null

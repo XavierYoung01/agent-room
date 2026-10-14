@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-export const ROOM_SCHEMA_VERSION = 14
+export const ROOM_SCHEMA_VERSION = 15
 export const ROOM_EVENT_PAGE_MAX = 200
 export const ROOM_MESSAGE_MAX_LENGTH = 100_000
 

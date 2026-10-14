@@ -1,3 +1,5 @@
+import { renameSession } from '@anthropic-ai/claude-agent-sdk';
+import { registerNativeSessionRename } from '@/agent/nativeSessionRename';
 import { LocalPermissionBridge } from './utils/localPermissionBridge';
 import { ApiClient, ApiSessionClient } from '@/lib';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
@@ -68,6 +70,7 @@ export class Session extends AgentSessionBase<EnhancedMode> {
             effort: opts.effort
         });
 
+        registerNativeSessionRename(opts.client, 'claude', (id, title) => renameSession(id, title, { dir: opts.path }));
         this.claudeEnvVars = opts.claudeEnvVars;
         this.claudeArgs = opts.claudeArgs;
         this.mcpServers = opts.mcpServers;

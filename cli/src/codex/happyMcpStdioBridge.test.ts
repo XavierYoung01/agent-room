@@ -108,11 +108,11 @@ describe('runHappyMcpStdioBridge tool forwarding', () => {
     it('exposes the native Room tool contract over stdio and forwards room_post', async () => {
         await runHappyMcpStdioBridge([
             '--url', 'http://127.0.0.1:43006', '--tools',
-            'change_title,room_read,room_members,room_status,room_post,room_task_agent'
+            'change_title,room_read,room_members,room_status,room_post,room_create_agent'
         ])
 
         expect([...harness.tools.keys()]).toEqual([
-            'change_title', 'room_read', 'room_members', 'room_status', 'room_post', 'room_task_agent'
+            'change_title', 'room_read', 'room_members', 'room_status', 'room_post', 'room_create_agent'
         ])
         const args = { commandId: '11111111-1111-4111-8111-111111111111',
             text: 'Ready [仅通知]', recipientIds: [], replyToEventId: null }

@@ -57,26 +57,23 @@ describe('room_image tool registration', () => {
 })
 
 describe('native session-bound Room tools', () => {
-    it('lists and executes room_complete without a model-supplied nativeTurnId', async () => {
-        const seen: Record<string, unknown>[] = []
-        const server = createRoomMcpServer('http://private', 'room_fixture', false, async (_url, init) => {
-            seen.push(JSON.parse(String(init?.body)))
-            return Response.json({ completion: 'reported' })
+    it('exposes document-first creation and lifecycle without task bookkeeping tools', async () => {
+        const seen:Record<string,unknown>[]=[]
+        const server=createRoomMcpServer('http://private','room_fixture',false,async(_url,init)=>{
+            seen.push(JSON.parse(String(init?.body)));return Response.json({member:{handle:'alex'}})
         })
-        const client = new Client({ name: 'completion-test', version: '1.0.0' })
-        const [a, b] = InMemoryTransport.createLinkedPair()
+        const client=new Client({name:'document-test',version:'1'});const [a,b]=InMemoryTransport.createLinkedPair()
         try {
-            await Promise.all([server.connect(a), client.connect(b)])
-            const tool = (await client.listTools()).tools.find(tool => tool.name === 'room_complete')!
-            expect(tool.inputSchema.required).not.toContain('nativeTurnId')
-            expect(tool.inputSchema.properties).not.toHaveProperty('nativeTurnId')
-            const result = await client.callTool({ name: 'room_complete', arguments: {
-                assignmentId: crypto.randomUUID(), status: 'completed', outcome: 'Done; evidence in worklog.'
-            } })
-            expect(result.isError).toBeFalsy()
-            expect(seen).toHaveLength(1)
-            expect(seen[0]).not.toHaveProperty('nativeTurnId')
-        } finally { await client.close(); await server.close() }
+            await Promise.all([server.connect(a),client.connect(b)])
+            const tools=(await client.listTools()).tools
+            for (const retired of ['room_task','room_task_close','room_complete','room_artifact'])
+                expect(tools.some(tool=>tool.name===retired)).toBe(false)
+            const create=tools.find(tool=>tool.name==='room_create_agent')!
+            expect(create.inputSchema.properties).not.toHaveProperty('assignmentId')
+            expect((await client.callTool({name:'room_create_agent',arguments:{provider:'codex',workspace:'/tmp',displayName:'Alex'}})).isError).toBeFalsy()
+            expect((await client.callTool({name:'room_agent',arguments:{agent:'alex',action:'archive'}})).isError).toBeFalsy()
+            expect(seen[0]).not.toHaveProperty('assignmentId');expect(seen[1]).toMatchObject({agent:'alex',action:'archive'})
+        } finally {await client.close();await server.close()}
     })
     it('returns no Room data before enrollment and uses only the latest in-memory credential', async () => {
         const server = new McpServer({ name: 'hapi-native-room', version: '1.0.0' })
@@ -126,12 +123,6 @@ describe('short Room writes and recovery',()=>{
 })
 
 import {ROOM_TOOL_SCHEMAS} from './roomMcp'
-it('allows an unknown native turn without inventing an ID in completion',()=>{
- const input={assignmentId:crypto.randomUUID(),status:'completed',outcome:'Done; worklog has evidence.'}
- expect(ROOM_TOOL_SCHEMAS.room_complete.parse(input)).not.toHaveProperty('nativeTurnId')
- expect(ROOM_TOOL_SCHEMAS.room_complete.parse({...input,nativeTurnId:'delivery-id'})).not.toHaveProperty('nativeTurnId')
-})
-
 it('exposes multiple forward references through the real MCP schema and request',async()=>{
  const server=new McpServer({name:'private-forward',version:'1'}),client=new Client({name:'private-client',version:'1'});
  const [a,b]=InMemoryTransport.createLinkedPair();const bodies:Array<Record<string,unknown>>=[];

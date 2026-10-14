@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'bun:test'
 import { Hono } from 'hono'
 import { SignJWT } from 'jose'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Store } from '../../store'
@@ -194,55 +195,31 @@ describe('room worker tools', () => {
         const statusBody = await status.json() as { members: Array<{ memberId: string; source: string; state: string }> }
         expect(statusBody.members.find(member => member.memberId === worker.id)).toMatchObject({ source: 'inferred', state: 'offline' })
 
-        const artifactResponse = await app.request('/api/room-tools/artifacts', { method: 'POST', headers: workerHeaders, body: JSON.stringify({
-            commandId: id(), assignmentId: assignment.assignmentId, displayPath: 'proposal.md', originalPath: '/tmp/attached-project/proposal.md',
-            mimeType: 'text/markdown', contentBase64: Buffer.from('# Proposal').toString('base64')
-        }) })
-        expect(artifactResponse.status).toBe(200)
-        const artifact = (await artifactResponse.json() as { artifact: { id: string; contentHash: string; originalPath: string } }).artifact
-        expect(artifact.contentHash).toHaveLength(64)
-        expect(artifact.originalPath).toBe('/tmp/attached-project/proposal.md')
-        const relativeArtifact = await app.request('/api/room-tools/artifacts', { method: 'POST', headers: workerHeaders, body: JSON.stringify({
-            commandId: id(), displayPath: 'bad.md', originalPath: '../bad.md', mimeType: 'text/markdown',
-            contentBase64: Buffer.from('bad').toString('base64')
-        }) })
-        expect(relativeArtifact.status).toBe(422)
-        const unauthenticatedArtifact = await app.request('/api/room-tools/artifacts', { method: 'POST', headers: {
-            authorization: 'Bearer room_wrong', 'content-type': 'application/json'
-        }, body: JSON.stringify({ commandId: id(), displayPath: 'bad.md', originalPath: '/tmp/bad.md', mimeType: 'text/markdown',
-            contentBase64: Buffer.from('bad').toString('base64') }) })
-        expect(unauthenticatedArtifact.status).toBe(401)
-        const download = await app.request(`/api/rooms/${room.snapshot.room.id}/artifacts/${artifact.id}`, { headers: { authorization: `Bearer ${jwt}` } })
-        expect(download.status).toBe(200)
-        expect(await download.text()).toBe('# Proposal')
-        const unsafeUpload = await app.request('/api/room-tools/artifacts', { method: 'POST', headers: workerHeaders, body: JSON.stringify({
-            commandId: id(), displayPath: 'report.html', originalPath: '/tmp/attached-project/report.html',
-            mimeType: 'text/html', contentBase64: Buffer.from('<script>window.pwned=1</script>').toString('base64')
-        }) })
-        expect(unsafeUpload.status).toBe(200)
-        const unsafeId = (await unsafeUpload.json() as { artifact: { id: string } }).artifact.id
-        const unsafeDownload = await app.request(`/api/rooms/${room.snapshot.room.id}/artifacts/${unsafeId}`, {
-            headers: { authorization: `Bearer ${jwt}` }
-        })
+        // Seed a legacy saved file directly, then verify that read/download remains supported.
+        const legacyFile=(displayPath:string,mimeType:string,content:string)=>{
+            const contentHash=createHash('sha256').update(content).digest('hex'),snapshotPath=join(artifactRoot,contentHash)
+            writeFileSync(snapshotPath,content,{mode:0o600})
+            return store.rooms.submitArtifactRecord(workerHeaders.authorization.slice(7),{commandId:id(),assignmentId:assignment.assignmentId,
+                displayPath,originalPath:'/tmp/attached-project/'+displayPath,snapshotPath,contentHash,mimeType,size:Buffer.byteLength(content)}).artifact
+        }
+        const artifact=legacyFile('proposal.md','text/markdown','# Proposal')
+        const download=await app.request(`/api/rooms/${room.snapshot.room.id}/artifacts/${artifact.id}`,{headers:{authorization:`Bearer ${jwt}`}})
+        expect(download.status).toBe(200);expect(await download.text()).toBe('# Proposal')
+        const info=await app.request(`/api/rooms/${room.snapshot.room.id}/artifacts/${artifact.id}/info`,{headers:{authorization:`Bearer ${jwt}`}})
+        expect(info.status).toBe(200);expect((await info.json() as {originalPath:string}).originalPath).toBe('/tmp/attached-project/proposal.md')
+        const unsafe=legacyFile('report.html','text/html','<script>window.pwned=1</script>')
+        const unsafeDownload=await app.request(`/api/rooms/${room.snapshot.room.id}/artifacts/${unsafe.id}`,{headers:{authorization:`Bearer ${jwt}`}})
         expect(unsafeDownload.headers.get('content-disposition')).toStartWith('attachment;')
         expect(unsafeDownload.headers.get('content-type')).toStartWith('application/octet-stream')
         expect(unsafeDownload.headers.get('content-security-policy')).toBe('sandbox')
-
-        const completionBody = { commandId: id(), assignmentId: assignment.assignmentId, nativeTurnId: 'turn-1', status: 'completed', outcome: 'Drafted.', artifactIds: [artifact.id] }
-        const complete = await app.request('/api/room-tools/complete', { method: 'POST', headers: workerHeaders, body: JSON.stringify(completionBody) })
-        expect(complete.status).toBe(200)
-        const completionEvent = (await complete.json() as { event: { kind: string } }).event
-        expect(completionEvent.kind).toBe('completion_reported')
-        expect(broadcasts).toHaveLength(5)
-        expect(wakes).toEqual([room.snapshot.room.id, room.snapshot.room.id])
-        const retry = await app.request('/api/room-tools/complete', { method: 'POST', headers: workerHeaders, body: JSON.stringify(completionBody) })
-        expect((await retry.json() as { inserted: boolean }).inserted).toBe(false)
-        const {nativeTurnId: _unused, ...unknownTurn} = completionBody
-        const unknown = await app.request('/api/room-tools/complete', {method:'POST',headers:workerHeaders,
-            body:JSON.stringify({...unknownTurn,commandId:id(),outcome:'Verified; details in worklog.'})})
-        expect(unknown.status).toBe(200)
-        expect((await unknown.json() as {event:{payload:{nativeTurnId:null}}}).event.payload.nativeTurnId).toBeNull()
-
+        const count=broadcasts.length,wakeCount=wakes.length
+        for(const path of ['artifacts','complete','task','task-close']) {
+            const retired=await app.request('/api/room-tools/'+path,{method:'POST',headers:workerHeaders,body:JSON.stringify({commandId:id()})})
+            expect(retired.status).toBe(410)
+            expect((await retired.json() as {error:string}).error).toContain('visible room_post')
+            expect((await app.request('/api/room-tools/'+path,{method:'POST',body:'{}'})).status).toBe(401)
+        }
+        expect(broadcasts).toHaveLength(count);expect(wakes).toHaveLength(wakeCount)
 
         const denied = await app.request('/api/room-tools/read', { headers: { authorization: 'Bearer room_wrong' } })
         expect(denied.status).toBe(401)

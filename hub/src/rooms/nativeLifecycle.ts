@@ -6,7 +6,7 @@ import { RoomTaskAgentRequestSchema, RoomTaskDelegationPolicySchema, RoomNativeT
     RoomPermanentAgentRequestSchema, RoomOwnerTaskAgentRequestSchema,
     type RoomPermanentAgentRequest, type RoomOwnerTaskAgentRequest,
     RoomContextPolicySchema, type RoomContextPolicy,
-    ROOM_DEFAULT_DELEGATION_POLICY, authorizeTaskAgent, type RoomTaskAgentRequest,
+    ROOM_DEFAULT_DELEGATION_POLICY, authorizeTaskAgent, type RoomTaskAgentRequest, type RoomTaskAgentInput,
     type RoomTaskDelegationPolicy, type RoomNativeTaskLaunchReceipt } from '@hapi/protocol/roomAgentPolicy'
 import { RoomAuthorizationError, RoomConflictError, RoomNotFoundError } from './errors'
 
@@ -99,6 +99,21 @@ DROP TABLE room_native_member_operations;
 ALTER TABLE room_native_member_operations_v12 RENAME TO room_native_member_operations;
 `
 
+/** v15 removes the mandatory legacy task association; retained rows are copied exactly. */
+const reservationTable = NATIVE_LIFECYCLE_SCHEMA_SQL.slice(
+    NATIVE_LIFECYCLE_SCHEMA_SQL.indexOf('CREATE TABLE room_native_task_reservations'),
+    NATIVE_LIFECYCLE_SCHEMA_SQL.indexOf('CREATE INDEX idx_room_native_task_room_state'))
+const reservationIndexes = NATIVE_LIFECYCLE_SCHEMA_SQL.slice(
+    NATIVE_LIFECYCLE_SCHEMA_SQL.indexOf('CREATE INDEX idx_room_native_task_room_state'),
+    NATIVE_LIFECYCLE_SCHEMA_SQL.indexOf('CREATE TABLE room_native_member_operations'))
+export const NATIVE_DOCUMENT_WORKFLOW_SQL = `${reservationTable
+    .replace('CREATE TABLE room_native_task_reservations', 'CREATE TABLE room_native_task_reservations_v15')
+    .replace('assignment_id TEXT NOT NULL', 'assignment_id TEXT')}
+INSERT INTO room_native_task_reservations_v15 SELECT * FROM room_native_task_reservations;
+DROP TABLE room_native_task_reservations;
+ALTER TABLE room_native_task_reservations_v15 RENAME TO room_native_task_reservations;
+${reservationIndexes}`
+
 const NATIVE_SCHEMA_OBJECTS = [
     'room_native_delegation_policies', 'room_native_manager_leases',
     'room_native_agent_profiles', 'idx_room_native_profiles_room_lifecycle',
@@ -107,11 +122,12 @@ const NATIVE_SCHEMA_OBJECTS = [
 ] as const
 
 /** Re-upgrades after a reviewed downgrade preserve rows only when every object is exact. */
-export function inspectNativeLifecycleSchema(db: Database, version: 11 | 12 = 12): 'absent' | 'exact' {
+export function inspectNativeLifecycleSchema(db: Database, version: 11 | 12 | 15 = 12): 'absent' | 'exact' {
     const template = new Database(':memory:')
     try {
         template.exec(NATIVE_LIFECYCLE_SCHEMA_SQL)
-        if (version === 12) template.exec(NATIVE_LIFECYCLE_ARCHIVE_SQL)
+        if (version >= 12) template.exec(NATIVE_LIFECYCLE_ARCHIVE_SQL)
+        if (version === 15) template.exec(NATIVE_DOCUMENT_WORKFLOW_SQL)
         const normalized = (value: string | null) => value?.replace(/\s+/g, ' ').trim() ?? null
         const sql = (source: Database, name: string) => (source.prepare('SELECT sql FROM sqlite_master WHERE name=?')
             .get(name) as { sql: string | null } | undefined)?.sql ?? null
@@ -128,7 +144,7 @@ export function inspectNativeLifecycleSchema(db: Database, version: 11 | 12 = 12
 type PolicyRow = { revision: number; policy_json: string }
 type ReservationRow = {
     room_id: string; command_id: string; request_hash: string; launch_nonce: string;
-    member_id: string; target_control_epoch: number; assignment_id: string;
+    member_id: string; target_control_epoch: number; assignment_id: string | null;
     manager_member_id: string; manager_generation: number; manager_control_epoch: number;
     policy_revision: number; provider: 'claude' | 'codex'; workspace: string; objective: string;
     expected_output: string; max_tokens: number; state: RoomNativeTaskState;
@@ -144,7 +160,7 @@ export type RoomNativeTaskState = 'reserved' | 'starting' | 'active' | 'unknown_
     'cancel_requested' | 'settling' | 'completed' | 'failed' | 'blocked'
 export type RoomNativeTaskReservation = {
     roomId: string; commandId: string; launchNonce: string; memberId: string; targetControlEpoch: number;
-    assignmentId: string; managerMemberId: string;
+    assignmentId: string | null; managerMemberId: string;
     managerGeneration: number; managerControlEpoch: number; policyRevision: number;
     provider: 'claude' | 'codex'; workspace: string; objective: string; expectedOutput: string;
     maxTokens: number; lifecycle: 'permanent' | 'task'; agentRole: 'manager' | 'decision' | 'worker';
@@ -546,8 +562,19 @@ export class RoomNativeLifecycleStore {
         })()
     }
 
+    private nextAgentName(roomId:string):string {
+        const names=['Alex','Casey','Morgan','Robin','Sam','Taylor','Jamie','Riley','Avery','Jordan','Charlie','Quinn']
+        const used=new Set((this.db.prepare('SELECT display_name FROM room_members WHERE room_id=? UNION SELECT display_name FROM room_native_task_reservations WHERE room_id=?')
+            .all(roomId,roomId) as Array<{display_name:string|null}>).map(row=>row.display_name?.toLowerCase()))
+        const available=names.find(name=>!used.has(name.toLowerCase()))
+        if(available)return available
+        let suffix=2
+        while(used.has(`Alex ${suffix}`.toLowerCase()))suffix++
+        return `Alex ${suffix}`
+    }
+
     /** The caller must first authenticate the credential; this rechecks its active native lease in SQL. */
-    reserveTaskAgent(namespace: string, roomId: string, credentialId: string, rawRequest: RoomTaskAgentRequest,
+    reserveTaskAgent(namespace: string, roomId: string, credentialId: string, rawRequest: RoomTaskAgentInput,
         providerResource: 'available' | 'limited' | 'unknown'):
         { reservation: RoomNativeTaskReservation; inserted: boolean } {
         const request = RoomTaskAgentRequestSchema.parse(rawRequest)
@@ -582,16 +609,15 @@ export class RoomNativeLifecycleStore {
             if (this.db.prepare('SELECT 1 FROM room_events WHERE room_id=? AND command_id=?')
                 .get(roomId, request.commandId))
                 throw new RoomConflictError('Task command ID was already used for a Room event')
-            const assignment = this.db.prepare("SELECT 1 FROM room_assignments WHERE room_id=? AND id=? AND status NOT IN ('closed','closing')")
-                .get(roomId, request.assignmentId)
-            if (!assignment) throw new RoomNotFoundError('Parent assignment not found in this Room')
+            if (request.assignmentId && !this.db.prepare("SELECT 1 FROM room_assignments WHERE room_id=? AND id=? AND status NOT IN ('closed','closing')")
+                .get(roomId, request.assignmentId)) throw new RoomNotFoundError('Parent assignment not found in this Room')
             const policy = this.getDelegationPolicy(namespace, roomId)
             const capacity = this.db.prepare(`SELECT
                 SUM(CASE WHEN state IN ('reserved','starting','active','unknown_attempt','cancel_requested','settling','blocked') AND
                     NOT EXISTS (SELECT 1 FROM room_native_agent_profiles p WHERE p.room_id=room_native_task_reservations.room_id AND p.member_id=room_native_task_reservations.member_id AND p.archived_at IS NOT NULL) THEN 1 ELSE 0 END) active,
                 SUM(CASE WHEN assignment_id=? THEN 1 ELSE 0 END) in_assignment,
                 COUNT(*) total FROM room_native_task_reservations WHERE room_id=? AND lifecycle='task'`)
-                .get(request.assignmentId, roomId) as { active: number | null; in_assignment: number | null; total: number }
+                .get(request.assignmentId ?? null, roomId) as { active: number | null; in_assignment: number | null; total: number }
             const decision = authorizeTaskAgent({ request: normalized, policy: policy.policy,
                 currentPolicyRevision: policy.revision, roomId, managerMemberId: room.manager_member_id,
                 managerGeneration: lease.generation, managerControlEpoch: room.control_epoch,
@@ -603,16 +629,17 @@ export class RoomNativeLifecycleStore {
                 }, capacity: { active: capacity.active ?? 0, inAssignment: capacity.in_assignment ?? 0,
                     total: capacity.total, providerResource } })
             if (!decision.allowed) throw new RoomConflictError(decision.reason)
+            const displayName = request.displayName ?? this.nextAgentName(roomId)
             const now = Date.now(), memberId = randomUUID(), launchNonce = randomUUID()
             this.db.prepare(`INSERT INTO room_native_task_reservations
                 (room_id,command_id,request_hash,launch_nonce,member_id,assignment_id,manager_member_id,
                  manager_generation,manager_control_epoch,policy_revision,provider,workspace,objective,
-                 expected_output,max_tokens,state,created_at,updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'reserved',?,?)`)
-                .run(roomId, request.commandId, requestHash, launchNonce, memberId, request.assignmentId,
+                 expected_output,max_tokens,display_name,state,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'reserved',?,?)`)
+                .run(roomId, request.commandId, requestHash, launchNonce, memberId, request.assignmentId ?? null,
                     room.manager_member_id, lease.generation, lease.control_epoch, policy.revision,
                     request.provider, workspace, request.objective, request.expectedOutput,
-                    request.maxTokens, now, now)
+                    request.maxTokens ?? policy.policy.maxTokensPerTask, displayName, now, now)
             const row = this.db.prepare('SELECT * FROM room_native_task_reservations WHERE room_id=? AND command_id=?')
                 .get(roomId, request.commandId) as ReservationRow
             return { reservation: mapReservation(row), inserted: true }
@@ -662,18 +689,16 @@ export class RoomNativeLifecycleStore {
                 this.db.prepare('SELECT 1 FROM room_manager_launch_requests WHERE room_id=?').get(roomId)))
                 throw new RoomConflictError('Existing Manager requires an explicit verified handoff; it will not be replaced')
             const memberId = input.role === 'manager' ? room.manager_member_id : randomUUID()
-            const now = Date.now(), assignmentId = randomUUID()
-            this.db.prepare(`INSERT INTO room_assignments(id,room_id,owner_member_id,instruction_revision,status,created_at,updated_at)
-                VALUES (?,?,?,1,'created',?,?)`).run(assignmentId, roomId, room.manager_member_id, now, now)
+            const now = Date.now()
             this.db.prepare(`INSERT INTO room_native_task_reservations
                 (room_id,command_id,request_hash,launch_nonce,member_id,assignment_id,manager_member_id,
                  manager_generation,manager_control_epoch,policy_revision,provider,workspace,objective,expected_output,
                  max_tokens,lifecycle,agent_role,display_name,owner_user_id,context_policy_json,resume_session_id,
                  resume_store_fingerprint,dispatch_machine_id,state,created_at,updated_at)
                 VALUES (?,?,?,?,?,?,?,0,?,0,?,?,?,'',0,'permanent',?,?,?,?,?,?,?,'reserved',?,?)`)
-                .run(roomId, input.commandId, digest, randomUUID(), memberId, assignmentId, room.manager_member_id,
+                .run(roomId, input.commandId, digest, randomUUID(), memberId, null, room.manager_member_id,
                     manager.control_epoch, input.provider, workspace, 'Permanent ' + input.role,
-                    input.role, input.displayName, ownerUserId, JSON.stringify(input.contextPolicy),
+                    input.role, input.displayName==='Agent'?this.nextAgentName(roomId):input.displayName, ownerUserId, JSON.stringify(input.contextPolicy),
                     input.resume?.nativeSessionId ?? null, input.resume?.providerStoreFingerprint ?? null,
                     input.machineId, now, now)
             return { reservation: this.getReservation(namespace, roomId, input.commandId)!, inserted: true }

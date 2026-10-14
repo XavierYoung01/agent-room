@@ -5,7 +5,7 @@ import type { RoomStore } from './store'
 import type { SyncEngine } from '../sync/syncEngine'
 
 type NativeTaskTransport = Pick<RpcGateway, 'launchNativeRoomTask' | 'inspectNativeRoomTask'>
-type NativeEnrollmentTransport = Pick<RpcGateway, 'enrollNativeRoomTask'> & Pick<SyncEngine, 'applySessionConfig'>
+type NativeEnrollmentTransport = Pick<RpcGateway, 'enrollNativeRoomTask'> & Pick<SyncEngine, 'applySessionConfig'> & Partial<Pick<SyncEngine, 'getSession' | 'renameNativeSession'>>
 
 /** Credential handoff follows the paid launch and exact receipt. A lost RPC
  * answer leaves the member enrollment-needed; the operator must inspect and
@@ -40,6 +40,15 @@ async function sendNativeEnrollment(store: RoomStore, namespace: string, roomId:
             permissionMode: reservation.provider === 'claude' ? 'bypassPermissions' : 'yolo'
         })
         store.native.assertActiveTaskAdmission(namespace, roomId, commandId)
+    }
+    if (!reservation.resume && transport.getSession?.(issued.hapiSessionId)?.metadata?.nativeSessionRenameVersion === 1) {
+        if (!transport.renameNativeSession) throw new Error('Native session rename transport unavailable');
+        const snapshot = store.getSnapshot(namespace, roomId);
+        const member = snapshot.members.find(value => value.id === reservation.memberId);
+        if (!member) throw new Error('Native Agent binding changed before naming');
+        const title = `${snapshot.room.name} - ${member.displayName}`.replace(/\s+/g, ' ').slice(0, 512);
+        await transport.renameNativeSession(issued.hapiSessionId, reservation.nativeSessionKey!, title);
+        store.native.assertActiveTaskAdmission(namespace, roomId, commandId);
     }
     const ack = await transport.enrollNativeRoomTask({
         binding: { namespace, roomId, commandId, memberId: reservation.memberId,

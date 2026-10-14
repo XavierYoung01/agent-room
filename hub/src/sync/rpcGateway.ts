@@ -245,6 +245,13 @@ export class RpcGateway {
         return await this.sessionRpc(sessionId, RPC_METHODS.SetSessionConfig, config)
     }
 
+    async renameNativeSession(sessionId: string, nativeSessionId: string, title: string): Promise<{ nativeSessionId: string; title: string }> {
+        const result = await this.sessionRpc(sessionId, RPC_METHODS.RenameNativeSession, { nativeSessionId, title });
+        if (!result || typeof result !== 'object' || (result as {nativeSessionId?:unknown}).nativeSessionId !== nativeSessionId ||
+            (result as {title?:unknown}).title !== title) throw new Error('Native rename acknowledgement did not match');
+        return { nativeSessionId, title };
+    }
+
     async killSession(sessionId: string): Promise<void> {
         await this.sessionRpc(sessionId, RPC_METHODS.KillSession, {})
     }

@@ -544,6 +544,15 @@ export function createRoomsRoutes(store: Store, getSseManager: () => SSEManager 
         catch (error) { return roomError(c, error) }
     })
 
+    app.get('/rooms/:id/artifacts/:artifactId/info', c => {
+        try {
+            const room = store.rooms.getSnapshot(c.get('namespace'),c.req.param('id')).room
+            if (room.ownerUserId !== c.get('userId')) throw new RoomAuthorizationError('Only the Room owner can inspect a saved file source')
+            const artifact = store.rooms.getArtifact(c.get('namespace'),c.req.param('id'),c.req.param('artifactId'))
+            return c.json({displayPath:artifact.displayPath,originalPath:artifact.originalPath,mimeType:artifact.mimeType,size:artifact.size})
+        } catch(error) {return roomError(c,error)}
+    })
+
     app.get('/rooms/:id/artifacts/:artifactId', (c) => {
         try {
             const artifact = store.rooms.getArtifact(c.get('namespace'), c.req.param('id'), c.req.param('artifactId'))

@@ -4,10 +4,10 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { RoomEvent, RoomRecord } from '@hapi/protocol/rooms'
 import { useAppContext } from '@/lib/app-context'
 import { queryKeys } from '@/lib/query-keys'
-import { roomMessagePreview, pendingReplyMessages, unreadOwnerMessages } from '@/lib/roomMessageIntent'
+import { roomMessagePreview, unreadOwnerMessages } from '@/lib/roomMessageIntent'
 import { NativeRoomAgents } from './NativeRoomAgents'
 
-type Tab = 'agents' | 'reply' | 'unread'
+type Tab = 'agents' | 'unread'
 export function RoomAgentSidebar({room,events,onJump,onClose}:{room:RoomRecord;events:RoomEvent[];onJump:(id:string)=>void;onClose:()=>void}) {
     const rt = useRoomText()
     const {api,user}=useAppContext(),cache=useQueryClient()
@@ -18,40 +18,24 @@ export function RoomAgentSidebar({room,events,onJump,onClose}:{room:RoomRecord;e
     const refreshReads=()=>Promise.all([cache.invalidateQueries({queryKey:key}),cache.invalidateQueries({queryKey:['room-message-readers',room.id]})])
     const markRead=useMutation({mutationFn:(id:string)=>api.markRoomMessagesRead(room.id,[id]),onSuccess:refreshReads})
     const clear=useMutation({mutationFn:()=>api.markAllRoomMessagesRead(room.id),onSuccess:refreshReads})
-    const dismissalKey=['room-reply-dismissals',room.id]
-    const dismissals=useQuery({queryKey:dismissalKey,queryFn:()=>api.getRoomReplyDismissals(room.id),enabled:owner,staleTime:30_000,refetchInterval:5_000})
-    const dismiss=useMutation({
-        mutationFn:async (ids:string[])=>{
-            let result={eventIds:[] as string[]}
-            for(let start=0;start<ids.length;start+=200)
-                result=await api.dismissRoomReplies(room.id,{commandId:crypto.randomUUID(),eventIds:ids.slice(start,start+200)})
-            return result
-        },
-        onSuccess:result=>cache.setQueryData(dismissalKey,result),
-        onSettled:()=>cache.invalidateQueries({queryKey:dismissalKey})
-    })
-    const pending=useMemo(()=>owner&&dismissals.data?pendingReplyMessages(events,room.id,new Set(dismissals.data.eventIds)):[],[events,room.id,owner,dismissals.data])
     const unread=useMemo(()=>{
         if(!owner||!reads.data)return []
         const seen=new Set(reads.data.eventIds)
         return unreadOwnerMessages(events,room.id,seen)
     },[events,room.id,owner,reads.data])
-    const list=tab==='reply'?pending:unread
+    const list=unread
     return <div className="flex h-full min-h-0 w-full flex-col border-l border-[var(--app-border)] bg-[var(--app-bg)]">
         <div role="tablist" aria-label={rt("Agent and message sidebar")} className="flex shrink-0 gap-1 border-b border-[var(--app-border)] px-2 py-1.5">
-            {([{id:'agents',label:rt("Agents"),count:null},{id:'reply',label:rt("To reply"),count:dismissals.data?pending.length:null},{id:'unread',label:rt("Unread"),count:reads.data?unread.length:null}] as const).map(item=><button key={item.id} type="button" role="tab" aria-selected={tab===item.id} disabled={!owner&&item.id!=='agents'} onClick={()=>{setTab(item.id);setLimit(50)}} className={`ui-button ui-button-ghost min-w-0 flex-1 px-1 ${tab===item.id?'bg-[var(--app-subtle-bg)]':''}`}>
+            {([{id:'agents',label:rt("Agents"),count:null},{id:'unread',label:rt("Unread"),count:reads.data?unread.length:null}] as const).map(item=><button key={item.id} type="button" role="tab" aria-selected={tab===item.id} disabled={!owner&&item.id!=='agents'} onClick={()=>{setTab(item.id);setLimit(50)}} className={`ui-button ui-button-ghost min-w-0 flex-1 px-1 ${tab===item.id?'bg-[var(--app-subtle-bg)]':''}`}>
                 <span className="truncate">{item.label}</span>{item.count? <span className="text-xs tabular-nums text-[var(--app-hint)]">{item.count}</span>:null}
             </button>)}
         </div>
         {tab==='agents'?<div role="tabpanel" aria-label={rt("Agents")} className="min-h-0 flex-1"><NativeRoomAgents room={room} sidebar withTitle={false}/></div>:
-            <section role="tabpanel" aria-label={tab==='reply'?rt("Pending replies"):rt("Unread messages")} className="flex min-h-0 flex-1 flex-col p-3">
-                <header className="mb-2 flex shrink-0 items-center gap-2"><h2 className="ui-section-title flex-1">{tab==='reply'?rt("Awaiting reply"):rt("Unread messages")}</h2>{list.length?<button type="button" className="ui-button ui-button-ghost px-2" disabled={clear.isPending||dismiss.isPending} onClick={()=>tab==='reply'?dismiss.mutate(pending.map(event=>event.id)):clear.mutate()}>{rt("Clear")}</button>:null}</header>
+            <section role="tabpanel" aria-label={rt("Unread messages")} className="flex min-h-0 flex-1 flex-col p-3">
+                <header className="mb-2 flex shrink-0 items-center gap-2"><h2 className="ui-section-title flex-1">{rt("Unread messages")}</h2>{list.length?<button type="button" className="ui-button ui-button-ghost px-2" disabled={clear.isPending} onClick={()=>clear.mutate()}>{rt("Clear")}</button>:null}</header>
                 {reads.error&&tab==='unread'?<p role="alert" className="text-xs text-[var(--ui-warning)]">{rt("Read state unavailable.")}</p>:null}
                 {markRead.error&&tab==='unread'?<p role="alert" className="text-xs text-[var(--ui-warning)]">{markRead.error.message}</p>:null}
                 {clear.error?<p role="alert" className="text-xs text-[var(--ui-warning)]">{clear.error.message}</p>:null}
-                {dismissals.error&&tab==='reply'?<p role="alert" className="text-xs text-[var(--ui-warning)]">{rt("Reply list unavailable.")}</p>:null}
-                {dismiss.error&&tab==='reply'?<p role="alert" className="text-xs text-[var(--ui-warning)]">{dismiss.error.message}</p>:null}
-                {!dismissals.data&&tab==='reply'&&!dismissals.error?<p className="text-xs text-[var(--app-hint)]">{rt("Loading…")}</p>:null}
                 {!reads.data&&tab==='unread' &&!reads.error?<p className="text-xs text-[var(--app-hint)]">{rt("Loading…")}</p>:null}
                 <div className="app-scroll-y min-h-0 flex-1 space-y-2 overflow-y-auto">
                     {list.slice().reverse().slice(0,limit).map(event=>{
@@ -63,11 +47,11 @@ export function RoomAgentSidebar({room,events,onJump,onClose}:{room:RoomRecord;e
                                 <span className="flex min-w-0 items-baseline gap-2 text-xs"><strong className="min-w-0 flex-1 truncate">{event.actor.displayName}</strong><time dateTime={sent.toISOString()} title={sent.toLocaleString()} className="shrink-0 text-[var(--app-hint)]">{date}{time}</time></span>
                                 <span className="mt-1 line-clamp-2 break-words text-sm leading-normal text-[var(--app-hint)]">{roomMessagePreview(event)}</span>
                             </button>
-                            {tab==='unread'?<div className="flex justify-end px-2 pb-1"><button type="button" aria-label={`Mark message #${event.seq} as read`} className="ui-button ui-button-ghost px-2" disabled={markRead.isPending||clear.isPending} onClick={()=>markRead.mutate(event.id)}>{markRead.isPending&&markRead.variables===event.id?rt("Saving…"):rt("Mark read")}</button></div>:<div className="flex justify-end px-2 pb-1"><button type="button" aria-label={`Clear reply request #${event.seq}`} className="ui-button ui-button-ghost px-2" disabled={dismiss.isPending} onClick={()=>dismiss.mutate([event.id])}>{dismiss.isPending&&dismiss.variables?.includes(event.id)?rt("Saving…"):rt("Clear")}</button></div>}
+                            <div className="flex justify-end px-2 pb-1"><button type="button" aria-label={`Mark message #${event.seq} as read`} className="ui-button ui-button-ghost px-2" disabled={markRead.isPending||clear.isPending} onClick={()=>markRead.mutate(event.id)}>{markRead.isPending&&markRead.variables===event.id?rt("Saving…"):rt("Mark read")}</button></div>
                         </article>
                     })}
+                    {!list.length&&reads.data?<p className="py-4 text-center text-xs text-[var(--app-hint)]">{rt("All read")}</p>:null}
                     {list.length>limit?<button type="button" className="ui-button w-full" onClick={()=>setLimit(value=>value+50)}>{rt("Show more")}</button>:null}
-                    {!list.length&&(tab==='reply'?dismissals.data:reads.data)?<p className="py-4 text-center text-xs text-[var(--app-hint)]">{tab==='reply'?rt("No replies outstanding"):rt("All read")}</p>:null}
                 </div>
             </section>}
     </div>

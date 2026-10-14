@@ -3,6 +3,7 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { useInfiniteQuery, useMutation } from '@tanstack/react-query'
 import type { RoomRecord } from '@hapi/protocol/rooms'
 import { useAppContext } from '@/lib/app-context'
+import { SettingsSwitch } from '@/components/settings/SettingsPrimitives'
 import { useRoomText } from '@/lib/room-ui'
 import { CloseIcon } from '@/components/icons'
 import { ChoiceSelect } from '@/components/ui/choice-select'
@@ -10,12 +11,13 @@ import { RoomDirectoryPicker } from './RoomDirectoryPicker'
 
 type SavedSession = {nativeSessionId:string;providerStoreFingerprint:string;title:string;modifiedAt:number;unavailable?:boolean}
 type SavedPage = {sessions:SavedSession[];nextOffset:number|null}
-export function AddRoomAgentDialog({room,lifecycle,machineId,home,onClose,onCreated}:{
+export function AddRoomAgentDialog({room,lifecycle:initialLifecycle,machineId,home,onClose,onCreated}:{
     room:RoomRecord;lifecycle:'permanent'|'task';machineId:string;home?:string;onClose:()=>void;onCreated:(memberId:string)=>Promise<void>
 }) {
+    const [lifecycle,setLifecycle]=useState(initialLifecycle)
     const rt=useRoomText(),{api}=useAppContext()
     const [provider,setProvider]=useState<'codex'|'claude'>('codex')
-    const [workspace,setWorkspace]=useState(''),[name,setName]=useState(''),[objective,setObjective]=useState('')
+    const [workspace,setWorkspace]=useState(''),[name,setName]=useState('')
     const [source,setSource]=useState<'new'|'resume'>('new'),[selected,setSelected]=useState<SavedSession|null>(null)
     const [confirmed,setConfirmed]=useState(false),[search,setSearch]=useState('')
     const [command,setCommand]=useState(()=>crypto.randomUUID()),inFlight=useRef(false)
@@ -29,7 +31,7 @@ export function AddRoomAgentDialog({room,lifecycle,machineId,home,onClose,onCrea
         if(source==='resume'&&(!selected||selected.unavailable||!confirmed))throw Error(rt('Select a session and confirm its original process has ended.'))
         const result=await api.nativeRoom<{member?:{id:string};inspectionRequired?:boolean}>(room.id,lifecycle==='task'?'task-agents':'agents',{
             commandId:command,provider,workspace,machineId,displayName:name.trim()||'Agent',
-            ...(lifecycle==='task'?{objective:objective.trim()}:{role:'worker',contextPolicy:{mode:'off'}}),
+            ...(lifecycle==='task'?{objective:name.trim()||'Agent'}:{role:'worker',contextPolicy:{mode:'off'}}),
             ...(source==='resume'&&selected?{confirmPreviousProcessEnded:true,resume:{nativeSessionId:selected.nativeSessionId,providerStoreFingerprint:selected.providerStoreFingerprint}}:{})
         })
         if(!result.member)throw Error(rt('Connection is not confirmed. Check the Agent before trying again.'))
@@ -41,14 +43,14 @@ export function AddRoomAgentDialog({room,lifecycle,machineId,home,onClose,onCrea
         <Dialog.Overlay className="fixed inset-0 z-40 bg-black/50"/>
         <Dialog.Content aria-describedby={undefined} className="ui-dialog ui-form fixed left-1/2 top-1/2 z-50 flex max-h-[calc(100dvh-2rem)] w-[min(92vw,32rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden">
             <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--app-border)] p-4">
-                <Dialog.Title className="ui-dialog-title">{rt(lifecycle==='permanent'?'Add standing Agent':'Add task Agent')}</Dialog.Title>
+                <Dialog.Title className="ui-dialog-title">{rt('Add Agent')}</Dialog.Title>
                 <button type="button" className="ui-icon-button" aria-label={rt('Close Add Agent')} disabled={create.isPending} onClick={close}><CloseIcon className="h-4 w-4"/></button>
             </header>
             <form className="flex min-h-0 flex-col" onSubmit={event=>{event.preventDefault();if(inFlight.current)return;inFlight.current=true;void create.mutateAsync().catch(()=>{}).finally(()=>{inFlight.current=false})}}>
                 <div className="app-scroll-y min-h-0 overflow-y-auto p-4"><fieldset disabled={create.isPending} className="min-w-0 space-y-3">
                     {create.error?<p role="alert" className="text-sm text-[var(--ui-warning)]">{create.error.message}</p>:null}
+                    <SettingsSwitch label={rt('Standing Agent')} checked={lifecycle==='permanent'} disabled={create.isPending} onChange={checked=>{setLifecycle(checked?'permanent':'task');changed()}}/>
                     <label className="block space-y-1 text-xs">{rt('Name')}<input className="ui-field" maxLength={80} value={name} onChange={event=>{setName(event.target.value);changed()}}/></label>
-                    {lifecycle==='task'?<label className="block space-y-1 text-xs">{rt('Task')}<input required className="ui-field" value={objective} maxLength={20000} onChange={event=>{setObjective(event.target.value);changed()}} placeholder={rt('What should this Agent do?')}/></label>:null}
                     <div className="space-y-1 text-xs"><span>{rt('Provider')}</span><ChoiceSelect label={rt('Provider')} value={provider} onChange={value=>{setProvider(value as typeof provider);changed()}} options={[{value:'codex',label:'Codex'},{value:'claude',label:'Claude'}]}/></div>
                     <div className="space-y-1 text-xs"><span>{rt('Working directory')}</span><RoomDirectoryPicker api={api} machineId={machineId} home={home} value={workspace} onChange={path=>{setWorkspace(path);changed()}} roomId={room.id}/></div>
                     <div className="space-y-1 text-xs"><span>{rt('Conversation')}</span><div className="flex gap-2" role="group" aria-label={rt('Session source')}>
@@ -73,7 +75,7 @@ export function AddRoomAgentDialog({room,lifecycle,machineId,home,onClose,onCrea
                 </fieldset></div>
                 <footer className="flex shrink-0 justify-end gap-2 border-t border-[var(--app-border)] p-3">
                     <button type="button" className="ui-button" disabled={create.isPending} onClick={close}>{rt('Cancel')}</button>
-                    <button className="ui-button ui-button-primary" type="submit" disabled={create.isPending||!workspace||!machineId||lifecycle==='task'&&!objective.trim()||source==='resume'&&(!selected||!confirmed||selected.unavailable)}>{rt(create.isPending?'Connecting…':source==='resume'?'Open conversation':'Create Agent')}</button>
+                    <button className="ui-button ui-button-primary" type="submit" disabled={create.isPending||!workspace||!machineId||source==='resume'&&(!selected||!confirmed||selected.unavailable)}>{rt(create.isPending?'Connecting…':source==='resume'?'Open conversation':'Create Agent')}</button>
                 </footer>
             </form>
         </Dialog.Content>

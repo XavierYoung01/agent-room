@@ -30,6 +30,7 @@ vi.mock('../codexAppServerClient', () => ({
         async disconnect() { this.initialized = false; }
         async request(method: string, params: Record<string, unknown> = {}) {
             if (method === 'thread/read' || method === 'thread/resume') return { ...this.settings, thread: structuredClone(this.thread) };
+            if (method === 'thread/name/set') return {};
             if (method === 'thread/list') return { data: [] };
             if (method === 'thread/queue/list') return { data: this.queue };
             if (method === 'thread/settings/update') {
@@ -81,7 +82,7 @@ async function fixture() {
         rpcHandlerManager: { registerHandler: (name: string, handler: (raw: unknown) => Promise<unknown>) => rpc.set(name, handler) },
         sendSessionEvent() {}, sendAgentMessage: send, emitSessionReady() {},
         sendUserMessage() {}, emitMessagesConsumed() {}, emitSteerIndeterminate() {}, syncNativeQueuedMessage() {},
-        sendSessionDeath() {}, async flush() {}, close() {}
+        sendSessionDeath() {}, async flush() { return true; }, close() {}
     } as unknown as ApiSessionClient;
     const root = new SharedCodexRoot({ session, workingDirectory: directory } as SessionBootstrapResult, {
         directory, generation: 'test', endpoint: 'mock', codexStoreFingerprint: 'a'.repeat(64), settingsFor: () => undefined,
@@ -371,3 +372,5 @@ it('reports only enabled skills for the bound root without paths or input', asyn
     expect(await f.rpc.get(RPC_METHODS.ListSkills)!({})).toEqual({success:false,error:'Native skill catalog unavailable'})
     expect(f.native.queue).toHaveLength(0)
 })
+
+describe('native session rename',()=>{it('targets its fixed Codex thread without a new turn',async()=>{const f=await fixture();const request=vi.spyOn(f.root.client,'request');await f.rpc.get(RPC_METHODS.RenameNativeSession)!({nativeSessionId:'thread',title:'Room - Alex'});expect(request).toHaveBeenCalledExactlyOnceWith('thread/name/set',{threadId:'thread',name:'Room - Alex'});expect(f.metadata()).toMatchObject({codexSessionId:'thread',nativeSessionTitle:'Room - Alex'});expect(f.native.queue).toHaveLength(0)})});

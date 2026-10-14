@@ -3,6 +3,7 @@ export const RPC_METHODS = {
     Abort: 'abort',
     Switch: 'switch',
     SetSessionConfig: 'set-session-config',
+    RenameNativeSession: 'rename-native-session',
     KillSession: 'killSession',
     HandoffLocal: 'handoff-local',
     SpawnHappySession: 'spawn-happy-session',

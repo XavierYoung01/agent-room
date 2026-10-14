@@ -43,14 +43,16 @@ export type RoomTaskDelegationPolicy = z.infer<typeof RoomTaskDelegationPolicySc
 
 export const RoomTaskAgentRequestSchema = z.object({
     commandId: z.string().uuid(),
-    assignmentId: z.string().uuid(),
+    assignmentId: z.string().uuid().optional(),
     provider: z.enum(['claude', 'codex']),
     workspace: z.string().min(1).max(4096),
-    objective: z.string().trim().min(1).max(20_000),
-    expectedOutput: z.string().trim().min(1).max(2_000),
-    maxTokens: z.number().int().positive().max(100_000_000)
+    objective: z.string().trim().min(1).max(20_000).default('Task Agent'),
+    expectedOutput: z.string().trim().max(2_000).default(''),
+    maxTokens: z.number().int().positive().max(100_000_000).optional(),
+    displayName: z.string().trim().min(1).max(80).optional()
 }).strict()
 export type RoomTaskAgentRequest = z.infer<typeof RoomTaskAgentRequestSchema>
+export type RoomTaskAgentInput = z.input<typeof RoomTaskAgentRequestSchema>
 
 export const RoomPermanentAgentRequestSchema = z.object({
     commandId: z.string().uuid(),
@@ -187,7 +189,7 @@ export function authorizeTaskAgent(input: {
     if (!policy.allowedProviders.includes(request.provider)) return { allowed: false, reason: 'Provider is not delegated' }
     if (!policy.allowedWorkspaceRoots.some(root => withinCanonicalRoot(request.workspace, root)))
         return { allowed: false, reason: 'Workspace is outside delegated roots' }
-    if (request.maxTokens > policy.maxTokensPerTask) return { allowed: false, reason: 'Task token budget exceeds owner policy' }
+    if ((request.maxTokens ?? policy.maxTokensPerTask) <= 0 || (request.maxTokens ?? policy.maxTokensPerTask) > policy.maxTokensPerTask) return { allowed: false, reason: 'Task token budget exceeds owner policy' }
     if (capacity.providerResource === 'limited' || (capacity.providerResource === 'unknown' && !policy.allowUnknownProviderResource)) return { allowed: false, reason: 'Provider resource is not confirmed available' }
     if (capacity.active >= policy.maxConcurrent || capacity.inAssignment >= policy.maxPerAssignment ||
         capacity.total >= policy.maxTotal) return { allowed: false, reason: 'Task-agent capacity is exhausted' }

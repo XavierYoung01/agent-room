@@ -15,7 +15,6 @@ function setup(lifecycle:'permanent'|'task'='permanent',onCreated=vi.fn().mockRe
 it.each(['permanent','task'] as const)('adopts one exact %s conversation, requires explicit confirmation and opens the new member',async(lifecycle)=>{
     mocks.nativeRoom.mockImplementation(async(_room,path)=>path==='saved-sessions'?{sessions:[session,{...session,nativeSessionId:'other',title:'Already managed',unavailable:true}],nextOffset:null}:{member:{id:'new-member'}})
     const actions=setup(lifecycle)
-    if(lifecycle==='task')fireEvent.change(screen.getByLabelText('Task'),{target:{value:'Inspect fixture'}})
     fireEvent.click(screen.getByText('Choose fixture'));fireEvent.click(screen.getByRole('button',{name:'Existing conversation'}))
     fireEvent.click(await screen.findByRole('button',{name:/Original research/}))
     expect(screen.getByRole('button',{name:/Already managed/})).toBeDisabled()

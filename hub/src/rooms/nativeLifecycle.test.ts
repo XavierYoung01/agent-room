@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import { realpathSync } from 'node:fs'
 import { Database } from 'bun:sqlite'
 import { RoomStore } from './store'
+import { NATIVE_LIFECYCLE_SCHEMA_SQL } from './nativeLifecycle'
 import { HapiRoomDeliveryAdapter } from './hapiDeliveryAdapter'
 import { launchReservedNativeTask, launchReservedNativeTaskThroughRpc,
     inspectReservedNativeTaskThroughRpc, enrollReservedNativeTaskThroughRpc,
@@ -126,7 +127,7 @@ describe('native Room lifecycle v11 admission ledger', () => {
 
     it('migrates without classifying legacy members or starting a process', () => {
         const f = fixture()
-        expect((f.db.prepare('SELECT version FROM room_schema_meta').get() as { version: number }).version).toBe(14)
+        expect((f.db.prepare('SELECT version FROM room_schema_meta').get() as { version: number }).version).toBe(15)
         expect((f.db.prepare('SELECT COUNT(*) count FROM room_native_task_reservations').get() as { count: number }).count).toBe(0)
         expect(f.db.prepare('SELECT * FROM room_native_agent_profiles').all()).toEqual([])
         expect(f.db.prepare('SELECT * FROM room_native_manager_leases').all()).toEqual([])
@@ -997,6 +998,8 @@ describe('native Room lifecycle v11 admission ledger', () => {
         f.db.prepare(`INSERT INTO room_native_agent_profiles
             (member_id,room_id,lifecycle,context_policy_json,context_policy_revision,created_at,updated_at)
             VALUES (?,?,'permanent','{"mode":"off"}',1,1,1)`).run(f.manager,f.room.id)
+        f.db.exec('DROP TABLE room_native_task_reservations')
+        f.db.exec(NATIVE_LIFECYCLE_SCHEMA_SQL.slice(NATIVE_LIFECYCLE_SCHEMA_SQL.indexOf('CREATE TABLE room_native_task_reservations'),NATIVE_LIFECYCLE_SCHEMA_SQL.indexOf('CREATE TABLE room_native_member_operations')))
         f.db.exec(`DROP TABLE room_purge_jobs;
             ALTER TABLE room_native_agent_profiles DROP COLUMN restore_command_id;
             ALTER TABLE room_native_agent_profiles DROP COLUMN archive_command_id;
@@ -1017,7 +1020,7 @@ describe('native Room lifecycle v11 admission ledger', () => {
         const reopened = new RoomStore(f.db)
         expect(reopened.native.getDelegationPolicy('test', f.room.id).revision).toBe(1)
         expect(reopened.native.getAgentProfile('test',f.room.id,f.manager)).toMatchObject({lifecycle:'permanent',archivedAt:null})
-        expect((f.db.prepare('SELECT version FROM room_schema_meta').get() as { version: number }).version).toBe(14)
+        expect((f.db.prepare('SELECT version FROM room_schema_meta').get() as { version: number }).version).toBe(15)
         expect(f.db.prepare('SELECT action,state FROM room_native_member_operations WHERE command_id=?').get(migratedCommand)).toEqual({action:'stop',state:'stopped'})
         expect((f.db.prepare('PRAGMA foreign_key_check').all())).toEqual([])
         f.db.exec('ALTER TABLE room_native_task_reservations ADD COLUMN unexpected TEXT')
@@ -1153,7 +1156,8 @@ describe('reversible Task Agent archival', () => {
         seedHapiSession(f,receipt);f.store.native.bindTaskSession('test',receipt)
         const issue=f.store.prepareNativeTaskEnrollment('test',f.room.id,commandId)
         const member=f.store.activateNativeTaskEnrollment('test',f.room.id,commandId,issue.credentialId,issue.token,issue.hapiSessionId,'runner-1')
-        return {r,receipt,issue,member}
+        f.db.prepare('UPDATE room_native_task_reservations SET assignment_id=? WHERE room_id=? AND command_id=?').run(f.assignmentId,f.room.id,commandId)
+        return {r:{...r,assignmentId:f.assignmentId},receipt,issue,member}
     }
     it('archives without stopping, retains owner access, fences Room writes/reminders, and restores without replay',()=>{
         const f=fixture(true)
@@ -1212,7 +1216,7 @@ describe('reversible Task Agent archival', () => {
         const f=fixture(true)
         try {
             const a=enrolled(f)
-            const report=(nativeTurnId:string)=>f.store.completeWorkerAssignment(a.issue.token,{commandId:crypto.randomUUID(),assignmentId:a.r.assignmentId,nativeTurnId,status:'completed',outcome:'Done; see report',artifactIds:[]}).event
+            const report=(nativeTurnId:string)=>f.store.completeWorkerAssignment(a.issue.token,{commandId:crypto.randomUUID(),assignmentId:a.r.assignmentId!,nativeTurnId,status:'completed',outcome:'Done; see report',artifactIds:[]}).event
             const stored=()=>f.db.prepare('SELECT native_turn_id FROM room_assignments WHERE id=?').get(a.r.assignmentId)
             report('delivery-id'); expect(stored()).toEqual({native_turn_id:null})
             f.db.prepare(`INSERT INTO room_codex_bindings(member_id,room_id,thread_id,socket_path,control_epoch,state,state_at,updated_at,server_generation) VALUES (?,?,?,'private',0,'running',1,1,'generation')`).run(a.member.id,f.room.id,a.receipt.nativeSessionKey)
@@ -1232,11 +1236,11 @@ describe('reversible Task Agent archival', () => {
         const f=fixture(true)
         try {
             const manager=enrolled(f,true),a=enrolled(f)
-            f.store.completeWorkerAssignment(a.issue.token,{commandId:crypto.randomUUID(),assignmentId:a.r.assignmentId,status:'completed',outcome:'Done',artifactIds:[]})
+            f.store.completeWorkerAssignment(a.issue.token,{commandId:crypto.randomUUID(),assignmentId:a.r.assignmentId!,status:'completed',outcome:'Done',artifactIds:[]})
             expect(f.store.native.getAgentProfile('test',f.room.id,a.member.id)?.archivedAt).toBeNull()
             const pending=f.store.postHumanMessage('test',f.room.id,1,{commandId:crypto.randomUUID(),text:'@reusable-task queued',recipientIds:[a.member.id]}).deliveries[0]!
             f.db.prepare("UPDATE room_deliveries SET state='sending' WHERE id=?").run(pending.id)
-            const input={commandId:crypto.randomUUID(),assignmentId:a.r.assignmentId,outcome:'Accepted'}
+            const input={commandId:crypto.randomUUID(),assignmentId:a.r.assignmentId!,outcome:'Accepted'}
             expect(()=>f.store.finishNativeTaskClose(manager.issue.token,input)).toThrow('still being delivered')
             expect(f.db.prepare('SELECT status FROM room_assignments WHERE id=?').get(a.r.assignmentId)).toEqual({status:'reported'})
             expect(f.db.prepare('SELECT 1 FROM room_events WHERE command_id=?').get(input.commandId)).toBeNull()
@@ -1246,7 +1250,7 @@ describe('reversible Task Agent archival', () => {
             f.store.native.restoreArchivedAgent('test',f.room.id,1,a.member.id,crypto.randomUUID(),0,at)
             expect(f.store.finishNativeTaskClose(manager.issue.token,input).state).toBe('closed')
             expect(f.store.native.getAgentProfile('test',f.room.id,a.member.id)?.archivedAt).toBeNull()
-            expect(()=>f.store.completeWorkerAssignment(a.issue.token,{commandId:crypto.randomUUID(),assignmentId:a.r.assignmentId,status:'completed',outcome:'Again',artifactIds:[]})).toThrow('closed')
+            expect(()=>f.store.completeWorkerAssignment(a.issue.token,{commandId:crypto.randomUUID(),assignmentId:a.r.assignmentId!,status:'completed',outcome:'Again',artifactIds:[]})).toThrow('closed')
             expect(()=>f.store.native.archiveTaskAgent('test',f.room.id,1,manager.member.id,crypto.randomUUID(),0)).toThrow('task Agent')
             expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
         } finally {f.db.close()}
@@ -1321,4 +1325,46 @@ it('reserves adoption before launch across Rooms, keeps command idempotency and 
         expect(f.store.native.savedSessionUnavailable('machine-1','codex',resume.nativeSessionId,'b'.repeat(64))).toBe(false)
         expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
     }finally{f.db.close()}
+})
+
+describe('document-first delegation',()=>{
+    function enroll(f:ReturnType<typeof fixture>,r:ReturnType<typeof admit>['reservation']) {
+        if(r.lifecycle==='task')pin(f,r.commandId)
+        f.store.native.markLaunchStarted(f.room.id,r.commandId)
+        const receipt={roomId:f.room.id,commandId:r.commandId,memberId:r.memberId,launchNonce:r.launchNonce,
+            provider:'codex' as const,nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:STORE_FINGERPRINT,
+            hapiSessionId:crypto.randomUUID(),machineId:'machine-1',runnerGeneration:'runner-1'}
+        seedHapiSession(f,receipt);f.store.native.bindTaskSession('test',receipt)
+        const issue=f.store.prepareNativeTaskEnrollment('test',f.room.id,r.commandId)
+        const member=f.store.activateNativeTaskEnrollment('test',f.room.id,r.commandId,issue.credentialId,issue.token,issue.hapiSessionId,'runner-1')
+        return {member,issue,r}
+    }
+    it('creates distinct named workers, hands off visible documents, and archives without task registrations',()=>{
+        const f=fixture(true)
+        try {
+            const initial=f.db.prepare('SELECT COUNT(*) n FROM room_assignments').get()
+            const manager=enroll(f,f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'manager',displayName:'Manager',provider:'codex',workspace:'/tmp',machineId:'machine-1',contextPolicy:{mode:'off'}}).reservation)
+            f.store.native.setDelegationPolicy('test',f.room.id,1,0,{...policy,maxConcurrent:4,maxTotal:10})
+            const request={commandId:crypto.randomUUID(),provider:'codex' as const,workspace:'/tmp'}
+            const r=f.store.native.reserveTaskAgent('test',f.room.id,manager.issue.credentialId,request,'available').reservation
+            expect(r).toMatchObject({assignmentId:null,displayName:'Alex',maxTokens:10000})
+            expect(f.store.native.reserveTaskAgent('test',f.room.id,manager.issue.credentialId,request,'available').inserted).toBe(false)
+            const child=enroll(f,r)
+            const next=f.store.native.reserveTaskAgent('test',f.room.id,manager.issue.credentialId,{...request,commandId:crypto.randomUUID()},'available').reservation
+            expect(next.displayName).toBe('Casey')
+            expect(f.db.prepare('SELECT COUNT(*) n FROM room_assignments').get()).toEqual(initial)
+            const handoff=f.store.postWorkerMessage(manager.issue.token,{commandId:crypto.randomUUID(),recipientIds:[child.member.id],text:'@alex Read /tmp/docs/tasks/T-001/spec.md and execute it. [需处理]'})
+            expect(handoff.event.assignmentId).toBeNull()
+            expect(f.store.getDeliveryEnvelope(handoff.deliveries[0].id).text).not.toContain('room_complete')
+            const report=f.store.postWorkerMessage(child.issue.token,{commandId:crypto.randomUUID(),recipientIds:[manager.member.id],text:'@manager Done; /tmp/docs/tasks/T-001/worklog.md has the result. [需处理]'})
+            expect(report.event.kind).toBe('message')
+            const command={commandId:crypto.randomUUID(),agent:'alex'}
+            expect(()=>f.store.archiveTaskAgentForManager(child.issue.token,command)).toThrow()
+            expect(f.store.archiveTaskAgentForManager(manager.issue.token,command).archived).toBe(true)
+            expect(f.store.archiveTaskAgentForManager(manager.issue.token,command).archived).toBe(false)
+            expect(f.store.getSnapshot('test',f.room.id).members.find(m=>m.id===child.member.id)?.sessionId).toBe(child.member.sessionId)
+            expect(f.db.prepare("SELECT COUNT(*) n FROM room_events WHERE kind IN ('assignment_created','artifact_submitted','completion_reported')").get()).toEqual({n:0})
+            expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+        }finally{f.db.close()}
+    })
 })

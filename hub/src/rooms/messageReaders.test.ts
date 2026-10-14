@@ -80,8 +80,8 @@ describe('message readers schema14 and evidence',()=> {
         expect(f.store.postWorkerMessage(f.issued.token,body).event.payload.text).toBe(body.text)
     })
     it('task creation reports no startup prompt, one explicit handoff and reference-only forwarding',async()=>{
-        const f=fixture(),assignment=f.store.createNativeAssignment(f.issued.token,{commandId:uuid(),objective:'Private test',specPath:'/tmp/spec.md',acceptance:'done'})
-        const input={commandId:uuid(),assignmentId:String(assignment.event.payload.assignmentId),provider:'codex' as const,workspace:'/tmp',objective:'Private test',expectedOutput:'done',maxTokens:1000}
+        const f=fixture(),assignmentCount=f.db.query('SELECT count(*) n FROM room_assignments').get()
+        const input={commandId:uuid(),provider:'codex' as const,workspace:'/tmp',displayName:'Robin',maxTokens:1000}
         let launches=0
         const engine={launchNativeRoomTask:async(binding:any)=>{
             launches++
@@ -93,21 +93,23 @@ describe('message readers schema14 and evidence',()=> {
         },applySessionConfig:async()=>{},enrollNativeRoomTask:async(req:any)=>({hapiSessionId:req.hapiSessionId,credentialId:req.credentialId,runnerGeneration:'r1'})}
         const app=new Hono().route('/api',createRoomToolRoutes({rooms:f.store} as any,()=>null,'/tmp',undefined,undefined,undefined,undefined,()=>engine as any))
         const request=(path:string,body:any)=>app.request('/api/room-tools/'+path,{method:'POST',headers:{authorization:'Bearer '+f.issued.token,'content-type':'application/json'},body:JSON.stringify(body)})
-        const response=await request('task-agent',input);if(response.status!==200)console.error(await response.clone().text());expect(response.status).toBe(200)
+        const response=await request('create-agent',input);if(response.status!==200)console.error(await response.clone().text());expect(response.status).toBe(200)
         const created=await response.json() as any
-        expect(created.taskInput).toMatchObject({startupTaskInput:'not-sent',nextAction:'send_handoff',roomHandoff:null,assignmentId:input.assignmentId})
+        expect(created.handoff).toMatchObject({startupTaskInput:'not-sent',nextAction:'send_handoff',roomHandoff:null})
+        expect(created.handoff).not.toHaveProperty('assignmentId');expect(created.handoff.handle).toBe('robin')
+        expect(f.db.query('SELECT count(*) n FROM room_assignments').get()).toEqual(assignmentCount)
         expect(f.db.query('SELECT count(*) n FROM room_deliveries').get()).toEqual({n:0})
         const source=f.store.postWorkerMessage(f.issued.token,{commandId:uuid(),text:'@owner Complete private specification [仅通知]',recipientIds:[]}).event
-        const forward={commandId:uuid(),assignmentId:input.assignmentId,eventId:source.seq,to:created.taskInput.handle,reason:'Read original and execute this task',intent:'action'}
+        const forward={commandId:uuid(),eventId:source.seq,to:created.handoff.handle,reason:'Read original and execute this task',intent:'action'}
         const forwarded=await request('forward',forward);expect(forwarded.status).toBe(200)
         const sent=await forwarded.json() as any
         expect(sent.event.payload.text).not.toContain('Complete private specification');expect(sent.event.causeEventId).toBe(source.id)
-        expect(sent.event.assignmentId).toBe(input.assignmentId);expect(sent.deliveries).toHaveLength(1)
+        expect(sent.event.assignmentId).toBeNull();expect(sent.deliveries).toHaveLength(1)
         expect((await request('forward',forward)).status).toBe(200)
-        const duplicate=await (await request('task-agent',input)).json() as any
+        const duplicate=await (await request('create-agent',input)).json() as any
         expect(launches).toBe(1);expect(duplicate.inserted).toBe(false)
-        expect(duplicate.taskInput).toMatchObject({startupTaskInput:'not-sent',nextAction:'inspect_existing_handoff',roomHandoff:{eventId:sent.event.id,deliveryState:'pending',currentBinding:true}})
-        f.db.prepare('UPDATE room_members SET control_epoch=control_epoch+1 WHERE id=?').run(created.taskInput.memberId)
+        expect(duplicate.handoff).toMatchObject({startupTaskInput:'not-sent',nextAction:'inspect_existing_handoff',roomHandoff:{eventId:sent.event.id,deliveryState:'pending',currentBinding:true}})
+        f.db.prepare('UPDATE room_members SET control_epoch=control_epoch+1 WHERE id=?').run(created.handoff.memberId)
         expect(f.store.taskHandoffStatus(f.issued.token,input.commandId)).toMatchObject({nextAction:'inspect_existing_handoff',roomHandoff:{currentBinding:false}})
         const invalid=await request('forward',{...forward,commandId:uuid(),assignmentId:uuid()});expect(invalid.status).toBe(422)
         expect(f.db.query('SELECT count(*) n FROM room_deliveries').get()).toEqual({n:1})
@@ -234,7 +236,7 @@ describe('message readers schema14 and evidence',()=> {
         expect(f.db.query('SELECT id,state FROM room_deliveries ORDER BY id').all()).toEqual(deliveries)
         expect(restarted.getRoomEvent('test',f.room.id,later.event.id).payload.text).toContain('post migration')
         expect(restarted.getRoomEvent('test',f.room.id,p.event.id).payload.text).toContain('hello')
-        expect(f.db.query('SELECT version FROM room_schema_meta').get()).toEqual({version:14})
+        expect(f.db.query('SELECT version FROM room_schema_meta').get()).toEqual({version:15})
         expect(f.db.query('PRAGMA foreign_key_check').all()).toEqual([])
     })
 })
@@ -316,3 +318,16 @@ it('MCP multi forward accepts numbers or IDs once, rejects foreign/invalid batch
  expect(f.store.messageReaders('test',f.room.id,1,[a.event.id,b.event.id])).toEqual([]);
  expect((await send({commandId:uuid(),eventId:a.event.seq,reason:'single',to:'writer',intent:'notice'})).status).toBe(200);
 });
+
+it('data-preserving fallback refuses document-first creation and Manager archive without writes',async()=>{
+    const f=fixture(),before=f.db.query('SELECT * FROM room_native_task_reservations ORDER BY command_id').all()
+    const previous=process.env.AGENT_ROOM_NATIVE_FALLBACK;process.env.AGENT_ROOM_NATIVE_FALLBACK='1'
+    try {
+        const app=new Hono().route('/api',createRoomToolRoutes({rooms:f.store} as any,()=>null,'/tmp'))
+        for(const [path,body] of [['task-agent',{provider:'codex',workspace:'/tmp'}],['agent',{agent:'alex',action:'archive'}]] as const) {
+            const response=await app.request('/api/room-tools/'+path,{method:'POST',headers:{authorization:'Bearer '+f.issued.token,'content-type':'application/json'},body:JSON.stringify(body)})
+            expect(response.status).toBe(503)
+        }
+        expect(f.db.query('SELECT * FROM room_native_task_reservations ORDER BY command_id').all()).toEqual(before)
+    }finally{if(previous===undefined)delete process.env.AGENT_ROOM_NATIVE_FALLBACK;else process.env.AGENT_ROOM_NATIVE_FALLBACK=previous;f.db.close()}
+})

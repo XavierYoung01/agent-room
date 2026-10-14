@@ -236,6 +236,17 @@ export class ApiClient {
         return await res.json() as AuthResponse
     }
 
+    async getRoomArtifactInfo(roomId:string,artifactId:string):Promise<{displayPath:string;originalPath:string;mimeType:string;size:number}> {
+        return this.request(`/api/rooms/${encodeURIComponent(roomId)}/artifacts/${encodeURIComponent(artifactId)}/info`)
+    }
+    async downloadRoomArtifact(roomId:string,artifactId:string):Promise<Blob> {
+        const token = this.getToken?.() ?? this.token
+        const response = await fetch(this.buildUrl(`/api/rooms/${encodeURIComponent(roomId)}/artifacts/${encodeURIComponent(artifactId)}`),
+            {headers:token?{authorization:`Bearer ${token}`}:undefined,cache:'no-store'})
+        if(!response.ok)throw new Error('Saved file is unavailable')
+        return response.blob()
+    }
+
     async nativeRoom<T>(roomId:string,path:string,body?:unknown,method='POST'):Promise<T> {
         return this.request<T>(`/api/rooms/${encodeURIComponent(roomId)}/native/${path}`,
             body===undefined?undefined:{method,body:JSON.stringify(body)})

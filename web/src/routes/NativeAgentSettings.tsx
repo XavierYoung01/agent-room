@@ -10,12 +10,13 @@ import type { NativeRoomMember, NativeRoomState } from './NativeRoomAgents'
 type Policy = NonNullable<NativeRoomMember['profile']>['contextPolicy']
 type Delegation = NativeRoomState['delegation']['policy']
 
-export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,onContext,onDelegation,onRelease,onStop,runtime,skills}:{
+export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,onContext,onDelegation,onRelease,onStop,onSessionRename,runtime,skills}:{
     member:NativeRoomMember;delegation:NativeRoomState['delegation']|undefined;busy:boolean;workspace:string|null
     onConfig:(mode:PermissionMode)=>void;onContext:(policy:Policy)=>void;onDelegation:(policy:Delegation)=>void
-    onRelease:()=>void;onStop:()=>void;runtime?:ReactNode;skills?:ReactNode
+    onRelease:()=>void;onStop:()=>void;onSessionRename?:(title:string)=>void;runtime?:ReactNode;skills?:ReactNode
 }) {
     const rt = useRoomText()
+    const [sessionTitle,setSessionTitle]=useState(member.session?.metadata?.nativeSessionTitle??member.session?.metadata?.name??'')
     const policy=member.profile?.contextPolicy
     const [mode,setMode]=useState(policy?.mode??'off')
     const [threshold,setThreshold]=useState(policy&&policy.mode!=='off'?policy.triggerPercent:80)
@@ -23,6 +24,13 @@ export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,o
     const percent=context?Math.min(100,Math.max(0,context.usedTokens/context.windowTokens*100)):null
     const disabled=busy||!member.session?.active
     return <div className="mt-5 space-y-4">
+        {onSessionRename?<SettingsSection><SettingsRow label={rt("Session name")} trailing={<div className="flex w-48 min-w-0 items-center gap-2">
+            <input className="ui-field min-w-0 flex-1" aria-label={rt("Session name")} maxLength={512} value={sessionTitle} onChange={event=>setSessionTitle(event.target.value)}
+                disabled={disabled||member.session?.metadata?.nativeSessionRenameVersion!==1}/>
+            <button type="button" className="ui-button ui-button-ghost shrink-0" disabled={disabled||!sessionTitle.trim()||member.session?.metadata?.nativeSessionRenameVersion!==1}
+                onClick={()=>onSessionRename(sessionTitle.trim())}>{rt("Save")}</button></div>}/>
+            {member.session?.active&&member.session.metadata?.nativeSessionRenameVersion!==1?<p className="px-3 pb-3 text-xs text-[var(--app-hint)]">{rt("Resume this Agent to rename its session.")}</p>:null}
+        </SettingsSection>:null}
         <SettingsSection>
             <SettingsRow label={rt("Permissions")} description={member.provider==='codex'&&member.session?.thinking?rt("Applies to the next turn."):undefined} trailing={
                 <ChoiceSelect label={rt("Agent permission mode")} value={member.session?.permissionMode??''} placeholder={rt("Not reported")} disabled={disabled}
@@ -46,9 +54,9 @@ export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,o
             <div className="flex justify-end px-3 py-2"><button type="button" className="ui-button" disabled={busy||mode!=='off'&&(!Number.isFinite(threshold)||threshold<40||threshold>100||!Number.isInteger(threshold))}
                 onClick={()=>onContext(mode==='off'?{mode:'off'}:{mode:'automatic',triggerPercent:threshold,reserveTokens:policy?.mode==='automatic'?policy.reserveTokens:8000})}>{rt("Save")}</button></div>
         </SettingsSection>:null}
-        {member.kind==='manager'?<SettingsSection><SettingsSwitch label={rt("Task delegation")} checked={delegation?.policy.managerMayCreateTaskAgents??false}
+        {member.kind==='manager'?<SettingsSection><SettingsSwitch label={rt("Agent delegation")} checked={delegation?.policy.managerMayCreateTaskAgents??false}
             disabled={busy||!workspace||!delegation} onChange={checked=>{if(delegation)onDelegation({...delegation.policy,managerMayCreateTaskAgents:checked})}}/>
-            <SettingsRow label={rt("Task Agent provider")} trailing={<ChoiceSelect label={rt("Task Agent provider")} className="w-40"
+            <SettingsRow label={rt("Delegated Agent provider")} trailing={<ChoiceSelect label={rt("Delegated Agent provider")} className="w-40"
                 value={delegation?.policy.allowedProviders.length===1?delegation.policy.allowedProviders[0]:delegation?.policy.allowedProviders.length===2?'either':''}
                 placeholder={rt("None allowed")} options={[{value:'claude',label:'Claude'},{value:'codex',label:'Codex'},{value:'either',label:rt("Either")}]}
                 disabled={busy||!workspace||!delegation} onChange={value=>{if(delegation)onDelegation({...delegation.policy,allowedProviders:value==='either'?['claude','codex']:[value as 'claude'|'codex']})}}/>}/>

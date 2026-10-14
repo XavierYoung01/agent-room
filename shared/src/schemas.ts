@@ -67,7 +67,9 @@ export const MetadataSchema = z.object({
     claudeNativeIdentitySource: z.literal('sdk-session-start').optional(),
     roomSkillPreferences: RoomSkillPreferencesSchema.optional(),
     nativeRoomSkillsCatalogVersion: z.literal(1).optional(),
-    nativeRoomProtocolVersion: z.literal(2).optional(),
+    nativeSessionRenameVersion: z.literal(1).optional(),
+    nativeSessionTitle: z.string().max(512).optional(),
+    nativeRoomProtocolVersion: z.union([z.literal(2), z.literal(3)]).optional(),
     nativeRoomNoticeProtocolVersion: z.literal(1).optional(),
     nativeRoomContext:z.object({nativeSessionId:z.string(),usedTokens:z.number().nonnegative(),windowTokens:z.number().positive(),observedAt:z.number(),source:z.enum(['claude-sdk','codex-app-server']),measurementId:z.string()}).nullable().optional(),
     // Parent HAPI session id when this session was created by message-level fork

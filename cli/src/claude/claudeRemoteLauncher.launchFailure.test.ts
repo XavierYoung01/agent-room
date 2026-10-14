@@ -114,7 +114,7 @@ describe('claudeRemoteLauncher launch-failure recovery', () => {
         Object.assign(client,{sessionId:'private-hapi',getMetadata:()=>metadata,flush:()=>flush});
         const session=makeSession(queue,client);
         runner.notify.mockImplementation(async()=>{
-            expect(metadata.nativeRoomProtocolVersion).toBe(2);
+            expect(metadata.nativeRoomProtocolVersion).toBe(3);
             return {};
         });
         const input=vi.fn();
@@ -125,7 +125,7 @@ describe('claudeRemoteLauncher launch-failure recovery', () => {
         const {claudeRemoteLauncher}=await import('./claudeRemoteLauncher');
         const run=claudeRemoteLauncher(session);
         try {
-            await vi.waitFor(()=>expect(metadata.nativeRoomProtocolVersion).toBe(2));
+            await vi.waitFor(()=>expect(metadata.nativeRoomProtocolVersion).toBe(3));
             expect(runner.notify).not.toHaveBeenCalled();expect(input).not.toHaveBeenCalled();
             ack();await run;
             expect(runner.notify).toHaveBeenCalledOnce();expect(input).toHaveBeenCalledOnce();

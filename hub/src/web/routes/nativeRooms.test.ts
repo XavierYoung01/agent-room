@@ -27,11 +27,12 @@ function fixture(directory='/tmp') {
     let skillFailure=false
     let afterSkillCatalog = () => {}
     let skillNames=[{name:"project-docs",description:"Project records"},{name:"frontend-design",description:"UI"}]
+    const renameRequests:Array<{sessionId:string;nativeSessionId:string;title:string}>=[]
     const configRequests:Array<{sessionId:string;config:unknown}>=[]
     const pageRequests:Array<{sessionId:string;options:unknown}>=[]
     const fileRequests:Array<{sessionId:string;path:string}>=[]
     const savedRequests:Array<{workspace:string}>=[]
-    let nativeSession: { active: boolean; thinking: boolean; thinkingAt: number; activeTurnStartedAt?:number|null; id: string; metadata?:{path:string;flavor?:string;capabilities?:{concurrentClients:boolean}} } | null = null
+    let nativeSession: { active: boolean; thinking: boolean; thinkingAt: number; activeTurnStartedAt?:number|null; id: string; metadata?:{nativeSessionRenameVersion?:1;path:string;flavor?:string;capabilities?:{concurrentClients:boolean}} } | null = null
     let abortError: Error | null = null
     let aborts = 0
     let onInspect = () => {}
@@ -42,6 +43,7 @@ function fixture(directory='/tmp') {
         getSessionByNamespace: () => nativeSession,
         getSessions: () => nativeSession ? [nativeSession] : [],
         nativeSessionRoomOwner: (sessionId:string,namespace:string) => rooms.nativeSessionRoomOwner(namespace,sessionId),
+        renameNativeSession:async(sessionId:string,nativeSessionId:string,title:string)=>{renameRequests.push({sessionId,nativeSessionId,title});return {nativeSessionId,title}},
         applySessionConfig: async(sessionId:string,config:unknown) => {configRequests.push({sessionId,config})},
         getMessagesPage: (sessionId:string,options:unknown) => {
             pageRequests.push({sessionId,options})
@@ -66,6 +68,7 @@ function fixture(directory='/tmp') {
     app.route('/',createNativeRoomsRoutes({rooms} as Store,()=>engine))
     const input = { commandId:crypto.randomUUID(),role:'worker',displayName:'Worker',provider:'codex',workspace:'/private/tmp',machineId:'machine' }
     return {db,rooms,room,app,input,onSkills:(fn:()=>void)=>{afterSkillCatalog=fn},skillRequests,setSkillSource:(source:string|undefined)=>{skillSource=source},setSkillFailure:(failed:boolean)=>{skillFailure=failed},setSkillNames:(names:typeof skillNames)=>{skillNames=names},pageRequests,fileRequests,configRequests,savedRequests,launches:()=>launches,stops:()=>stops,
+        renameRequests,
         setNativeSession: (value: typeof nativeSession) => { nativeSession = value },
         setDefaultReported:(value:boolean)=>{defaultReported=value},
         inspections,setStopOutcome:(value:'stopped'|'unknown')=>{stopOutcome=value},
@@ -135,6 +138,21 @@ describe('native Room owner API',()=> {
             expect((await f.app.request(`/rooms/${f.room.id}/native/agents/${crypto.randomUUID()}/session`)).status).toBe(404)
             const other=f.rooms.createRoom('test',1,{commandId:crypto.randomUUID(),name:'Other',directory:'/tmp',arrangement:''}).snapshot.room
             expect((await f.app.request(`/rooms/${other.id}/native/agents/${member.id}/messages`)).status).toBe(404)
+            const rename=(value:unknown,headers:Record<string,string>={})=>f.app.request(path+'/session-name',{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(value)})
+            const title={expectedControlEpoch:member.controlEpoch,title:'Native - Reader'}
+            expect((await rename(title)).status).toBe(409) // legacy wrapper: no fabricated success
+            f.setNativeSession({id:receipt.hapiSessionId,active:true,thinking:false,thinkingAt:0,metadata:{path:'/tmp',flavor:'codex',nativeSessionRenameVersion:1,capabilities:{concurrentClients:true}}})
+            expect((await rename(title,{uid:'2'})).status).toBe(403)
+            expect((await rename(title,{ns:'other'})).status).toBe(404)
+            expect((await rename({...title,expectedControlEpoch:member.controlEpoch+1})).status).toBe(409)
+            expect((await rename({...title,title:'bad\nname'})).status).toBe(422)
+            expect(f.renameRequests).toEqual([])
+            expect((await rename(title)).status).toBe(200)
+            expect(f.renameRequests).toEqual([{sessionId:receipt.hapiSessionId,nativeSessionId:receipt.nativeSessionKey,title:title.title}])
+            f.onInspect(()=>{f.db.prepare('UPDATE room_members SET control_epoch=control_epoch+1 WHERE id=?').run(member.id)})
+            expect((await rename(title)).status).toBe(409)
+            expect(f.renameRequests).toHaveLength(1)
+            f.db.prepare('UPDATE room_members SET control_epoch=? WHERE id=?').run(member.controlEpoch,member.id);f.onInspect(()=>{})
             const configure=(value:unknown,headers:Record<string,string>={})=>f.app.request(path+'/config',{method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(value)})
             const config={expectedControlEpoch:member.controlEpoch,permissionMode:'yolo'}
             expect((await configure(config,{uid:'2'})).status).toBe(403)
