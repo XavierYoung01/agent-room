@@ -1,9 +1,18 @@
 # Agent Room
 
-A Room-first website/PWA for collaborating with Claude and Codex Agents. Rooms own
+A Room-first website/PWA for collaborating with Claude, Codex and Pi Agents. Rooms own
 the workspace, roster and communication. Each Agent keeps its original provider
 session and bound HAPI identity. Independent Sessions/Workspaces pages, native
 mobile applications and Web Terminal integration are retired.
+
+## Supported agents
+
+| Agent | Room native provider | Runner adapter | Notes |
+| --- | --- | --- | --- |
+| Claude | yes | Claude Agent SDK | Native Room member; sessions keep their provider identity. |
+| Codex | yes | Codex App Server | Native Room member; sessions keep their provider identity. |
+| Pi | yes | Pi runtime | Native Room member. Create a new Pi conversation; adopting an external Pi session is not supported. |
+| Antigravity (`agy`) | no | Antigravity adapter | Runner session flavor only; it is not a Room-native provider and cannot be created as a native Room member. |
 
 ```text
 Web / PWA
@@ -14,7 +23,9 @@ Room Hub -- identities, permissions, messages, delivery and receipts
     v
 Local Runner -- provider adapters
     |-- Codex App Server
-    `-- Claude Agent SDK
+    |-- Claude Agent SDK
+    |-- Pi runtime
+    `-- Antigravity (agy) session adapter
 ```
 
 ## Development
