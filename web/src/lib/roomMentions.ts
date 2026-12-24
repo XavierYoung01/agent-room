@@ -15,7 +15,7 @@ function visibleMentionText(text: string): string {
 export function resolveRoomMentions(text: string, members: RoomMember[]): RoomMember[] {
     const visible = visibleMentionText(text).toLocaleLowerCase()
     const active = members.filter(member => member.state !== 'removed')
-    const knownHandles = active.map(roomMentionHandle)
+    const knownHandles = active.flatMap(member => [roomMentionHandle(member), member.displayName.trim().toLocaleLowerCase().replace(/\s+/g, '-')])
     const handles = new Set<string>()
     for (const match of visible.matchAll(/(?:^|[^\p{L}\p{N}_@-])@([\p{L}\p{N}_-]+)(?=$|[^\p{L}\p{N}_-])/gu)) {
         if (!match[1]) continue
@@ -29,11 +29,12 @@ export function resolveRoomMentions(text: string, members: RoomMember[]): RoomMe
     }
     return members.filter((member) => {
         if (member.state === 'removed') return false
-        return handles.has(roomMentionHandle(member))
+        return handles.has(roomMentionHandle(member)) || handles.has(member.displayName.trim().toLocaleLowerCase().replace(/\s+/g, '-'))
     })
 }
 
-export function roomMentionHandle(member: Pick<RoomMember, 'displayName'>): string {
+export function roomMentionHandle(member: Pick<RoomMember, 'displayName'> & Partial<Pick<RoomMember, 'kind'>>): string {
+    if (member.kind === 'manager') return 'manager'
     return member.displayName.trim().toLocaleLowerCase().replace(/\s+/g, '-')
 }
 

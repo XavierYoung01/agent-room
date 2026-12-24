@@ -63,6 +63,8 @@ vi.mock('./titleExtension', () => ({
     materializePiTitleExtension: vi.fn(async () => '/materialized/hapi-title-extension.ts'),
 }));
 
+vi.mock('@/agent/agentLaunchCommand', () => ({ getAgentLaunchCommand: () => 'pi' }));
+
 vi.mock('./piTransport', () => ({
     PiTransport: class {
         constructor(options: TransportOptions) {

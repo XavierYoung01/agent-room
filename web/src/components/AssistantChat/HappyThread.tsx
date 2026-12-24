@@ -16,6 +16,7 @@ import { HappyAssistantMessage } from '@/components/AssistantChat/messages/Assis
 import { HappyUserMessage } from '@/components/AssistantChat/messages/UserMessage'
 import { HappySystemMessage } from '@/components/AssistantChat/messages/SystemMessage'
 import { ConversationEmptyState } from '@/components/ConversationEmptyState'
+import { ConversationLoadingStatus } from '@/components/ConversationLoadingStatus'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/Spinner'
 import { useTerminalToolDisplayMode } from '@/hooks/useTerminalToolDisplayMode'
@@ -601,6 +602,7 @@ export function HappyThread(props: {
     useTransientScrollbar(viewportRef, 'right')
     const contentRef = useRef<HTMLDivElement | null>(null)
     const [pullToLoadState, setPullToLoadState] = useState<PullToLoadState>('idle')
+    const [historyLoading, setHistoryLoading] = useState(false)
     const [showScrollToBottom, setShowScrollToBottom] = useState(false)
     const pullToLoadStateRef = useRef<PullToLoadState>('idle')
     const shareTurnIdRef = useRef(0)
@@ -710,6 +712,7 @@ export function HappyThread(props: {
     }, [])
 
     const settlePendingLoad = useCallback((result: OlderHistoryLoadResult) => {
+        setHistoryLoading(false)
         const resolve = pendingLoadResolveRef.current
         pendingLoadResolveRef.current = null
         pendingLoadPromiseRef.current = null
@@ -997,17 +1000,17 @@ export function HappyThread(props: {
                 wheelIntentUntil = 0
                 return
             }
-            // One trigger per gesture: a trackpad swipe is a burst of wheel
-            // events. Remember the gesture before the following scroll event
-            // so an approach from outside the preload area is also classified
-            // as explicit user intent.
+            // Remember upward intent even before the viewport reaches the
+            // preload area. A pending page consumes the wheel burst, but once
+            // it settles a new wheel event may load again at unchanged top.
             const now = Date.now()
             if (now - lastWheelAt > WHEEL_GESTURE_GAP_MS) {
                 wheelLatched = false
             }
             lastWheelAt = now
             wheelIntentUntil = now + WHEEL_GESTURE_GAP_MS
-            if (!needsViewportCoverageRef.current() || wheelLatched) {
+            const pageSettled = historyLoaderRef.current.phase === 'idle' && !pendingLoadPromiseRef.current
+            if (!needsViewportCoverageRef.current() || (wheelLatched && !pageSettled)) {
                 return
             }
             wheelLatched = true
@@ -1465,6 +1468,10 @@ export function HappyThread(props: {
             return Promise.resolve('terminal-stop')
         }
 
+        if (source !== 'coverage' && atBottomRef.current) {
+            atBottomRef.current = false
+            onViewModeChangeRef.current('history')
+        }
         clearCoverageCheckTimer()
         clearFailureRetryTimer()
         const runId = state.runId + 1
@@ -1479,6 +1486,7 @@ export function HappyThread(props: {
             pendingLoadResolveRef.current = resolve
         })
         pendingLoadPromiseRef.current = loadPromise
+        setHistoryLoading(true)
         startHistoryLoadAttemptRef.current(runId)
         return loadPromise
     }, [
@@ -1725,27 +1733,9 @@ export function HappyThread(props: {
             onNestedScrollFollowChange: handleNestedScrollFollowChange,
             loadOlderMessagesPreservingScroll: loadOlderFromConsumer
         }}>
-            <ThreadPrimitive.Root className="flex min-h-0 flex-1 flex-col relative">
-                {!props.isSyncingTail && (
-                    props.isLoadingMoreMessages || pullToLoadState !== 'idle'
-                ) ? (
-                    <div
-                        role="status"
-                        aria-live="polite"
-                        className="pointer-events-none absolute left-1/2 top-3 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--app-border)] bg-[var(--app-bg)]/90 px-2.5 py-1 text-xs text-[var(--app-hint)] shadow-sm backdrop-blur"
-                    >
-                        {props.isLoadingMoreMessages ? (
-                            <Spinner size="sm" label={null} className="text-current" />
-                        ) : null}
-                        <span>
-                            {props.isLoadingMoreMessages
-                                ? t('misc.loading')
-                                : pullToLoadState === 'ready'
-                                    ? t('misc.releaseToLoadOlder')
-                                    : t('misc.pullToLoadOlder')}
-                        </span>
-                    </div>
-                ) : null}
+            <ThreadPrimitive.Root className="flex min-h-0 flex-1 flex-col relative" aria-busy={props.isSyncingTail || props.isLoadingMoreMessages || historyLoading}>
+                <ConversationLoadingStatus syncing={props.isSyncingTail} loaded={props.hasLoadedMessages === true}
+                    loadingMore={props.isLoadingMoreMessages || historyLoading} pullState={pullToLoadState}/>
                 <ThreadPrimitive.Viewport
                     asChild
                     autoScroll={false}
@@ -1760,7 +1750,7 @@ export function HappyThread(props: {
                     >
                         <div ref={contentRef} className="chat-scroll-content mx-auto w-full max-w-content min-w-0 p-3">
                             <div ref={topSentinelRef} className="h-px w-full" aria-hidden="true" />
-                            {props.rawMessagesCount === 0 && !props.messagesWarning ? <ConversationEmptyState loaded={props.hasLoadedMessages === true} /> : null}
+                            {props.rawMessagesCount === 0 && !props.messagesWarning && (props.hasLoadedMessages === true || !props.isSyncingTail) ? <ConversationEmptyState loaded={props.hasLoadedMessages === true} /> : null}
                             {props.messagesWarning ? (
                                 <div className="mb-3 rounded-md bg-amber-500/10 p-2 text-xs">
                                     {props.messagesWarning}

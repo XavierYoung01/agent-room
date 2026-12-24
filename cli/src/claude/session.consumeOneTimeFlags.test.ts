@@ -7,7 +7,8 @@ function makeSession(claudeArgs: string[] | undefined): Session {
         client: {
             updateMetadata() {},
             keepAlive() {},
-            emitMessagesConsumed() {}
+            emitMessagesConsumed() {},
+            rpcHandlerManager: { registerHandler() {} }
         } as never,
         path: '/tmp',
         logPath: '/tmp/test.log',

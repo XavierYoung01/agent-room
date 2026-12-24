@@ -48,7 +48,7 @@ function editDistanceAtMostTwo(left: string, right: string): boolean {
 }
 
 export function requireKnownMentionHandles(text: string, members: RoomMember[], historicalHandles: string[] = []): string[] {
-    const active = new Set(members.filter(member => member.state !== 'removed').map(roomMemberHandle))
+    const active = new Set(members.filter(member => member.state !== 'removed').flatMap(roomMemberHandles))
     const previous = new Set(historicalHandles.map(handle => handle.toLocaleLowerCase()))
     // @owner / @房主 address the human owner: known, but never a delivery target.
     const owner = new Set<string>(ROOM_OWNER_MENTION_HANDLES)
@@ -58,15 +58,20 @@ export function requireKnownMentionHandles(text: string, members: RoomMember[], 
     return unknown.map(handle => `@${handle} is not a room member; no agent was notified for this handle.`)
 }
 
-export function roomMemberHandle(member: Pick<RoomMember, 'displayName'>): string {
+export function roomMemberHandle(member: Pick<RoomMember, 'displayName'> & Partial<Pick<RoomMember, 'kind'>>): string {
+    if (member.kind === 'manager') return 'manager'
     return member.displayName.trim().toLocaleLowerCase().replace(/\s+/g, '-')
 }
 
+export function roomMemberHandles(member: Pick<RoomMember, 'displayName'> & Partial<Pick<RoomMember, 'kind'>>): string[] {
+    return [...new Set([roomMemberHandle(member), member.displayName.trim().toLocaleLowerCase().replace(/\s+/g, '-')])]
+}
+
 export function roomMentionedMembers(text: string, members: RoomMember[]): RoomMember[] {
-    const handles = new Set(roomMentionHandles(text, members.filter(member => member.state !== 'removed').map(roomMemberHandle)))
+    const handles = new Set(roomMentionHandles(text, members.filter(member => member.state !== 'removed').flatMap(roomMemberHandles)))
     return members.filter(member => {
         if (member.state === 'removed') return false
-        return handles.has(roomMemberHandle(member))
+        return roomMemberHandles(member).some(handle => handles.has(handle))
     })
 }
 

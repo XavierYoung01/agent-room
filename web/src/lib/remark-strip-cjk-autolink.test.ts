@@ -54,6 +54,16 @@ describe('remarkStripCjkAutolink', () => {
         expect(paragraph.children[2].value).toBe('。')
     })
 
+    it.each(['（需登录）。后面的说明', '，查看报告。', '。下一句', '；然后继续', '【详情】说明', '！注意', '　后文'])('leaves Chinese prose outside the link: %s', suffix => {
+        const url = 'https://example.com/报告?q=估值#结论'
+        const tree = makeAutolink(url + suffix)
+        transform(tree)
+        const paragraph = tree.children[0]
+        expect(paragraph.children[1].url).toBe(url)
+        expect(paragraph.children[1].children![0].value).toBe(url)
+        expect(paragraph.children[2].value).toBe(suffix)
+    })
+
     it('strips multiple trailing CJK punctuation characters', () => {
         const tree = makeAutolink('https://example.com，。')
         transform(tree)

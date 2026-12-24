@@ -152,7 +152,8 @@ function applyGetState(
     }
 
     if (data.sessionId) {
-        session.updateMetadata((meta) => ({ ...meta, piSessionId: data.sessionId }));
+        session.updateMetadata((meta) => ({ ...meta, piSessionId: data.sessionId,
+            ...(session.client.nativeRoomEnrollment ? {piNativeIdentitySource:'rpc-get-state' as const,nativeSessionRenameVersion:1 as const} : {}) }));
         logger.debug(`[pi] Session ID persisted to metadata: ${data.sessionId}`);
     }
 
@@ -419,6 +420,13 @@ async function publishPiTurnUsage(
     // overwriting a later turn's usage state.
     if (!isLatestRequest()) return;
 
+    if (contextUsage && contextUsage.contextWindow && session.client.nativeRoomEnrollment) {
+        const nativeId = session.client.getMetadata()?.piSessionId;
+        if (nativeId) session.updateMetadata(meta => ({...meta,nativeRoomContext:{
+            nativeSessionId:nativeId,usedTokens:contextUsage!.tokens,windowTokens:contextUsage!.contextWindow!,
+            observedAt:Date.now(),source:'pi-rpc',measurementId:crypto.randomUUID(),model:session.currentModel??undefined
+        }}));
+    }
     const usageMessage = convertPiTurnUsage(event, contextUsage);
     if (!usageMessage) return;
 
@@ -841,6 +849,8 @@ export function wireTransportEvents(
         } else if (event.type === 'summarization_retry_finished') {
             maintenanceActive.delete('summary');
         }
+        if ((event.type === 'message_start' || event.type === 'message_end') && 'message' in event)
+            session.client.roomMessageReads?.observePi(event.message);
         lifecycleTimeline.emit(event, session);
         sendMessages(assistantMessageAccumulator.handleEvent(event));
 

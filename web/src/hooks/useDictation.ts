@@ -1,3 +1,4 @@
+import { dictationErrorMessage } from './dictationError'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ApiClient } from '@/api/client'
 import type { ConversationStatus } from '@/realtime/types'
@@ -54,6 +55,7 @@ export function useDictation(config: {
     const [status, setStatus] = useState<ConversationStatus>('disconnected')
     const [error, setError] = useState<string | null>(null)
     const recorderRef = useRef<MediaRecorder | null>(null)
+    const [recordingStream, setRecordingStream] = useState<MediaStream | null>(null)
     const streamRef = useRef<MediaStream | null>(null)
     const chunksRef = useRef<Blob[]>([])
     const mountedRef = useRef(true)
@@ -63,6 +65,7 @@ export function useDictation(config: {
     const stopTracks = useCallback(() => {
         streamRef.current?.getTracks().forEach((track) => track.stop())
         streamRef.current = null
+        if (mountedRef.current) setRecordingStream(null)
     }, [])
 
     const start = useCallback(async () => {
@@ -83,6 +86,7 @@ export function useDictation(config: {
             const mimeType = preferredMimeType()
             const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream)
             streamRef.current = stream
+            setRecordingStream(stream)
             recorderRef.current = recorder
             chunksRef.current = []
             recorder.ondataavailable = (event) => {
@@ -122,7 +126,7 @@ export function useDictation(config: {
                     setStatus('disconnected')
                 } catch (transcriptionError) {
                     if (!mountedRef.current) return
-                    setError(transcriptionError instanceof Error ? transcriptionError.message : 'Transcription failed')
+                    setError(dictationErrorMessage(transcriptionError, 'Transcription failed'))
                     setStatus('error')
                 } finally {
                     transcribingRef.current = false
@@ -170,6 +174,6 @@ export function useDictation(config: {
     }, [stopTracks])
 
     return config.mode === 'realtime'
-        ? realtime
-        : { supported: standardSupported, status, error, partialTranscript: '', toggle }
+        ? { ...realtime, recordingStream: null }
+        : { supported: standardSupported, status, error, partialTranscript: '', toggle, recordingStream }
 }

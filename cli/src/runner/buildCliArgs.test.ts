@@ -3,7 +3,22 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { buildCliArgs, classifyRecoveredProcessGeneration, createSpawnDeduplicator, releaseRecoveredSpawnDedupe } from './run'
+import { buildCliArgs, classifyRecoveredProcessGeneration, createSpawnDeduplicator, effectiveWebhookTimeoutMs, releaseRecoveredSpawnDedupe } from './run'
+import type { SpawnSessionOptions } from '@/modules/common/rpcTypes'
+
+describe('native Room resume webhook timeout', () => {
+    const nativeRoomTask = {} as NonNullable<SpawnSessionOptions['nativeRoomTask']>
+
+    it('gives an exact Room resume time to replay native history', () => {
+        expect(effectiveWebhookTimeoutMs(15_000, { nativeRoomTask, resumeSessionId: 'existing' })).toBe(120_000)
+        expect(effectiveWebhookTimeoutMs(180_000, { nativeRoomTask, resumeSessionId: 'existing' })).toBe(180_000)
+    })
+
+    it('keeps the configured timeout for other launches', () => {
+        expect(effectiveWebhookTimeoutMs(15_000, { nativeRoomTask })).toBe(15_000)
+        expect(effectiveWebhookTimeoutMs(15_000, { resumeSessionId: 'existing' })).toBe(15_000)
+    })
+})
 
 describe('buildCliArgs', () => {
     it('can resume a stopped shared root immediately without clearing its neighboring root', async () => {

@@ -97,3 +97,15 @@ describe('useCodexModels query scoping', () => {
         ])
     })
 })
+
+it('refreshes the native catalog when settings reopen, even with a populated cache',async()=>{
+ const getMachineCodexModels=vi.fn().mockResolvedValueOnce({success:true,models:[{id:'old',displayName:'Old'}]}).mockResolvedValue({success:true,models:[{id:'new',displayName:'New'}]})
+ const api={getMachineCodexModels} as unknown as ApiClient,client=createQueryClient(),w=wrapper(client)
+ const first=renderHook(()=>useCodexModels({api,machineId:'machine-reopen',enabled:true}),{wrapper:w})
+ await waitFor(()=>expect(first.result.current.models[0]?.id).toBe('old'))
+ first.unmount()
+ const second=renderHook(()=>useCodexModels({api,machineId:'machine-reopen',enabled:true}),{wrapper:w})
+ await waitFor(()=>expect(second.result.current.models[0]?.id).toBe('new'))
+ expect(getMachineCodexModels).toHaveBeenCalledTimes(2)
+ second.unmount();client.clear()
+})

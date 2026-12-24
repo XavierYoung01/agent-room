@@ -1,3 +1,4 @@
+import { dictationErrorMessage } from './dictationError'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { CommitStrategy, useScribe } from '@elevenlabs/react'
 import {
@@ -67,7 +68,7 @@ export function useRealtimeDictation(config: {
         resolveElevenLabsCommitRef.current = null
         sessionRef.current?.cancel()
         sessionRef.current = null
-        setError(value instanceof Error ? value.message : 'Realtime transcription failed')
+        setError(dictationErrorMessage(value, 'Realtime transcription failed'))
         setStatus('error')
     }, [])
 

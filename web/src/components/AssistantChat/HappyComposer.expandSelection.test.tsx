@@ -4,7 +4,7 @@ import {
     useLocalRuntime,
 } from '@assistant-ui/react'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import type { Ref } from 'react'
+import { useState, type Ref } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { HappyComposer } from './HappyComposer'
 
@@ -67,14 +67,17 @@ vi.mock('@/lib/use-translation', () => ({
 }))
 
 const adapter: ChatModelAdapter = {
-    async *run() {},
+    run: vi.fn(async function* () {}),
 }
 
-function TestRuntime(props: { withSettings?: boolean }) {
+function TestRuntime(props: { withSettings?: boolean; roomMode?: boolean }) {
     const runtime = useLocalRuntime(adapter)
+    const [, refresh] = useState(0)
     return (
         <AssistantRuntimeProvider runtime={runtime}>
+            <button type="button" onClick={() => refresh(value => value+1)}>Simulate Room refresh</button>
             <HappyComposer
+                roomMode={props.roomMode}
                 agentFlavor={props.withSettings ? 'claude' : undefined}
                 onPermissionModeChange={props.withSettings ? () => {} : undefined}
             />
@@ -91,6 +94,7 @@ function TestRuntime(props: { withSettings?: boolean }) {
 
 describe('HappyComposer plain-text expansion', () => {
     beforeEach(() => {
+        vi.mocked(adapter.run).mockClear()
         localStorage.clear()
         localStorage.setItem('hapi.composer.richMentions', '0')
     })
@@ -159,5 +163,30 @@ describe('HappyComposer plain-text expansion', () => {
 
         fireEvent.pointerDown(screen.getByRole('button', { name: 'Outside action' }))
         expect(screen.queryByText('misc.permissionMode')).not.toBeInTheDocument()
+    })
+})
+
+describe('HappyComposer IME',()=>{
+    beforeEach(()=>{vi.mocked(adapter.run).mockClear();localStorage.clear()})
+    it.each([false,true])('preserves composition across runtime refresh and confirms without sending (expanded=%s)',async expanded=>{
+        render(<TestRuntime roomMode />)
+        if(expanded)fireEvent.click(screen.getByRole('button',{name:'Expand message editor'}))
+        const input=screen.getByRole('textbox') as HTMLTextAreaElement
+        fireEvent.compositionStart(input)
+        for(const text of ['n','ni','nihao']){
+            fireEvent.input(input,{target:{value:text},data:text,isComposing:true,inputType:'insertCompositionText'})
+            expect(input.value).toBe(text)
+            fireEvent.click(screen.getByRole('button',{name:'Simulate Room refresh'}))
+            expect(input.value).toBe(text)
+        }
+        fireEvent.keyDown(input,{key:'Enter',isComposing:false})
+        expect(adapter.run).not.toHaveBeenCalled()
+        fireEvent.compositionEnd(input,{data:'你好',target:{value:'你好'}})
+        fireEvent.input(input,{target:{value:'你好'},data:'你好',isComposing:false,inputType:'insertText'})
+        fireEvent.keyDown(input,{key:'Enter',keyCode:229,isComposing:false})
+        expect(adapter.run).not.toHaveBeenCalled()
+        expect(input.value).toBe('你好')
+        fireEvent.keyDown(input,{key:'Enter',keyCode:13})
+        await waitFor(()=>expect(adapter.run).toHaveBeenCalledTimes(1))
     })
 })

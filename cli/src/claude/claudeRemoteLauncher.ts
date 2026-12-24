@@ -173,10 +173,12 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                 session.client.emitMessagesConsumed(ids);
                 session.client.roomMessageReads.confirmNativeInput(ids);
             });
-        const fencePassiveInput = async (items: Array<{localId?: string; passive?: boolean}>) => {
-            const ids = items.filter(item => item.passive && item.localId).map(item => item.localId!);
-            if (ids.length && !await session.client.setSteerDeliveryState(ids, 'dispatching'))
-                throw new Error('Passive context dispatch was not durably acknowledged; input held, no replay');
+        const fenceNativeInput = async (items: Array<{localId?: string; passive?: boolean}>) => {
+            const ids = items.filter(item => item.localId && (session.client.nativeRoomEnrollment || item.passive)).map(item => item.localId!);
+            if (ids.length && !await session.client.setSteerDeliveryState(ids, 'dispatching')) {
+                session.client.emitSteerIndeterminate(ids);
+                throw new Error('Native input dispatch was not durably acknowledged; input held, no replay');
+            }
         };
         const contextMeter=new ClaudeNativeContext();
         function onMessage(message: SDKMessage) {
@@ -408,6 +410,15 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                 // typecheck with "Property 'isolate' does not exist on type
                 // 'never'" (verified against `bun run typecheck`).
                 let inFlightMessage: InFlightMessage | null = null as InFlightMessage | null;
+                const continuousInput = Boolean(session.client.nativeRoomEnrollment);
+                const nativeInFlight = new Map<string, InFlightMessage>();
+                const holdUnconfirmedNativeInput = () => {
+                    for (const batch of nativeInFlight.values()) {
+                        const ids = batch.items.flatMap(item => item.localId ? [item.localId] : []);
+                        if (ids.length) session.client.emitSteerIndeterminate(ids);
+                    }
+                    nativeInFlight.clear();
+                };
                 let observeNativeIdentity: ((id: string) => void) | undefined;
                 const nativeIdentity = process.env.HAPI_NATIVE_ROOM_BINDING
                     ? new Promise<string>(resolve => { observeNativeIdentity = resolve; session.addSessionFoundCallback(resolve); })
@@ -415,6 +426,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                 try {
                     await claudeRemote({
                         nativeIdentity,
+                        continuousInput,
                         ...(session.client.nativeRoomEnrollment ? { roomNoticeContext: () => notices.context() } : {}),
                         sessionId: session.sessionId,
                         path: session.path,
@@ -430,7 +442,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                         isAborted: (toolCallId: string) => {
                             return permissionHandler.isAborted(toolCallId);
                         },
-                        nextMessage: async () => {
+                        nextMessage: async request => {
                             // Flush any pending outgoing messages before consuming the next user
                             // turn. Without this, scheduleProcessing()'s setTimeout(fn,0) fires
                             // after the microtask that sends messages-consumed, causing the hub
@@ -460,10 +472,12 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                                 // would go stale. See SDKToLogConverter.updateSelectedModel.
                                 sdkToLogConverter.updateSelectedModel(p.mode.model ?? null);
                                 deliveredMessageThisAttempt = true;
-                                await fencePassiveInput(p.items);
+                                await fenceNativeInput(p.items);
                                 const deliveredText = session.expandSkillReference(p.message)
-                                inFlightMessage = { items: p.items, mode: p.mode, isolate: p.isolate, deliveredText };
+                                const batch = { items: p.items, mode: p.mode, isolate: p.isolate, deliveredText };
                                 const nativePromptUuid = randomUUID();
+                                if (continuousInput) nativeInFlight.set(nativePromptUuid, batch);
+                                else inFlightMessage = batch;
                                 session.client.notePendingHubPromptEcho(
                                     deliveredText,
                                     p.items.flatMap((item) => item.localId ? [item.localId] : []), nativePromptUuid
@@ -471,7 +485,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                                 return { ...p, message: deliveredText, uuid: nativePromptUuid };
                             }
 
-                            let msg = await session.queue.waitForMessagesAndGetAsString(controller.signal);
+                            let msg = await session.queue.waitForMessagesAndGetAsString(request?.signal ?? controller.signal);
 
                             if (msg) {
                                 if ((modeHash && msg.hash !== modeHash) || msg.isolate) {
@@ -488,8 +502,12 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                                     // via queue.unshift() on top of the one
                                     // still safely held in `pending`,
                                     // delivering it twice.
-                                    logger.debug('[remote]: mode has changed, pending message');
+                                    // Do not end the SDK input stream/relaunch while a
+                                    // native turn is still working. Mode changes and
+                                    // isolated commands keep their original safe boundary.
                                     pending = msg;
+                                    await request?.waitForIdle?.();
+                                    logger.debug('[remote]: mode has changed, pending message');
                                     return null;
                                 }
                                 modeHash = msg.hash;
@@ -497,10 +515,12 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                                 permissionHandler.handleModeChange(mode.permissionMode);
                                 sdkToLogConverter.updateSelectedModel(mode.model ?? null);
                                 deliveredMessageThisAttempt = true;
-                                await fencePassiveInput(msg.items);
+                                await fenceNativeInput(msg.items);
                                 const deliveredText = session.expandSkillReference(msg.message)
-                                inFlightMessage = { items: msg.items, mode: msg.mode, isolate: msg.isolate, deliveredText };
+                                const batch = { items: msg.items, mode: msg.mode, isolate: msg.isolate, deliveredText };
                                 const nativePromptUuid = randomUUID();
+                                if (continuousInput) nativeInFlight.set(nativePromptUuid, batch);
+                                else inFlightMessage = batch;
                                 session.client.notePendingHubPromptEcho(
                                     deliveredText,
                                     msg.items.flatMap((item) => item.localId ? [item.localId] : []), nativePromptUuid
@@ -524,7 +544,8 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                                     claudeNativeIdentitySource: 'sdk-session-start',
                                     // nativeRoomQuery has installed the system rules. Pin
                                     // them before Runner enrollment allows any delivery.
-                                    nativeRoomProtocolVersion: NATIVE_ROOM_PROTOCOL_VERSION, nativeRoomNoticeProtocolVersion: 1 }));
+                                    nativeRoomProtocolVersion: NATIVE_ROOM_PROTOCOL_VERSION, nativeRoomNoticeProtocolVersion: 1,
+                                    ...(continuousInput ? {nativeRoomStreamingInputVersion: 1} : {}) }));
                                 if (!await session.client.flush()) throw new Error('Native Claude metadata was not acknowledged');
                                 const receipt = await notifyRunnerSessionStarted(session.client.sessionId, session.client.getMetadata()!);
                                 if (receipt.error) throw new Error(`Native Runner identity registration failed: ${receipt.error}`);
@@ -540,7 +561,11 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                         onThinkingChange: session.onThinkingChange,
                         claudeEnvVars: session.claudeEnvVars,
                         claudeArgs: session.claudeArgs,
-                        onMessage,
+                        onMessage: message => {
+                            onMessage(message);
+                            if (continuousInput && message.type === 'user' && typeof message.uuid === 'string')
+                                nativeInFlight.delete(message.uuid);
+                        },
                         onFirstResult: (initialMessage) => {
                             applySessionTitleFallback(session.client, initialMessage);
                         },
@@ -619,14 +644,16 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                         immediateFailureCount = 0;
                     }
                 } catch (e) {
+                    holdUnconfirmedNativeInput();
                     notices.abandon();
-                    logger.debug('[remote]: launch error', e);
+                    logger.debug('[remote]: launch error', e instanceof Error ? { message: e.message, stack: e.stack } : String(e));
                     if (process.env.HAPI_NATIVE_ROOM_BINDING) {
                         // A provider may have consumed a prompt before its transport
                         // failed. Preserve uncertainty; never feed that prompt to a
                         // replacement process or silently change the native identity.
+                        session.nativeLaunchFailure = e instanceof Error ? e.message : String(e);
                         session.client.sendSessionEvent({ type: 'message',
-                            message: `Native Room session interrupted; delivery outcome requires inspection. No input was replayed. ${e instanceof Error ? e.message : String(e)}` });
+                            message: `Native Room session interrupted; delivery outcome requires inspection. No input was replayed. ${session.nativeLaunchFailure}` });
                         inFlightMessage = null;
                         this.exitReason = 'exit';
                         break;
@@ -707,6 +734,7 @@ class ClaudeRemoteLauncher extends RemoteLauncherBase {
                         restoreInFlightMessage();
                     }
                 } finally {
+                    holdUnconfirmedNativeInput();
                     if (observeNativeIdentity) session.removeSessionFoundCallback(observeNativeIdentity);
                     logger.debug('[remote]: launch finally');
 

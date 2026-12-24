@@ -4,6 +4,7 @@ import type { DecryptedMessage } from '@/types/api'
 import type { NormalizedMessage } from '@/chat/types'
 import { isCodexContent, isSkippableAgentContent, normalizeAgentRecord } from '@/chat/normalizeAgent'
 import { normalizeUserRecord } from '@/chat/normalizeUser'
+import { isQueuedForInvocation } from '@/lib/messages'
 
 export function normalizeDecryptedMessage(message: DecryptedMessage): NormalizedMessage | null {
     const record = unwrapRoleWrappedRecordEnvelope(message.content)
@@ -21,9 +22,16 @@ export function normalizeDecryptedMessage(message: DecryptedMessage): Normalized
     }
 
     if (record.role === 'user') {
+        // Reloaded server messages have no optimistic status. Derive their
+        // queue badge from the same native invocation proof as live updates.
+        const status = message.status === 'failed' || message.status === 'sending'
+            ? message.status
+            : message.deliveryState === 'indeterminate' ? undefined
+            : isQueuedForInvocation(message) ? 'queued'
+            : message.status === 'queued' && message.invokedAt != null ? 'sent' : message.status
         const normalized = normalizeUserRecord(message.id, message.localId, message.createdAt, record.content, message.deliveryState === 'indeterminate' && isObject(record.meta) && record.meta.nativeRoomNotice ? { ...record.meta, nativeRoomNoticeUncertain: true } : record.meta)
         return normalized
-            ? { ...normalized, status: message.status, originalText: message.originalText, invokedAt: message.invokedAt, steered: message.steered }
+            ? { ...normalized, status, originalText: message.originalText, invokedAt: message.invokedAt, steered: message.steered }
             : {
                 id: message.id,
                 localId: message.localId,
@@ -32,7 +40,7 @@ export function normalizeDecryptedMessage(message: DecryptedMessage): Normalized
                 isSidechain: false,
                 content: { type: 'text', text: safeStringify(record.content) },
                 meta: record.meta,
-                status: message.status,
+                status,
                 originalText: message.originalText,
                 invokedAt: message.invokedAt,
                 steered: message.steered

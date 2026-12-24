@@ -3,7 +3,8 @@ import { Database } from 'bun:sqlite'
 import { createHmac } from 'node:crypto'
 import { Hono } from 'hono'
 import { RoomStore } from './store'
-import { HapiRoomDeliveryAdapter } from './hapiDeliveryAdapter'
+import { HapiRoomDeliveryAdapter, RoomDeliveryPump } from './hapiDeliveryAdapter'
+import { RoomDeliveryDispatcher } from './dispatcher'
 import { createRoomToolRoutes } from '../web/routes/roomTools'
 const uuid=()=>crypto.randomUUID(), fingerprint='a'.repeat(64)
 const dbs: Database[]=[]
@@ -241,11 +242,11 @@ describe('message readers schema14 and evidence',()=> {
     })
 })
 
-it('sends minimal context only to wrappers advertising injected protocol v2',()=>{
+it.each([2,3,4])('sends minimal context to wrappers advertising injected protocol v%i',(protocol)=>{
  const f=fixture();const message=f.post('@manager Please inspect this task');
  const old=f.store.getDeliveryEnvelope(message.deliveries[0].id);expect(old.text).toContain('Reply: hapi.room_post')
  const row=f.db.prepare('SELECT metadata FROM sessions WHERE id=?').get(f.receipt.hapiSessionId) as {metadata:string};const metadata=JSON.parse(row.metadata)
- f.db.prepare('UPDATE sessions SET metadata=? WHERE id=?').run(JSON.stringify({...metadata,nativeRoomProtocolVersion:2}),f.receipt.hapiSessionId)
+ f.db.prepare('UPDATE sessions SET metadata=? WHERE id=?').run(JSON.stringify({...metadata,nativeRoomProtocolVersion:protocol}),f.receipt.hapiSessionId)
  const concise=f.store.getDeliveryEnvelope(message.deliveries[0].id);expect(concise.text).toBe(`Room #${message.event.seq} · You\n\n@manager Please inspect this task`)
  expect(concise.text).not.toContain('Message ID:');expect(concise.text).not.toContain('room_post');expect(concise.text).not.toContain('Current members')
  const supervisionId=crypto.randomUUID();f.db.prepare('UPDATE room_events SET payload_json=? WHERE id=?').run(JSON.stringify({provider:'room-supervision',supervisionId,text:'[Supervision round 1] Check owner message #1.\nCurrent task remains pending.\nRead room_read and room_status, fixed tutorial.\nWhen no further supervision is needed, fixed cancel tutorial.'}),message.event.id)
@@ -271,18 +272,21 @@ describe('passive notices and legacy carrier',()=>{
         expect(restarted.confirmMessageRead(f.issued.token,{nativeSessionKey:f.receipt.nativeSessionKey,deliveryIds:[carrier]}).marked).toBe(1);
         expect(f.db.query('PRAGMA foreign_key_check').all()).toEqual([]);
     });
-    it('never sends a passive flag to an old wrapper; exact capability and process proof are both required',async()=>{
-        const f=fixture(),p=notice(f),delivery=p.deliveries[0],sent:unknown[]=[];
+    it.each([0,1])('queues notices normally for every wrapper, independent of the old passive switch (%s)',async version=>{
+        const f=fixture(),p=notice(f),delivery=p.deliveries[0],sent:any[]=[];
         const inspection=f.store.nativeDeliveryInspection(delivery)!;
-        const session={id:f.receipt.hapiSessionId,metadata:{nativeRoomNoticeProtocolVersion:0}};
+        const session={id:f.receipt.hapiSessionId,metadata:{nativeRoomNoticeProtocolVersion:version}};
         const engine={getSessionByNamespace:()=>session,inspectNativeRoomEnrollment:async()=>({hapiSessionId:inspection.hapiSessionId,credentialId:inspection.credentialId,runnerGeneration:inspection.binding.runnerGeneration}),sendMessage:async(_id:string,body:unknown)=>{sent.push(body)}};
         const adapter=new HapiRoomDeliveryAdapter(f.store,()=>engine as any);
-        expect(await adapter.send(delivery)).toMatchObject({status:'deferred'});expect(sent).toEqual([]);
-        session.metadata.nativeRoomNoticeProtocolVersion=1;
-        expect(await adapter.send(delivery)).toMatchObject({status:'accepted'});
-        expect(sent).toEqual([expect.objectContaining({nativeRoomNotice:true,nativeRoomCredentialId:inspection.credentialId})]);
         process.env.ROOM_PASSIVE_NOTICES_DISABLED='1';
-        try{expect(await adapter.send(delivery)).toMatchObject({status:'deferred'});expect(sent).toHaveLength(1)}finally{delete process.env.ROOM_PASSIVE_NOTICES_DISABLED}
+        try {
+            expect(await adapter.send(delivery)).toMatchObject({status:'accepted'});
+            expect(sent).toHaveLength(1);
+            expect(sent[0]).toMatchObject({localId:delivery.id,deliveryMode:'queue',nativeRoomCredentialId:inspection.credentialId});
+            expect(sent[0].nativeRoomNotice).toBeUndefined();
+            expect(sent[0].text).toContain('[仅通知]');
+            expect(f.store.messageReaders('test',f.room.id,1,[p.event.id])).toEqual([]);
+        } finally {delete process.env.ROOM_PASSIVE_NOTICES_DISABLED}
     });
     it('crashed carrier is unknown, cannot replay, and cannot be confirmed with a foreign session key',()=>{
         const f=fixture(),p=notice(f); f.store.reserveLegacyNotices(f.receipt.hapiSessionId,'carrier');
@@ -330,4 +334,53 @@ it('data-preserving fallback refuses document-first creation and Manager archive
         }
         expect(f.db.query('SELECT * FROM room_native_task_reservations ORDER BY command_id').all()).toEqual(before)
     }finally{if(previous===undefined)delete process.env.AGENT_ROOM_NATIVE_FALLBACK;else process.env.AGENT_ROOM_NATIVE_FALLBACK=previous;f.db.close()}
+})
+it('maps read evidence to the exact queued input without consuming it or crossing identities',()=>{
+    const f=fixture(),p=accepted(f),id=p.deliveries[0].id
+    expect(f.store.nativeMessageReads('test',f.room.id,f.r.memberId,f.receipt.hapiSessionId,[id]).size).toBe(0)
+    const proof=f.store.createMessageReadProof(f.issued.token,[p.event],'body')!
+    f.store.confirmMessageRead(f.issued.token,{nativeSessionKey:f.receipt.nativeSessionKey,proof,responseHash:require('node:crypto').createHash('sha256').update('body').digest('hex')})
+    expect(f.store.nativeMessageReads('test',f.room.id,f.r.memberId,f.receipt.hapiSessionId,[id]).get(id)).toMatchObject({source:'mcp-result'})
+    expect(f.store.nativeMessageReads('test',f.room.id,'other',f.receipt.hapiSessionId,[id]).size).toBe(0)
+    expect(f.store.nativeMessageReads('test',f.room.id,f.r.memberId,'other',[id]).size).toBe(0)
+    expect(()=>f.store.nativeMessageReads('other',f.room.id,f.r.memberId,f.receipt.hapiSessionId,[id])).toThrow()
+    f.db.prepare('UPDATE room_message_readers SET native_session_key=?').run('other')
+    expect(f.store.nativeMessageReads('test',f.room.id,f.r.memberId,f.receipt.hapiSessionId,[id]).size).toBe(0)
+    expect(f.db.query('SELECT state FROM room_deliveries WHERE id=?').get(id)).toEqual({state:'accepted'})
+})
+it.each(['active','idle','question','held-after-write','closed-after-write','changed-after-write','lost-steer','compaction-pending'] as const)('automatically steers only the new eligible Codex delivery: %s',async state=>{
+ const f=fixture(),p=f.post(),delivery=p.deliveries[0],inspection=f.store.nativeDeliveryInspection(delivery)!,sent:unknown[]=[],steered:string[]=[]
+ const session={id:f.receipt.hapiSessionId,active:true,thinking:state!=='idle',agentState:{requests:state==='question'?{q:{}}:{}},metadata:{flavor:'codex'}}
+ const engine={hasUninvokedMessages:()=>state==='compaction-pending',getSessionByNamespace:()=>session,inspectNativeRoomEnrollment:async()=>({hapiSessionId:inspection.hapiSessionId,credentialId:inspection.credentialId,runnerGeneration:inspection.binding.runnerGeneration}),sendMessage:async(_id:string,body:unknown)=>{
+  sent.push(body)
+  if(state==='held-after-write')f.db.prepare('UPDATE room_members SET automation_held=1 WHERE id=?').run(f.r.memberId)
+  if(state==='changed-after-write')f.db.prepare('UPDATE room_members SET control_epoch=control_epoch+1 WHERE id=?').run(f.r.memberId)
+  if(state==='closed-after-write')f.db.prepare("UPDATE room_rooms SET lifecycle_state='archived' WHERE id=?").run(f.room.id)
+ },steerQueuedMessage:async(_id:string,id:string)=>{steered.push(id);if(state==='lost-steer')throw Error('lost ack');return {status:'steered'}}}
+ const result=await new HapiRoomDeliveryAdapter(f.store,()=>engine as any).send(delivery)
+ expect(result.status).toBe('accepted');expect(sent).toHaveLength(1)
+ expect(steered).toEqual(['active','lost-steer'].includes(state)?[delivery.id]:[])
+ expect(f.store.messageReaders('test',f.room.id,1,[p.event.id])).toEqual([])
+})
+
+it('does not resubmit or steer accepted/unknown historical input after the new automatic dispatch completes',async()=>{
+ const f=fixture(),p=f.post(),inspection=f.store.nativeDeliveryInspection(p.deliveries[0])!,sent:string[]=[],steered:string[]=[]
+ const engine={getSessionByNamespace:()=>({active:true,thinking:true,metadata:{flavor:'codex'}}),inspectNativeRoomEnrollment:async()=>({hapiSessionId:inspection.hapiSessionId,credentialId:inspection.credentialId,runnerGeneration:inspection.binding.runnerGeneration}),sendMessage:async(_id:string,body:{localId:string})=>{sent.push(body.localId)},steerQueuedMessage:async(_id:string,id:string)=>{steered.push(id);throw Error('ack lost')}}
+ const dispatcher=new RoomDeliveryDispatcher(f.store,new HapiRoomDeliveryAdapter(f.store,()=>engine as any))
+ expect((await dispatcher.dispatchOne())?.state).toBe('accepted')
+ expect(await dispatcher.dispatchOne()).toBeNull()
+ const older=f.post('@manager later');f.db.prepare("UPDATE room_deliveries SET state='unknown' WHERE id=?").run(older.deliveries[0].id)
+ expect(await dispatcher.dispatchOne()).toBeNull()
+ expect(sent).toEqual([p.deliveries[0].id]);expect(steered).toEqual(sent)
+})
+
+it('runs the actual delivery pump preflight before claiming a pending Room message',async()=>{
+ const f=fixture(),p=f.post(),d=p.deliveries[0],inspection=f.store.nativeDeliveryInspection(d)!,order:string[]=[]
+ const engine={getSessionByNamespace:()=>({id:f.receipt.hapiSessionId,metadata:{flavor:'codex'},active:true,thinking:false}),
+  inspectNativeRoomEnrollment:async()=>({hapiSessionId:inspection.hapiSessionId,credentialId:inspection.credentialId,runnerGeneration:inspection.binding.runnerGeneration}),sendMessage:async()=>{order.push('delivery')}}
+ let checks=0
+ const pump=new RoomDeliveryPump(new RoomDeliveryDispatcher(f.store,new HapiRoomDeliveryAdapter(f.store,()=>engine as any)),f.store,()=>{},false,async()=>{
+  if(checks++===0){expect(f.db.query('SELECT state FROM room_deliveries WHERE id=?').get(d.id)).toEqual({state:'pending'});order.push('compact-preflight')}
+ })
+ pump.wake();await pump.waitForIdle();expect(order).toEqual(['compact-preflight','delivery'])
 })

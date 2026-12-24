@@ -1,4 +1,5 @@
 import type { MessageStatus } from '@/types/api'
+import { useTranslation } from '@/lib/use-translation'
 
 function ErrorIcon() {
     return (
@@ -31,11 +32,22 @@ function SendingIcon() {
 export function MessageStatusIndicator(props: {
     status?: MessageStatus
     onRetry?: () => void
+    roomRead?: { source: 'native-input' | 'mcp-result' }
 }) {
+    const { t } = useTranslation()
+    if (props.roomRead && props.status !== 'failed' && props.status !== 'sending') {
+        const queued = props.status === 'queued' && props.roomRead.source === 'mcp-result'
+        return <span role="status" aria-label={t('message.roomRead')}
+            title={queued ? t('message.roomReadQueued') : t('message.roomRead')}
+            className="inline-flex shrink-0 items-center gap-1 text-xs text-[var(--app-hint)]">
+            <svg aria-hidden="true" className="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none"><path d="m2 8 3 3 8-8M8 11l6-6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/></svg>
+            {t('message.roomRead')}
+        </span>
+    }
     if (props.status === 'queued') {
         return (
-            <span role="status" aria-label="Queued" className="inline-flex h-4 w-4 items-center justify-center text-[var(--app-fg-muted)]">
-                <QueuedIcon />
+            <span role="status" aria-label={t("message.queued")} className="inline-flex shrink-0 items-center gap-1 text-xs text-[var(--app-fg-muted)]">
+                <QueuedIcon />{t("message.queued")}
             </span>
         )
     }

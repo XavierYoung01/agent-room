@@ -1,3 +1,4 @@
+import { bindNativeModelCatalog } from './nativeModelCatalog'
 import { withNativeRoomInstructions } from '@/rooms/nativeInstructions'
 import { query, type Options, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { PushableAsyncIterable } from '@/utils/PushableAsyncIterable'
@@ -12,7 +13,8 @@ export function nativeRoomQuery(config: { prompt: QueryPrompt; options: QueryOpt
     const input = config.options
     const output = new PushableAsyncIterable<SDKMessage>()
     const abortController = new AbortController()
-    const abort = () => abortController.abort()
+    let releaseCatalog = () => {}
+    const abort = () => { abortController.abort(); releaseCatalog() }
     input.abort?.addEventListener('abort', abort, { once: true })
     if (input.abort?.aborted) abort()
     let observed = false
@@ -44,7 +46,10 @@ export function nativeRoomQuery(config: { prompt: QueryPrompt; options: QueryOpt
         if (!observed) {
             observed = true
             output.push({ type: 'system', subtype: 'room_session_ready', session_id: sessionId })
-            queueMicrotask(() => refreshContext())
+            queueMicrotask(() => {
+                if (!finished && !abortController.signal.aborted) releaseCatalog = bindNativeModelCatalog(expectedSessionId, stream)
+                refreshContext()
+            })
         }
     }
     if (identity) void identity.then(attest).catch(error => {
@@ -103,11 +108,12 @@ export function nativeRoomQuery(config: { prompt: QueryPrompt; options: QueryOpt
             output.setError(input.abort?.aborted ? new AbortError('Native turn stopped by user')
                 : error instanceof Error ? error : new Error(String(error)))
         }
-        finally { finished = true; input.abort?.removeEventListener('abort', abort) }
+        finally { finished = true; releaseCatalog(); input.abort?.removeEventListener('abort', abort) }
     })()
     const finish = output.return.bind(output)
     output.return = async value => {
         finished = true
+        releaseCatalog()
         abort()
         stream.close()
         return await finish(value)

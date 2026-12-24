@@ -1,3 +1,4 @@
+import { listNativeClaudeModels } from './sdk/nativeModelCatalog';
 import { logger } from '@/ui/logger';
 import { loop } from '@/claude/loop';
 import { AgentState, SessionEffort, SessionModel } from '@/api/types';
@@ -137,6 +138,11 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
         }
         return catalogPromise;
     };
+    session.rpcHandlerManager.registerHandler(RPC_METHODS.ListClaudeModels, async () => {
+        const id = session.getMetadata()?.claudeSessionId
+        if (!id) throw new Error('Native Claude session identity unavailable')
+        return listNativeClaudeModels(id)
+    });
     session.rpcHandlerManager.registerHandler(RPC_METHODS.ListSkills, async () => {
         // Native Room discovers files without a paid metadata probe. Refresh per request.
         if (process.env.HAPI_NATIVE_ROOM_BINDING) catalogPromise = null;
@@ -615,12 +621,19 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
         lifecycle.setSessionEndReason('error');
     }
 
+    const nativeFailure = currentSessionRef.current?.nativeLaunchFailure;
+    if (nativeFailure) {
+        lifecycle.setExitCode(1);
+        lifecycle.setArchiveReason(`Native session interrupted: ${formatFailureReason(nativeFailure)}`);
+        lifecycle.setSessionEndReason('error');
+    }
+
     if (loopFailed) {
         await lifecycle.cleanup();
         throw loopError;
     }
 
-    if (!localFailure) {
+    if (!localFailure && !nativeFailure) {
         lifecycle.setSessionEndReason('completed');
     }
 

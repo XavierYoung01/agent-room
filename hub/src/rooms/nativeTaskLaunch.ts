@@ -3,19 +3,54 @@ import type { RoomNativeLifecycleStore, RoomNativeTaskReservation } from './nati
 import type { RpcGateway } from '../sync/rpcGateway'
 import type { RoomStore } from './store'
 import type { SyncEngine } from '../sync/syncEngine'
+import { RoomConflictError } from './errors'
+import { NativeRoomCredentialMissingError } from '../sync/rpcGateway'
 
 type NativeTaskTransport = Pick<RpcGateway, 'launchNativeRoomTask' | 'inspectNativeRoomTask'>
-type NativeEnrollmentTransport = Pick<RpcGateway, 'enrollNativeRoomTask'> & Pick<SyncEngine, 'applySessionConfig'> & Partial<Pick<SyncEngine, 'getSession' | 'renameNativeSession'>>
+type NativeEnrollmentTransport = Pick<RpcGateway, 'enrollNativeRoomTask'> & Pick<SyncEngine, 'applySessionConfig'> & Partial<Pick<SyncEngine, 'getSession' | 'renameNativeSession' | 'inspectNativeRoomEnrollment'>>
 
-/** Credential handoff follows the paid launch and exact receipt. A lost RPC
- * answer leaves the member enrollment-needed; the operator must inspect and
- * rotate its credential, never spawn or replay the task. */
+// Concurrent owner/setup requests share one enrollment, never a second secret.
+const enrollments = new WeakMap<RoomStore, Map<string, Promise<ReturnType<RoomStore['activateNativeTaskEnrollment']>>>>()
+
 export async function enrollReservedNativeTaskThroughRpc(store: RoomStore,
     namespace: string, roomId: string, commandId: string,
-    transport: NativeEnrollmentTransport) {
-    const reservation = store.native.assertActiveTaskAdmission(namespace, roomId, commandId)
-    const issued = store.prepareNativeTaskEnrollment(namespace, roomId, commandId)
-    return await sendNativeEnrollment(store, namespace, roomId, commandId, reservation, issued, transport)
+    transport: NativeEnrollmentTransport, options: { recoverMissingCredential?: boolean } = {}) {
+    const key = JSON.stringify([namespace, roomId, commandId])
+    let pending = enrollments.get(store)
+    if (!pending) { pending = new Map(); enrollments.set(store, pending) }
+    const existing = pending.get(key)
+    if (existing) return existing
+    // Defer work until the promise is registered, including synchronous guards.
+    const operation = Promise.resolve().then(async () => {
+        const reservation = store.native.assertActiveTaskAdmission(namespace, roomId, commandId)
+        const inspection = store.nativeTaskEnrollmentInspection(namespace, roomId, commandId)
+        if (inspection) {
+            if (!transport.inspectNativeRoomEnrollment)
+                throw new RoomConflictError('Native enrollment credential was already issued; inspect or rotate explicitly')
+            // This read-only RPC works after Hub restart and a lost enrollment
+            // acknowledgement. An unavailable/mismatched vault never triggers replay.
+            let ack
+            try { ack = await transport.inspectNativeRoomEnrollment(inspection) }
+            catch (error) {
+                // Only an explicit owner reconnect and a negative response from
+                // the exact live handler may replace this undispatched secret.
+                // Unknown transport outcomes must never cause rotation/replay.
+                if (!(error instanceof NativeRoomCredentialMissingError) || !options.recoverMissingCredential) throw error
+                const issued = store.rotateNativeTaskEnrollment(namespace, roomId, commandId, inspection.credentialId)
+                return sendNativeEnrollment(store, namespace, roomId, commandId, reservation, issued, transport, false)
+            }
+            if (ack.hapiSessionId !== inspection.hapiSessionId || ack.credentialId !== inspection.credentialId ||
+                ack.runnerGeneration !== inspection.binding.runnerGeneration)
+                throw new RoomConflictError('Native enrollment inspection changed identity')
+            return store.activateInspectedNativeTaskEnrollment(namespace, roomId, commandId,
+                ack.credentialId, ack.hapiSessionId, ack.runnerGeneration)
+        }
+        const issued = store.prepareNativeTaskEnrollment(namespace, roomId, commandId)
+        return sendNativeEnrollment(store, namespace, roomId, commandId, reservation, issued, transport)
+    })
+    pending.set(key, operation)
+    try { return await operation }
+    finally { if (pending.get(key) === operation) pending.delete(key) }
 }
 
 /** Caller supplies the currently issued credential ID after inspecting an
@@ -31,24 +66,18 @@ export async function rotateReservedNativeTaskEnrollmentThroughRpc(store: RoomSt
 async function sendNativeEnrollment(store: RoomStore, namespace: string, roomId: string,
     commandId: string, reservation: RoomNativeTaskReservation,
     issued: { credentialId: string; token: string; memberId: string; hapiSessionId: string },
-    transport: NativeEnrollmentTransport) {
+    transport: NativeEnrollmentTransport, configureDefaults = true) {
     // Manager creation, delegation and owner creation reach this coordinator.
     // Apply only while a fresh Agent awaits its first enrollment; established
     // sessions and resumed provider settings are never reset by this default.
-    if (!reservation.resume) {
+    if (reservation.provider !== 'pi' && !reservation.resume && configureDefaults) {
         await transport.applySessionConfig(issued.hapiSessionId, {
-            permissionMode: reservation.provider === 'claude' ? 'bypassPermissions' : 'yolo'
+            permissionMode: reservation.provider === 'claude' ? 'bypassPermissions' : 'yolo',
+            ...(!reservation.resume && reservation.provider === 'codex' ? {
+                model: 'gpt-6-sol', modelReasoningEffort: 'medium', serviceTier: 'standard'
+            } : {})
         })
         store.native.assertActiveTaskAdmission(namespace, roomId, commandId)
-    }
-    if (!reservation.resume && transport.getSession?.(issued.hapiSessionId)?.metadata?.nativeSessionRenameVersion === 1) {
-        if (!transport.renameNativeSession) throw new Error('Native session rename transport unavailable');
-        const snapshot = store.getSnapshot(namespace, roomId);
-        const member = snapshot.members.find(value => value.id === reservation.memberId);
-        if (!member) throw new Error('Native Agent binding changed before naming');
-        const title = `${snapshot.room.name} - ${member.displayName}`.replace(/\s+/g, ' ').slice(0, 512);
-        await transport.renameNativeSession(issued.hapiSessionId, reservation.nativeSessionKey!, title);
-        store.native.assertActiveTaskAdmission(namespace, roomId, commandId);
     }
     const ack = await transport.enrollNativeRoomTask({
         binding: { namespace, roomId, commandId, memberId: reservation.memberId,
@@ -62,8 +91,25 @@ async function sendNativeEnrollment(store: RoomStore, namespace: string, roomId:
     if (ack.hapiSessionId !== issued.hapiSessionId || ack.credentialId !== issued.credentialId ||
         ack.runnerGeneration !== reservation.runnerGeneration)
         throw new Error('Native enrollment acknowledgement changed identity')
-    return store.activateNativeTaskEnrollment(namespace, roomId, commandId,
+    const member = store.activateNativeTaskEnrollment(namespace, roomId, commandId,
         issued.credentialId, issued.token, ack.hapiSessionId, ack.runnerGeneration)
+    // Fresh Claude may not have a transcript until its first turn. Cosmetic
+    // naming must not strand a valid, idle process before Room enrollment.
+    try {
+        if (!reservation.resume && transport.getSession?.(issued.hapiSessionId)?.metadata?.nativeSessionRenameVersion === 1) {
+            if (!transport.renameNativeSession) throw new Error('Native session rename transport unavailable');
+            const snapshot = store.getSnapshot(namespace, roomId);
+            const member = snapshot.members.find(value => value.id === reservation.memberId);
+            if (!member) throw new Error('Native Agent binding changed before naming');
+            const title = `${snapshot.room.name} - ${member.displayName}`.replace(/\s+/g, ' ').slice(0, 512);
+            await transport.renameNativeSession(issued.hapiSessionId, reservation.nativeSessionKey!, title);
+            store.native.assertActiveTaskAdmission(namespace, roomId, commandId);
+        }
+    } catch (error) {
+        console.warn('[native-room-name]', roomId, reservation.memberId,
+            error instanceof Error ? error.message : 'Session naming unavailable')
+    }
+    return member
 }
 
 function exactCommand(namespace: string, reservation: RoomNativeTaskReservation): RoomNativeTaskDispatch {
@@ -108,7 +154,10 @@ export async function launchReservedNativeTaskThroughRpc(store: RoomNativeLifecy
     transport: NativeTaskTransport): Promise<RoomNativeTaskReservation> {
     return await launchReservedNativeTask(store, namespace, roomId, commandId, machineId,
         async reservation => {
-            const result = await transport.launchNativeRoomTask(exactCommand(namespace, reservation))
+            const command = exactCommand(namespace, reservation)
+            const piConnection = reservation.provider === 'pi' ? store.getPiConnection(namespace, roomId, reservation.memberId) : null
+            if (reservation.provider === 'pi' && !piConnection) throw new Error('Pi connection configuration is missing')
+            const result = await transport.launchNativeRoomTask({ ...command, ...(piConnection ? { piConnection } : {}) })
             if (result.state !== 'bound') throw new Error('Runner launch outcome is unknown; inspect only')
             return result.receipt
         })
@@ -120,10 +169,11 @@ export async function inspectReservedNativeTaskThroughRpc(store: RoomNativeLifec
     namespace: string, roomId: string, commandId: string,
     transport: NativeTaskTransport): Promise<RoomNativeTaskReservation> {
     const reservation = store.getReservation(namespace, roomId, commandId)
-    if (reservation?.state === 'failed' && reservation.resume) return reservation
+    if (reservation?.state === 'failed') return reservation
     if (!reservation || !['starting', 'unknown_attempt'].includes(reservation.state))
         throw new Error('Native task has no unsettled launch to inspect')
     const result = await transport.inspectNativeRoomTask(exactCommand(namespace, reservation))
+    if (result.state === 'initial_failed') return store.settleInitialFailure(namespace,result.proof)
     if (result.state === 'failed') return store.settleExitedResume(namespace, result.proof)
     if (result.state === 'bound') return store.bindTaskSession(namespace, result.receipt)
     if (reservation.state === 'starting') return store.markLaunchUnknown(roomId, commandId)

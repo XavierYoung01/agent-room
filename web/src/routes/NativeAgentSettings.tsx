@@ -1,5 +1,6 @@
+import { nativeMemberProvider } from '@/lib/nativeRoomStatus'
 import { useRoomText } from '@/lib/room-ui'
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import type { PermissionMode } from '@hapi/protocol/modes'
 import { SettingsRow, SettingsSection, SettingsSwitch } from '@/components/settings/SettingsPrimitives'
 import { ChoiceSelect } from '@/components/ui/choice-select'
@@ -10,13 +11,24 @@ import type { NativeRoomMember, NativeRoomState } from './NativeRoomAgents'
 type Policy = NonNullable<NativeRoomMember['profile']>['contextPolicy']
 type Delegation = NativeRoomState['delegation']['policy']
 
-export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,onContext,onDelegation,onRelease,onStop,onSessionRename,runtime,skills}:{
+export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,onContext,onDelegation,onRelease,onStop,onSessionRename,sessionName,runtime,skills,managerTransfer}:{
     member:NativeRoomMember;delegation:NativeRoomState['delegation']|undefined;busy:boolean;workspace:string|null
+    sessionName?:{title?:string|null;loading:boolean;error:boolean}
     onConfig:(mode:PermissionMode)=>void;onContext:(policy:Policy)=>void;onDelegation:(policy:Delegation)=>void
-    onRelease:()=>void;onStop:()=>void;onSessionRename?:(title:string)=>void;runtime?:ReactNode;skills?:ReactNode
+    onRelease:()=>void;onStop:()=>void;onSessionRename?:(title:string)=>void;runtime?:ReactNode;skills?:ReactNode;managerTransfer?:ReactNode
 }) {
     const rt = useRoomText()
-    const [sessionTitle,setSessionTitle]=useState(member.session?.metadata?.nativeSessionTitle??member.session?.metadata?.name??'')
+    const provider = nativeMemberProvider(member)
+    const nativeCompact = member.session?.metadata?.nativeRoomCompactConfig
+    const nativeThresholdActive = nativeCompact?.source === 'cold-resume'
+        && nativeCompact.policyRevision === member.profile?.revision && nativeCompact.model === member.session?.model
+    const remoteTitle=sessionName?.title!==undefined?(sessionName.title??''):(member.session?.metadata?.nativeSessionTitle??member.session?.metadata?.name??'')
+    const [sessionTitle,setSessionTitle]=useState(remoteTitle)
+    const [titleEdited,setTitleEdited]=useState(false)
+    useEffect(()=>{
+        if(!titleEdited)setSessionTitle(remoteTitle)
+        else if(sessionTitle===remoteTitle)setTitleEdited(false)
+    },[remoteTitle,titleEdited,sessionTitle])
     const policy=member.profile?.contextPolicy
     const [mode,setMode]=useState(policy?.mode??'off')
     const [threshold,setThreshold]=useState(policy&&policy.mode!=='off'?policy.triggerPercent:80)
@@ -25,16 +37,17 @@ export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,o
     const disabled=busy||!member.session?.active
     return <div className="mt-5 space-y-4">
         {onSessionRename?<SettingsSection><SettingsRow label={rt("Session name")} trailing={<div className="flex w-48 min-w-0 items-center gap-2">
-            <input className="ui-field min-w-0 flex-1" aria-label={rt("Session name")} maxLength={512} value={sessionTitle} onChange={event=>setSessionTitle(event.target.value)}
+            <input className="ui-field min-w-0 flex-1" aria-label={rt("Session name")} maxLength={512} value={sessionTitle} placeholder={rt(sessionName?.loading?'Loading…':'Not reported')} onChange={event=>{setTitleEdited(true);setSessionTitle(event.target.value)}}
                 disabled={disabled}/>
             <button type="button" className="ui-button ui-button-ghost shrink-0" disabled={disabled||!sessionTitle.trim()}
-                onClick={()=>onSessionRename(sessionTitle.trim())}>{rt("Save")}</button></div>}/>
+                onClick={()=>{const title=sessionTitle.trim();setSessionTitle(title);onSessionRename(title)}}>{rt("Save")}</button></div>}/>
+            {sessionName?.error?<p role="status" className="px-3 pb-2 text-xs text-[var(--app-hint)]">{rt('Session name unavailable.')}</p>:null}
         </SettingsSection>:null}
         <SettingsSection>
-            <SettingsRow label={rt("Permissions")} description={member.provider==='codex'&&member.session?.thinking?rt("Applies to the next turn."):undefined} trailing={
+            {provider!=='pi'?<SettingsRow label={rt("Permissions")} description={provider==='codex'&&member.session?.thinking?rt("Applies to the next turn."):undefined} trailing={
                 <ChoiceSelect label={rt("Agent permission mode")} value={member.session?.permissionMode??''} placeholder={rt("Not reported")} disabled={disabled}
-                    className="w-40" options={roomPermissionOptions(member.provider,member.session)} onChange={value=>onConfig(value as PermissionMode)}/>
-            }/>
+                    className="w-40" options={roomPermissionOptions(provider,member.session)} onChange={value=>onConfig(value as PermissionMode)}/>
+            }/>:null}
             {runtime}
             {member.automationHeld?<SettingsRow label={rt("Your control")} description={rt("Room messages wait until released.")} trailing={
                 <button type="button" className="ui-button" disabled={disabled} onClick={onRelease}>{rt("Release")}</button>
@@ -46,9 +59,9 @@ export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,o
             </div>
         </SettingsSection>
         {skills}
-        {member.profile?.lifecycle==='permanent'?<SettingsSection>
+        {member.profile?<SettingsSection>
             <SettingsSwitch label={rt("Automatic compact")} checked={mode==='automatic'} disabled={busy} onChange={checked=>setMode(checked?'automatic':'off')}/>
-            <SettingsRow label={rt("Compact at")} trailing={<div className="flex items-center gap-1.5"><input aria-label={rt("Compaction threshold")} type="range" min={40} max={100} step={1} value={threshold}
+            <SettingsRow label={rt("Compact at")} description={provider==='codex'?rt(nativeThresholdActive?"Native threshold active":"Native threshold updates on normal resume."):undefined} trailing={<div className="flex items-center gap-1.5"><input aria-label={rt("Compaction threshold")} type="range" min={40} max={100} step={1} value={threshold}
                 onChange={event=>setThreshold(Number(event.target.value))} disabled={busy||mode==='off'} className="h-8 w-28 cursor-pointer accent-[var(--app-link)] disabled:cursor-default"/><output className="w-9 text-right text-xs tabular-nums text-[var(--app-hint)]">{threshold}%</output></div>}/>
             <div className="flex justify-end px-3 py-2"><button type="button" className="ui-button" disabled={busy||mode!=='off'&&(!Number.isFinite(threshold)||threshold<40||threshold>100||!Number.isInteger(threshold))}
                 onClick={()=>onContext(mode==='off'?{mode:'off'}:{mode:'automatic',triggerPercent:threshold,reserveTokens:policy?.mode==='automatic'?policy.reserveTokens:8000})}>{rt("Save")}</button></div>
@@ -60,6 +73,7 @@ export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,o
                 placeholder={rt("None allowed")} options={[{value:'claude',label:'Claude'},{value:'codex',label:'Codex'},{value:'either',label:rt("Either")}]}
                 disabled={busy||!workspace||!delegation} onChange={value=>{if(delegation)onDelegation({...delegation.policy,allowedProviders:value==='either'?['claude','codex']:[value as 'claude'|'codex']})}}/>}/>
         </SettingsSection>:null}
+        {member.kind==='manager'?managerTransfer:null}
         <div className="flex justify-end border-t border-[var(--app-border)] pt-4"><button type="button" className="ui-button text-red-700 dark:text-red-300" disabled={disabled} onClick={onStop}>{rt("Stop session")}</button></div>
     </div>
 }

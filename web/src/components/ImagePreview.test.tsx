@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, within, waitFor } from '@testing-library/react'
+import * as Dialog from '@radix-ui/react-dialog'
 import { describe, expect, it, vi } from 'vitest'
 import { ImagePreview } from './ImagePreview'
 
@@ -12,6 +13,16 @@ function renderGallery() {
 }
 
 describe('ImagePreview gallery navigation', () => {
+    it('escapes a clipped chat dialog and closes only the image on Escape', async () => {
+        render(<Dialog.Root defaultOpen><Dialog.Content aria-describedby={undefined} aria-label="Agent chat" className="ui-workspace-dialog"><Dialog.Title>Agent chat</Dialog.Title><ImagePreview src="/wide.png" fileName="wide.png" label="Wide image" /></Dialog.Content></Dialog.Root>)
+        const chat = screen.getByRole('dialog', { name: 'Agent chat' })
+        fireEvent.click(screen.getByRole('button', { name: /wide image/i }))
+        const preview = screen.getByRole('dialog', { name: 'Wide image' })
+        expect(chat.contains(preview)).toBe(false)
+        fireEvent.keyDown(preview, { key: 'Escape', code: 'Escape' })
+        await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Wide image' })).toBeNull())
+        expect(screen.getByRole('dialog', { name: 'Agent chat' })).toBeInTheDocument()
+    })
     it('navigates between rendered image previews with toolbar buttons', () => {
         renderGallery()
 

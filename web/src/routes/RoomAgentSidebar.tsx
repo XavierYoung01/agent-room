@@ -25,7 +25,7 @@ export function RoomAgentSidebar({room,events,onJump,onClose}:{room:RoomRecord;e
     },[events,room.id,owner,reads.data])
     const list=unread
     return <div className="flex h-full min-h-0 w-full flex-col border-l border-[var(--app-border)] bg-[var(--app-bg)]">
-        <div role="tablist" aria-label={rt("Agent and message sidebar")} className="flex shrink-0 gap-1 border-b border-[var(--app-border)] px-2 py-1.5">
+        <div role="tablist" aria-label={rt("Agent and message sidebar")} className="ui-room-panel-header flex shrink-0 gap-1 border-b border-[var(--app-border)] px-2 py-1.5">
             {([{id:'agents',label:rt("Agents"),count:null},{id:'unread',label:rt("Unread"),count:reads.data?unread.length:null}] as const).map(item=><button key={item.id} type="button" role="tab" aria-selected={tab===item.id} disabled={!owner&&item.id!=='agents'} onClick={()=>{setTab(item.id);setLimit(50)}} className={`ui-button ui-button-ghost min-w-0 flex-1 px-1 ${tab===item.id?'bg-[var(--app-subtle-bg)]':''}`}>
                 <span className="truncate">{item.label}</span>{item.count? <span className="text-xs tabular-nums text-[var(--app-hint)]">{item.count}</span>:null}
             </button>)}

@@ -63,3 +63,13 @@ describe('provider-confirmed Room readers', () => {
         } finally {vi.useRealTimers()}
     })
 })
+
+it('confirms Pi input only from a native user echo, not queue acceptance or assistant text',async()=>{
+    const sent:any[]=[]
+    const tracker=new RoomMessageReadTracker(()=>({provider:'pi',token:'room-pi',nativeSessionKey:'native-pi'}),async(token,evidence)=>{sent.push({token,evidence})})
+    tracker.notePrompt('Room hello',['delivery-pi'])
+    tracker.observePi({role:'assistant',content:[{type:'text',text:'Room hello'}]})
+    await tracker.flush();expect(sent).toEqual([])
+    tracker.observePi({role:'user',content:[{type:'text',text:'Room hello'}]})
+    await tracker.flush();expect(sent).toEqual([{token:'room-pi',evidence:{nativeSessionKey:'native-pi',deliveryIds:['delivery-pi']}}])
+})

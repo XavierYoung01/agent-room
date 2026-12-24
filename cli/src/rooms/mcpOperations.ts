@@ -10,6 +10,14 @@ function canonical(value: unknown): string {
 type Operation = { retry: string; commandId: string; path: string; bodyHash: string; credentialHash: string;
     state: 'pending' | 'settled'; result?: string; isError?: boolean }
 
+// An uncertain creation must fence another creation, not unrelated reporting.
+// Alternate visible-message endpoints share one fence to prevent changing the
+// transport into a duplicate after an unknown post result.
+function operationLane(path: string): string {
+    const tool = path.split('/').pop()
+    return ['post', 'post-short', 'forward'].includes(tool ?? '') ? 'message' : path
+}
+
 /** Session-local durable operation identities. Never infer a retry from equal text. */
 export class RoomMcpOperations {
     constructor(private readonly file: string) {}
@@ -56,7 +64,11 @@ export class RoomMcpOperations {
             || typeof op.bodyHash !== 'string')) throw Error('Invalid Room operation journal')
         return value as Operation[]
     }
-    list() { return this.load().slice(-50).map(({retry, path, state}) => ({retry, tool: path.split('/').pop(), state})) }
+    list() {
+        const operations = this.load()
+        return operations.filter((op, index) => op.state === 'pending' || index >= operations.length - 50)
+            .map(({retry, path, state}) => ({retry, tool: path.split('/').pop(), state}))
+    }
     begin(path: string, body: Record<string, unknown>, credential: string, retry?: string): Operation {
         return this.change(operations => {
             const credentialHash = createHash('sha256').update(credential).digest('hex')
@@ -67,10 +79,14 @@ export class RoomMcpOperations {
                 if (bodyHash !== prior.bodyHash) throw Error('Retry body changed. No request sent.')
                 return prior
             }
-            const unsettled = operations.find(op => op.state === 'pending')
+            const unsettled = operations.find(op => op.state === 'pending' && operationLane(op.path) === operationLane(path))
             if (unsettled) throw Error(`An operation is unsettled; inspect room_operations and retry ${unsettled.retry}. No new request sent.`)
             const op: Operation = { retry: 'op-' + randomUUID().slice(0, 12), commandId: randomUUID(), path, bodyHash, credentialHash, state: 'pending' }
-            if(operations.length>=200)operations.splice(0,operations.length-199)
+            while (operations.length >= 200) {
+                const settled = operations.findIndex(op => op.state === 'settled')
+                if (settled < 0) throw Error('Too many unsettled Room operations; inspect room_operations. No request sent.')
+                operations.splice(settled, 1)
+            }
             operations.push(op)
             return op
         })

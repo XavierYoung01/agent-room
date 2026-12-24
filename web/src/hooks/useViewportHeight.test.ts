@@ -1,106 +1,80 @@
+import { act, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { useViewportHeight } from './useViewportHeight'
 
-/**
- * Unit tests for the useViewportHeight hook logic.
- *
- * Because the hook depends on window.visualViewport (not available in jsdom),
- * we test the core update logic directly rather than rendering the hook.
- */
-describe('useViewportHeight update logic', () => {
-    const root = document.documentElement
+vi.mock('@/hooks/useTelegram', () => ({ isTelegramApp: () => false }))
 
+describe('useViewportHeight', () => {
+    let viewport: EventTarget & { height: number; offsetTop: number; scale: number }
+    const original = Object.getOwnPropertyDescriptor(window, 'visualViewport')
     beforeEach(() => {
-        root.style.removeProperty('--app-viewport-height')
+        vi.useFakeTimers()
+        viewport = Object.assign(new EventTarget(), { height: window.innerHeight, offsetTop: 0, scale: 1 })
+        Object.defineProperty(window, 'visualViewport', { configurable: true, value: viewport })
     })
-
     afterEach(() => {
-        root.style.removeProperty('--app-viewport-height')
+        vi.useRealTimers()
+        vi.restoreAllMocks()
+        if (original) Object.defineProperty(window, 'visualViewport', original)
+        else Reflect.deleteProperty(window, 'visualViewport')
     })
+    const root = document.documentElement
+    function change(height: number, offsetTop = 0) {
+        act(() => {
+            Object.assign(viewport, { height, offsetTop })
+            viewport.dispatchEvent(new Event('resize'))
+            vi.advanceTimersByTime(20)
+        })
+    }
 
-    it('sets --app-viewport-height when visual viewport is smaller than window', () => {
-        // Simulate the update logic from the hook
-        const viewportHeight = 400
-        const windowHeight = 800
-        const diff = windowHeight - viewportHeight
-        if (diff > 1) {
-            root.style.setProperty('--app-viewport-height', `${viewportHeight}px`)
-        } else {
-            root.style.removeProperty('--app-viewport-height')
-        }
-
+    it('initializes before resize and restores geometry on close/unmount', () => {
+        viewport.height = 400
+        const hook = renderHook(useViewportHeight)
         expect(root.style.getPropertyValue('--app-viewport-height')).toBe('400px')
-    })
-
-    it('removes --app-viewport-height when viewports match', () => {
-        // First set it
-        root.style.setProperty('--app-viewport-height', '400px')
-
-        // Then simulate keyboard close
-        const viewportHeight = 800
-        const windowHeight = 800
-        const diff = windowHeight - viewportHeight
-        if (diff > 1) {
-            root.style.setProperty('--app-viewport-height', `${viewportHeight}px`)
-        } else {
-            root.style.removeProperty('--app-viewport-height')
-        }
-
+        expect(root.hasAttribute('data-keyboard-viewport')).toBe(true)
+        change(window.innerHeight)
+        expect(root.hasAttribute('data-keyboard-viewport')).toBe(false)
+        hook.unmount()
         expect(root.style.getPropertyValue('--app-viewport-height')).toBe('')
+        expect(root.style.getPropertyValue('--app-viewport-top')).toBe('')
+        change(300)
+        expect(root.hasAttribute('data-keyboard-viewport')).toBe(false)
     })
 
-    it('ignores sub-pixel differences (threshold of 1px)', () => {
-        const viewportHeight = 799.5
-        const windowHeight = 800
-        const diff = windowHeight - viewportHeight
-        if (diff > 1) {
-            root.style.setProperty('--app-viewport-height', `${viewportHeight}px`)
-        } else {
-            root.style.removeProperty('--app-viewport-height')
-        }
-
-        expect(root.style.getPropertyValue('--app-viewport-height')).toBe('')
+    it('tracks Safari keyboard pan without fighting page scroll', () => {
+        const scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+        renderHook(useViewportHeight)
+        change(400, 72)
+        expect(root.style.getPropertyValue('--app-viewport-top')).toBe('72px')
+        expect(root.style.getPropertyValue('--app-viewport-height')).toBe('400px')
+        expect(scroll).not.toHaveBeenCalled()
+        act(() => { viewport.offsetTop = 96; viewport.dispatchEvent(new Event('scroll')) })
+        expect(root.style.getPropertyValue('--app-viewport-top')).toBe('96px')
     })
 
-    it('resets page scroll when keyboard is open', () => {
-        const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
-
-        // Simulate: keyboard open AND page has been scrolled by iOS
-        Object.defineProperty(window, 'scrollY', { value: 120, configurable: true })
-
-        const viewportHeight = 400
-        const windowHeight = 800
-        const diff = windowHeight - viewportHeight
-        if (diff > 1) {
-            root.style.setProperty('--app-viewport-height', `${viewportHeight}px`)
-            if (window.scrollY > 0) {
-                window.scrollTo(0, 0)
-            }
-        }
-
-        expect(scrollToSpy).toHaveBeenCalledWith(0, 0)
-
-        // Cleanup
-        Object.defineProperty(window, 'scrollY', { value: 0, configurable: true })
-        scrollToSpy.mockRestore()
+    it('reveals the focused field by scrolling its panel, preserving focus and draft', () => {
+        const panel = document.createElement('div'), input = document.createElement('input')
+        panel.style.overflowY = 'auto'
+        panel.append(input); document.body.append(panel)
+        input.value = 'Unsent draft'
+        Object.defineProperties(panel, { scrollHeight: { value: 900 }, clientHeight: { value: 300 } })
+        panel.getBoundingClientRect = () => ({ top: 50, bottom: 350 } as DOMRect)
+        input.getBoundingClientRect = () => ({ top: 390, bottom: 430 } as DOMRect)
+        const hook = renderHook(useViewportHeight)
+        input.focus()
+        change(400)
+        expect(panel.scrollTop).toBe(88)
+        expect(document.activeElement).toBe(input)
+        expect(input.value).toBe('Unsent draft')
+        hook.unmount(); panel.remove()
     })
 
-    it('does not reset scroll when page is not scrolled', () => {
-        const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
-
-        Object.defineProperty(window, 'scrollY', { value: 0, configurable: true })
-
-        const viewportHeight = 400
-        const windowHeight = 800
-        const diff = windowHeight - viewportHeight
-        if (diff > 1) {
-            root.style.setProperty('--app-viewport-height', `${viewportHeight}px`)
-            if (window.scrollY > 0) {
-                window.scrollTo(0, 0)
-            }
-        }
-
-        expect(scrollToSpy).not.toHaveBeenCalled()
-
-        scrollToSpy.mockRestore()
+    it('leaves pinch zoom to the browser', () => {
+        renderHook(useViewportHeight)
+        const height = root.style.getPropertyValue('--app-viewport-height')
+        viewport.scale = 2
+        change(250, 100)
+        expect(root.style.getPropertyValue('--app-viewport-height')).toBe(height)
+        expect(root.hasAttribute('data-keyboard-viewport')).toBe(false)
     })
 })

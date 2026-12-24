@@ -341,6 +341,23 @@ describe('MessageService message pagination', () => {
         return new MessageService(store, makeIo(() => {}), makePublisher() as any)
     }
 
+    it('keeps unacknowledged compact commands in history without pinning them ahead of the latest page', () => {
+        const store = makeStore()
+        const session = makeSession(store, 'compact-history-placement')
+        const command = store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: '/compact' } }, 'compact-1', null, 1_000)
+        const reply = store.messages.addMessage(session.id, { role: 'agent', content: { type: 'codex', data: { type: 'message', message: 'intermediate reply' } } }, undefined, null, 2_000)
+        const queued = store.messages.addMessage(session.id, { role: 'user', content: { type: 'text', text: 'still waiting' } }, 'ordinary-queued', null, 2_500)
+        const latest = store.messages.addMessage(session.id, { role: 'agent', content: { type: 'codex', data: { type: 'message', message: 'newest reply' } } }, undefined, null, 3_000)
+        const service = makeService(store)
+        const page = service.getMessagesPage(session.id, { limit: 1 })
+        expect(page.messages.map(message => message.id)).toEqual([queued.id, latest.id])
+        expect(page.page).toMatchObject({ nextBeforeAt: 3_000, nextBeforeSeq: latest.seq, hasMore: true })
+        const older = service.getMessagesPage(session.id, { limit: 3, before: { at: 3_000, seq: latest.seq } })
+        expect(older.messages.map(message => message.id)).toEqual([command.id, reply.id, queued.id])
+        expect(older.messages[0].invokedAt).toBeNull()
+        expect(store.messages.getUninvokedLocalMessages(session.id).map(message => message.id)).toEqual([command.id, queued.id])
+    })
+
     it('returns the latest page with a composite cursor', () => {
         const store = makeStore()
         const session = makeSession(store, 'page-first')
@@ -1827,7 +1844,7 @@ describe('passive context metadata and legacy independent input',()=>{
             expect(store.messages.lookupQueuedMessage(session.id,'notice').status).toBe('queued');
         }finally{store.close()}
     });
-    it('only fresh independent legacy input reserves notices; duplicate and future inputs do not', async()=>{
+    it('keeps each input independent; no intent-based legacy batching even for an old wrapper', async()=>{
         const store=makeStore();try {
             const session=makeSession(store,'legacy');let reserves=0;
             store.rooms.reserveLegacyNotices=()=>{reserves++;return{ids:['notice'],text:'Room #1 · Sender\n\nNotice [仅通知]'}};
@@ -1835,10 +1852,10 @@ describe('passive context metadata and legacy independent input',()=>{
             const service=new MessageService(store,makeIo(()=>{}),makePublisher() as unknown as EventPublisher);
             await service.sendMessage(session.id,{text:'Action',localId:'input'});
             const message=store.messages.getMessages(session.id,10)[0];
-            expect(message.content).toMatchObject({content:{text:'Room #1 · Sender\n\nNotice [仅通知]\n\nAction'}});
+            expect(message.content).toMatchObject({content:{text:'Action'}});
             await service.sendMessage(session.id,{text:'Action',localId:'input'});
             await service.sendMessage(session.id,{text:'Later',localId:'future',scheduledAt:Date.now()+60000});
-            expect(reserves).toBe(1);
+            expect(reserves).toBe(0);
         }finally{store.close()}
     });
 });
@@ -1851,7 +1868,7 @@ it('compatible forward-disable preserves input and nonempty Room records without
         const service=new MessageService(store,makeIo(()=>{}),makePublisher() as unknown as EventPublisher);
         process.env.ROOM_PASSIVE_NOTICES_DISABLED='1';
         try{await service.sendMessage(session.id,{text:'Action',localId:'input'})}finally{delete process.env.ROOM_PASSIVE_NOTICES_DISABLED}
-        expect(reserved).toBe(0);expect(store.rooms.getRoomEvent('default',room.id,event.id).payload.text).toBe('Post-cut write');
+        expect(reserved).toBe(0);expect(store.rooms.getRoomEvent('default',room.id,event.id).payload.text).toBe('@manager\nPost-cut write');
         expect(store.messages.getMessages(session.id,10)[0].content).toMatchObject({content:{text:'Action'}});
     }finally{store.close()}
 });

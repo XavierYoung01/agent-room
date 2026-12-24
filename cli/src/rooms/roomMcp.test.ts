@@ -73,6 +73,14 @@ describe('native session-bound Room tools', () => {
             expect((await client.callTool({name:'room_create_agent',arguments:{provider:'codex',workspace:'/tmp',displayName:'Alex'}})).isError).toBeFalsy()
             expect((await client.callTool({name:'room_agent',arguments:{agent:'alex',action:'archive'}})).isError).toBeFalsy()
             expect(seen[0]).not.toHaveProperty('assignmentId');expect(seen[1]).toMatchObject({agent:'alex',action:'archive'})
+            expect((await client.callTool({name:'room_agent',arguments:{agent:'alex',action:'restore'}})).isError).toBeFalsy()
+            expect(seen[2]).toMatchObject({agent:'alex',action:'restore'})
+            expect((await client.callTool({name:'room_agent',arguments:{agent:'alex',action:'delete'}})).isError).toBeFalsy()
+            expect(seen.pop()).toMatchObject({agent:'alex',action:'delete'})
+            const compatible='ROOM_AGENT_V1 {\"action\":\"restore\",\"agent\":\"alex\"}'
+            expect((await client.callTool({name:'room_post',arguments:{text:compatible}})).isError).toBeFalsy()
+            expect(seen[3]).toMatchObject({text:compatible})
+            expect(tools.find(tool=>tool.name==='room_agent')?.description).not.toContain('Only the owner can restore')
         } finally {await client.close();await server.close()}
     })
     it('returns no Room data before enrollment and uses only the latest in-memory credential', async () => {
@@ -134,3 +142,28 @@ it('exposes multiple forward references through the real MCP schema and request'
   expect(ROOM_TOOL_SCHEMAS.room_forward.safeParse({eventIds:Array(21).fill(12),reason:'bad',intent:'notice'}).success).toBe(false);
  }finally{await client.close();await server.close()}
 });
+
+it('posts an independent report after create timeout, retaining the exact creation retry fence',async()=>{
+ const dir=mkdtempSync(join(tmpdir(),'room-mcp-independent-'))
+ const server=new McpServer({name:'private-independent',version:'1'}),client=new Client({name:'private-client',version:'1'})
+ const [a,b]=InMemoryTransport.createLinkedPair(),requests:Array<{url:string;body:Record<string,unknown>}>=[]
+ registerRoomMcpTools(server,'http://private',()=> 'fixture',false,async(url,init)=>{
+  requests.push({url,body:JSON.parse(String(init?.body))})
+  if(url.endsWith('/create-agent'))throw Error('Response lost')
+  return Response.json({event:{id:'report-once'}})
+ },undefined,join(dir,'ops.json'))
+ try {
+  await Promise.all([server.connect(a),client.connect(b)])
+  const creation={provider:'claude',workspace:'/tmp'}
+  expect((await client.callTool({name:'room_create_agent',arguments:creation})).isError).toBe(true)
+  const post=await client.callTool({name:'room_post',arguments:{to:'owner',text:'Creation needs inspection [仅通知]'}})
+  expect(post.isError).toBeFalsy()
+  expect(requests.map(r=>r.url.split('/').pop())).toEqual(['create-agent','post-short'])
+  const ops=await client.callTool({name:'room_operations',arguments:{}})
+  const pending=JSON.parse((ops.content as Array<{text:string}>)[0].text).find((op:{state:string})=>op.state==='pending')
+  expect((await client.callTool({name:'room_create_agent',arguments:creation})).isError).toBe(true)
+  expect(requests).toHaveLength(2)
+  await client.callTool({name:'room_create_agent',arguments:{...creation,retry:pending.retry}})
+  expect(requests[2].body.commandId).toBe(requests[0].body.commandId)
+ }finally{await client.close();await server.close();rmSync(dir,{recursive:true,force:true})}
+})

@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { RoomCodexContextSetupSchema } from '@hapi/protocol/roomAgentPolicy'
 import type { AgentState, ClearOpencodeSessionCallbackRequest, ClearOpencodeSessionResponse, CreateMachineResponse, CreateSessionResponse, RunnerState, Machine, MachineMetadata, Metadata, Session } from '@/api/types'
 import { applyHubSessionSummaryContract } from '@/modules/common/sessionSummaryInstruction'
 import type { LocalResumeTarget, ResumableSession } from '@hapi/protocol'
@@ -125,6 +126,13 @@ export class ApiClient {
             permissionMode: raw.permissionMode,
             collaborationMode: raw.collaborationMode
         }
+    }
+
+    async getRoomContextSetup(sessionId: string) {
+        const response = await axios.get(`${configuration.apiUrl}/cli/sessions/${encodeURIComponent(sessionId)}`, {
+            headers: this.authHeaders(), timeout: 10_000
+        })
+        return response.data.roomContextSetup == null ? null : RoomCodexContextSetupSchema.parse(response.data.roomContextSetup)
     }
 
     async getSession(sessionId: string): Promise<Session> {

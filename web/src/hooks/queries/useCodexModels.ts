@@ -29,7 +29,8 @@ export function useCodexModels(args: {
             throw new Error('Codex models target unavailable')
         },
         enabled: Boolean(enabled && machineId),
-        staleTime: 30_000,
+        staleTime: 0,
+        refetchOnMount: 'always',
         retry: false,
     })
 
@@ -55,7 +56,8 @@ export function useCodexModels(args: {
             throw new Error('Codex models fallback target unavailable')
         },
         enabled: useSessionFallback,
-        staleTime: 30_000,
+        staleTime: 0,
+        refetchOnMount: 'always',
         retry: false,
     })
     const query = useSessionFallback ? sessionQuery : machineQuery

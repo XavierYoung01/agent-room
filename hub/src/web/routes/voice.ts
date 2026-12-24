@@ -168,6 +168,8 @@ async function transcribeStandard(
         })
         if (!response.ok) {
             console.warn('[Voice][Transcription] Upstream request failed', { provider, status: response.status })
+            if (response.status === 401 || response.status === 403)
+                return Response.json({ error: 'The voice API key was rejected. Update it in Settings > Voice.', code: 'voice_provider_auth' }, { status: 502 })
             return Response.json({ error: `${provider} transcription failed (HTTP ${response.status})` }, { status: 502 })
         }
         const data = await response.json() as {

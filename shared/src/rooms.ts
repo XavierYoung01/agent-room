@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-export const ROOM_SCHEMA_VERSION = 15
+export const ROOM_SCHEMA_VERSION = 18
 export const ROOM_EVENT_PAGE_MAX = 200
 export const ROOM_MESSAGE_MAX_LENGTH = 100_000
 
@@ -38,7 +38,7 @@ export type RoomActorKind = z.infer<typeof RoomActorKindSchema>
 export const RoomMemberKindSchema = z.enum(['manager', 'worker'])
 export type RoomMemberKind = z.infer<typeof RoomMemberKindSchema>
 
-export const RoomProviderSchema = z.enum(['qwen', 'claude', 'codex', 'system'])
+export const RoomProviderSchema = z.enum(['qwen', 'claude', 'codex', 'pi', 'system'])
 export type RoomProvider = z.infer<typeof RoomProviderSchema>
 
 /** Evidence about one bound native session, never a provider-wide availability claim. */
@@ -73,6 +73,7 @@ export const RoomEventKindSchema = z.enum([
     'room_renamed',
     'room_settings_updated',
     'room_recipients_updated',
+    'manager_transferred',
     'owner_reply_dismissed',
     'room_termination_requested',
     'room_termination_updated',
@@ -95,6 +96,15 @@ export const RoomEventKindSchema = z.enum([
 ])
 export type RoomEventKind = z.infer<typeof RoomEventKindSchema>
 
+export const RoomManagerTransferSchema = z.object({
+    commandId: z.string().uuid(),
+    expectedManagerId: z.string().uuid(),
+    expectedRosterVersion: z.number().int().positive(),
+    memberId: z.string().uuid(),
+    expectedControlEpoch: z.number().int().nonnegative()
+}).strict()
+export type RoomManagerTransfer = z.infer<typeof RoomManagerTransferSchema>
+
 export const RoomActorSchema = z.object({
     id: z.string().min(1).max(200),
     kind: RoomActorKindSchema,
@@ -116,8 +126,11 @@ export const RoomCreateRequestSchema = z.object({
     directory: z.string().max(4096),
     arrangement: z.string().max(100_000),
     managerProvider: z.enum(['codex', 'claude']).optional(),
-    managerMachineId: z.string().min(1).max(512).optional()
-})
+    managerMachineId: z.string().min(1).max(512).optional(),
+    managerResume: z.object({nativeSessionId:z.string().uuid(),providerStoreFingerprint:z.string().regex(/^[0-9a-f]{64}$/)}).strict().optional(),
+    confirmPreviousProcessEnded:z.literal(true).optional()
+}).refine(input=>!input.managerResume||input.confirmPreviousProcessEnded===true,
+    {message:'Confirm the original process has ended before adopting a Manager conversation',path:['confirmPreviousProcessEnded']})
 export type RoomCreateRequest = z.infer<typeof RoomCreateRequestSchema>
 
 export const RoomDeleteRequestSchema = z.object({

@@ -1,58 +1,58 @@
 import { useEffect } from 'react'
 import { isTelegramApp } from '@/hooks/useTelegram'
 
-/**
- * Sets a CSS custom property `--app-viewport-height` on <html> that tracks the
- * visual viewport height. This is a fallback for browsers that do not support
- * the `interactive-widget=resizes-content` viewport meta attribute — on those
- * browsers `100dvh` does NOT shrink when the virtual keyboard opens, so the
- * composer input is hidden behind the keyboard.
- *
- * The hook listens to `window.visualViewport.resize` and writes the viewport
- * height into the CSS variable. The CSS height chain is:
- *   var(--tg-viewport-stable-height, var(--app-viewport-height, 100dvh))
- *
- * Skipped in Telegram Mini Apps (Telegram SDK provides its own height variable).
- */
+/** Share the visible (keyboard-safe) rectangle with the app and portal dialogs. */
 export function useViewportHeight(): void {
     useEffect(() => {
-        // Telegram Mini App has its own viewport management via --tg-viewport-stable-height
         if (isTelegramApp()) return
-
         const viewport = window.visualViewport
         if (!viewport) return
-
         const root = document.documentElement
+        let frame = 0
 
-        function update() {
-            if (!viewport) return
-            // Only apply when the visual viewport is meaningfully smaller than
-            // the window (keyboard is open). A small threshold (1px) avoids
-            // false positives from sub-pixel rounding.
-            const diff = window.innerHeight - viewport.height
-            if (diff > 1) {
-                root.style.setProperty('--app-viewport-height', `${viewport.height}px`)
-                // On iOS PWA (black-translucent status bar + viewport-fit=cover),
-                // the browser scrolls the page upward when the keyboard opens to
-                // keep the focused input visible. This pushes the header behind
-                // the iOS status bar. Reset the page scroll so the app stays
-                // pinned to the top — the inner flex layout already handles
-                // keeping the composer visible.
-                if (window.scrollY > 0) {
-                    window.scrollTo(0, 0)
-                }
-            } else {
-                root.style.removeProperty('--app-viewport-height')
+        function revealInput() {
+            const input = document.activeElement
+            if (!(input instanceof HTMLElement) || !input.matches('input:not([type="range"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="hidden"]), textarea, [contenteditable="true"]')) return
+            // Scroll only the containing panels. Scrolling the page back to zero
+            // fights Safari's own keyboard pan and makes focus jump repeatedly.
+            for (let panel = input.parentElement; panel && panel !== document.body; panel = panel.parentElement) {
+                if (!/(auto|scroll)/.test(getComputedStyle(panel).overflowY) || panel.scrollHeight <= panel.clientHeight) continue
+                const bounds = panel.getBoundingClientRect()
+                const top = Math.max(bounds.top, viewport!.offsetTop) + 8
+                const bottom = Math.min(bounds.bottom, viewport!.offsetTop + viewport!.height) - 8
+                if (bottom <= top) continue
+                const label = input.closest('label')?.getBoundingClientRect()
+                const field = label && label.height <= bottom - top ? label : input.getBoundingClientRect()
+                if (field.top < top) panel.scrollTop -= top - field.top
+                else if (field.bottom > bottom) panel.scrollTop += Math.min(field.bottom - bottom, field.top - top)
             }
         }
 
+        function update() {
+            cancelAnimationFrame(frame)
+            // Pinch zoom is user-controlled; don't resize/recenter the UI around it.
+            if (Math.abs(viewport!.scale - 1) > 0.01) return
+            const constrained = window.innerHeight - viewport!.height > 1 || viewport!.offsetTop > 1
+            root.style.setProperty('--app-viewport-height', `${viewport!.height}px`)
+            root.style.setProperty('--app-viewport-top', `${viewport!.offsetTop}px`)
+            root.toggleAttribute('data-keyboard-viewport', constrained)
+            frame = requestAnimationFrame(revealInput)
+        }
+
+        update()
         viewport.addEventListener('resize', update)
         viewport.addEventListener('scroll', update)
-
+        window.addEventListener('resize', update)
+        document.addEventListener('focusin', update, true)
         return () => {
+            cancelAnimationFrame(frame)
             viewport.removeEventListener('resize', update)
             viewport.removeEventListener('scroll', update)
+            window.removeEventListener('resize', update)
+            document.removeEventListener('focusin', update, true)
             root.style.removeProperty('--app-viewport-height')
+            root.style.removeProperty('--app-viewport-top')
+            root.removeAttribute('data-keyboard-viewport')
         }
     }, [])
 }

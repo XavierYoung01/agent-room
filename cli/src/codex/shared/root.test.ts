@@ -12,7 +12,7 @@ type NativeTurn = { id: string; status: string; items: unknown[] };
 vi.mock('../codexAppServerClient', () => ({
     CodexAppServerClient: class {
         initialized = false;
-        thread = { id: 'thread', turns: [] as NativeTurn[] };
+        thread = { id: 'thread', model: 'mock', turns: [] as NativeTurn[] };
         settings: Record<string, unknown> = { model: 'mock', collaborationMode: { mode: 'default' } };
         queue: Array<{ id: string; clientUserMessageId: unknown; input: unknown }> = [];
         notify?: (method: string, params: unknown) => void;
@@ -34,7 +34,8 @@ vi.mock('../codexAppServerClient', () => ({
             if (method === 'thread/list') return { data: [] };
             if (method === 'thread/queue/list') return { data: this.queue };
             if (method === 'thread/settings/update') {
-                this.settings = { ...this.settings, ...params };
+                this.settings = { ...this.settings, ...params,
+                    ...('serviceTier' in params ? { serviceTier: params.serviceTier ?? 'default' } : {}) };
                 this.notify?.('thread/settings/updated', { threadId: 'thread', threadSettings: this.settings });
                 return {};
             }
@@ -65,7 +66,7 @@ afterEach(async () => {
     finally { vi.useRealTimers(); }
 });
 
-async function fixture() {
+async function fixture(contextSetup?: import('@hapi/protocol/roomAgentPolicy').RoomCodexContextSetup) {
     const directory = await mkdtemp('/tmp/hapi-shared-root-');
     let state: AgentState = { steeringActive: true };
     let metadata: Metadata = { path: directory, host: 'test', flavor: 'codex' };
@@ -74,6 +75,7 @@ async function fixture() {
     const rpc = new Map<string, (raw: unknown) => Promise<unknown>>();
     const send = vi.fn();
     const session = {
+        nativeRoomEnrollment: contextSetup ? {} : null,
         sessionId: 'sid', getMetadata: () => metadata,
         updateMetadata: (fn: (value: Metadata) => Metadata) => { metadata = fn(metadata); },
         updateAgentState: updateState, keepAlive() {},
@@ -84,13 +86,15 @@ async function fixture() {
         sendUserMessage() {}, emitMessagesConsumed() {}, emitSteerIndeterminate() {}, syncNativeQueuedMessage() {},
         sendSessionDeath() {}, async flush() { return true; }, close() {}
     } as unknown as ApiSessionClient;
-    const root = new SharedCodexRoot({ session, workingDirectory: directory } as SessionBootstrapResult, {
+    const root = new SharedCodexRoot({ session, workingDirectory: directory,
+        api: { getRoomContextSetup: async () => contextSetup } } as unknown as SessionBootstrapResult, {
         directory, generation: 'test', endpoint: 'mock', codexStoreFingerprint: 'a'.repeat(64), settingsFor: () => undefined,
         create: async () => { throw new Error('Unexpected root creation'); },
         end: async () => { throw new Error('Unexpected root archive'); }
     } satisfies RootHost);
     cleanups.push(async () => { await root.close(false); await rm(directory, { recursive: true, force: true }); });
     await root.prepare();
+    if (contextSetup) root.config({ threadId: 'thread' });
     await root.bind('thread', { model: 'mock', thread: { turns: [] } }, false);
     const native = root.client as unknown as {
         initialized: boolean;
@@ -116,6 +120,22 @@ async function completePlan(f: Awaited<ReturnType<typeof fixture>>, status = 'co
 }
 
 describe('shared plan actions', () => {
+    it('confirms explicit Room defaults and clears a previously inherited Fast tier without starting a turn', async () => {
+        const f = await fixture()
+        await f.root.applySettings({ model: 'old-model', modelReasoningEffort: 'high', serviceTier: 'fast' })
+        const result = await f.root.applySettings({ model: 'gpt-6-sol', modelReasoningEffort: 'medium', serviceTier: 'standard' })
+        expect(result.applied).toMatchObject({ model: 'gpt-6-sol', modelReasoningEffort: 'medium', serviceTier: 'standard' })
+        expect((f.native as unknown as { settings: unknown }).settings).toMatchObject({ model: 'gpt-6-sol', effort: 'medium', serviceTier: 'default' })
+        expect(f.native.thread.turns).toEqual([])
+        expect(f.native.queue).toEqual([])
+    })
+
+    it('reads the owner snapshot for cold setup and records the exact native configuration', async () => {
+        const f = await fixture({nativeSessionId:'thread',revision:3,policy:{mode:'automatic',triggerPercent:80,reserveTokens:8000},model:'mock',windowTokens:258400})
+        expect(f.root.config({threadId:'thread'})).toMatchObject({config:{model_auto_compact_token_limit:206720}})
+        expect(f.metadata().nativeRoomCompactConfig).toEqual({nativeSessionId:'thread',model:'mock',policyRevision:3,tokenLimit:206720,source:'cold-resume'})
+        expect(f.root.config({threadId:'unrelated'}).config).not.toHaveProperty('model_auto_compact_token_limit')
+    })
     it('reports Yolo only when native sandbox AND approval policy confirm it', async () => {
         const f = await fixture()
         f.root.acceptSettings({model:'mock',sandboxPolicy:{type:'dangerFullAccess'},approvalPolicy:'on-request'})

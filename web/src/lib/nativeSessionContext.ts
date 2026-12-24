@@ -4,6 +4,7 @@ import type { Session } from '@/types/api'
 export function nativeSessionContext(session: Session | null | undefined) {
     const value = session?.metadata?.nativeRoomContext
     const nativeId = value?.source === 'claude-sdk' ? session?.metadata?.claudeSessionId
+        : value?.source === 'pi-rpc' ? session?.metadata?.piSessionId
         : value?.source === 'codex-app-server' ? session?.metadata?.codexSessionId : undefined
     if (!value || !nativeId || value.nativeSessionId !== nativeId || !value.measurementId ||
         !Number.isFinite(value.usedTokens) || value.usedTokens < 0 ||

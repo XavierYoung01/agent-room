@@ -43,3 +43,9 @@ describe('room mentions', () => {
         expect(roomMentionQueryAtCursor('`@le', 4)).toBeNull()
     })
 })
+it('routes @manager and the current Manager name to the promoted Agent',()=>{
+    const members=[{id:'old',displayName:'Previous Manager',kind:'worker',state:'ready'},
+        {id:'new',displayName:'Robin',kind:'manager',state:'ready'}] as RoomMember[]
+    expect(resolveRoomMentions('@manager',members).map(member=>member.id)).toEqual(['new'])
+    expect(resolveRoomMentions('@robin',members).map(member=>member.id)).toEqual(['new'])
+})

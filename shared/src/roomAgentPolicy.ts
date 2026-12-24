@@ -1,5 +1,8 @@
 import { isAbsolute, relative } from 'node:path'
 import { z } from 'zod'
+import { PiConnectionSchema } from './piConnection'
+export const RoomNativeProviderSchema = z.enum(['claude', 'codex', 'pi'])
+export type RoomNativeProvider = z.infer<typeof RoomNativeProviderSchema>
 
 /** Lifecycle is deliberately independent of how a provider session was acquired. */
 export const RoomWorkerLifecycleSchema = z.enum(['permanent', 'task', 'legacy-unclassified'])
@@ -16,15 +19,25 @@ export const RoomContextPolicySchema = z.discriminatedUnion('mode', [
 ])
 export type RoomContextPolicy = z.infer<typeof RoomContextPolicySchema>
 
+/** Read-only bootstrap snapshot. A missing window keeps the provider default. */
+export const RoomCodexContextSetupSchema = z.object({
+    nativeSessionId: z.string().uuid(),
+    revision: z.number().int().positive(),
+    policy: RoomContextPolicySchema,
+    model: z.string().nullable(),
+    windowTokens: z.number().int().positive().nullable()
+}).strict()
+export type RoomCodexContextSetup = z.infer<typeof RoomCodexContextSetupSchema>
+
 /** Owner-requested defaults for an unconfigured Room; explicit saved policies win. */
 export const ROOM_DEFAULT_DELEGATION_POLICY = {
     managerMayCreateTaskAgents: true,
     allowUnknownProviderResource: true,
     allowedProviders: ['claude', 'codex'] as Array<'claude' | 'codex'>,
     allowedWorkspaceRoots: ['/'] as string[],
-    maxConcurrent: 3,
-    maxPerAssignment: 3,
-    maxTotal: 24,
+    maxConcurrent: null,
+    maxPerAssignment: null,
+    maxTotal: null,
     maxTokensPerTask: 200_000
 } as const
 
@@ -34,9 +47,10 @@ export const RoomTaskDelegationPolicySchema = z.object({
     allowedProviders: z.array(z.enum(['claude', 'codex'])).max(2),
     /** Canonical absolute paths. The Runner rechecks realpath immediately before launch. */
     allowedWorkspaceRoots: z.array(z.string().min(1).max(4096)).max(32),
-    maxConcurrent: z.number().int().min(0).max(32),
-    maxPerAssignment: z.number().int().min(0).max(16),
-    maxTotal: z.number().int().min(0).max(10_000),
+    /** Retired count caps: accept legacy values; effective policies expose null. */
+    maxConcurrent: z.number().int().nonnegative().nullable().default(null),
+    maxPerAssignment: z.number().int().nonnegative().nullable().default(null),
+    maxTotal: z.number().int().nonnegative().nullable().default(null),
     maxTokensPerTask: z.number().int().min(0).max(100_000_000)
 }).strict()
 export type RoomTaskDelegationPolicy = z.infer<typeof RoomTaskDelegationPolicySchema>
@@ -58,7 +72,7 @@ export const RoomPermanentAgentRequestSchema = z.object({
     commandId: z.string().uuid(),
     role: z.enum(['manager', 'decision', 'worker']),
     displayName: z.string().trim().min(1).max(80),
-    provider: z.enum(['claude', 'codex']),
+    provider: RoomNativeProviderSchema,
     workspace: z.string().min(1).max(4096),
     machineId: z.string().min(1).max(512),
     contextPolicy: RoomContextPolicySchema.default({ mode: 'off' }),
@@ -79,13 +93,15 @@ export const RoomNativeTaskDispatchSchema = z.object({
     commandId: z.string().uuid(),
     memberId: z.string().uuid(),
     launchNonce: z.string().uuid(),
-    provider: z.enum(['claude', 'codex']),
+    provider: RoomNativeProviderSchema,
     workspace: z.string().min(1).max(4096),
     machineId: z.string().min(1).max(512),
     resume: z.object({ nativeSessionId: z.string().uuid(),
         providerStoreFingerprint: z.string().regex(/^[0-9a-f]{64}$/) }).strict().optional()
 }).strict()
 export type RoomNativeTaskDispatch = z.infer<typeof RoomNativeTaskDispatchSchema>
+export const RoomNativeTaskInspectionRequestSchema = RoomNativeTaskDispatchSchema.extend({ discardSetup: z.literal(true).optional() }).strict()
+export type RoomNativeTaskInspectionRequest = z.infer<typeof RoomNativeTaskInspectionRequestSchema>
 
 /** Nonsecret Runner-to-child launch identity. Never treated as authority. */
 export const RoomNativeTaskProcessBindingSchema = RoomNativeTaskDispatchSchema.extend({
@@ -120,7 +136,7 @@ export const RoomNativeTaskLaunchReceiptSchema = z.object({
     commandId: z.string().uuid(),
     memberId: z.string().uuid(),
     launchNonce: z.string().uuid(),
-    provider: z.enum(['claude', 'codex']),
+    provider: RoomNativeProviderSchema,
     nativeSessionKey: z.string().min(1).max(512),
     providerStoreFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
     hapiSessionId: z.string().min(1).max(512),
@@ -133,12 +149,17 @@ export const RoomNativeLaunchFailureProofSchema = RoomNativeTaskLaunchReceiptSch
     reason: z.literal('verified_exit')
 }).strict()
 export type RoomNativeLaunchFailureProof = z.infer<typeof RoomNativeLaunchFailureProofSchema>
+export const RoomNativeInitialFailureProofSchema = RoomNativeTaskProcessBindingSchema.omit({ resume: true }).extend({
+    reason: z.enum(['not_started', 'verified_exit']), pid: z.number().int().positive().optional(),
+}).strict().refine(value => value.reason !== 'verified_exit' || value.pid !== undefined)
+export type RoomNativeInitialFailureProof = z.infer<typeof RoomNativeInitialFailureProofSchema>
 
 export const RoomNativeTaskLaunchResultSchema = z.discriminatedUnion('state', [
     z.object({ state: z.literal('bound'), receipt: RoomNativeTaskLaunchReceiptSchema }).strict(),
     z.object({ state: z.literal('unknown_attempt') }).strict()
 ])
 export const RoomNativeTaskInspectionResultSchema = z.discriminatedUnion('state', [
+    z.object({ state: z.literal('initial_failed'), proof: RoomNativeInitialFailureProofSchema }).strict(),
     z.object({ state: z.literal('failed'), proof: RoomNativeLaunchFailureProofSchema }).strict(),
     z.object({ state: z.literal('bound'), receipt: RoomNativeTaskLaunchReceiptSchema }).strict(),
     z.object({ state: z.literal('unknown_attempt') }).strict(),
@@ -206,8 +227,6 @@ export function authorizeTaskAgent(input: {
         return { allowed: false, reason: 'Workspace is outside delegated roots' }
     if ((request.maxTokens ?? policy.maxTokensPerTask) <= 0 || (request.maxTokens ?? policy.maxTokensPerTask) > policy.maxTokensPerTask) return { allowed: false, reason: 'Task token budget exceeds owner policy' }
     if (capacity.providerResource === 'limited' || (capacity.providerResource === 'unknown' && !policy.allowUnknownProviderResource)) return { allowed: false, reason: 'Provider resource is not confirmed available' }
-    if (capacity.active >= policy.maxConcurrent || capacity.inAssignment >= policy.maxPerAssignment ||
-        capacity.total >= policy.maxTotal) return { allowed: false, reason: 'Task-agent capacity is exhausted' }
     return { allowed: true }
 }
 
@@ -230,10 +249,10 @@ export type RoomCompactionDecision =
     | { action: 'hold'; reason: string }
     | { action: 'compact'; sessionId: string; reason: string }
 
-/** Never compacts a task agent, guesses telemetry, or starts a new conversation. */
+/** Only bound native Agents; never guess telemetry or start another conversation. */
 export function decideRoomCompaction(policy: RoomContextPolicy, observation: RoomContextObservation,
     now: number, maxTelemetryAgeMs = 120_000): RoomCompactionDecision {
-    if (observation.lifecycle !== 'permanent') return { action: 'none', reason: 'Only permanent agents have automatic context policy' }
+    if (observation.lifecycle !== 'permanent' && observation.lifecycle !== 'task') return { action: 'none', reason: 'A bound native Agent is required for automatic context policy' }
     if (policy.mode === 'off') return { action: 'none', reason: 'Compaction policy is off' }
     if (!observation.sessionId || observation.source !== 'native' || observation.observedAt === null ||
         now - observation.observedAt > maxTelemetryAgeMs || observation.observedAt > now + 5_000 ||
@@ -300,13 +319,14 @@ export function adviseRoomTaskRoute(input: {
 export const RoomNativeSavedQuerySchema = z.object({
     namespace: z.string().min(1).max(512), machineId: z.string().min(1).max(512),
     provider: z.enum(['claude','codex']), workspace: z.string().min(1).max(4096),
-    offset: z.number().int().min(0).max(10_000).default(0)
+    offset: z.number().int().min(0).max(10_000).default(0),
+    nativeSessionId:z.string().uuid().optional()
 }).strict()
 export type RoomNativeSavedQuery = z.infer<typeof RoomNativeSavedQuerySchema>
 export const RoomNativeSavedResultSchema = z.object({
     sessions: z.array(z.object({ provider: z.enum(['claude','codex']), nativeSessionId: z.string().uuid(),
         providerStoreFingerprint: z.string().regex(/^[0-9a-f]{64}$/), workspace: z.string(),
-        title: z.string(), modifiedAt: z.number() })).max(50),
+        title: z.string(), modifiedAt: z.number(), usage:z.enum(['in_use','not_detected','unknown']).optional() })).max(50),
     nextOffset: z.number().int().nullable()
 })
 
@@ -327,3 +347,17 @@ export const RoomNativeLedgerPurgeResultSchema = z.object({ roomId: z.string().u
 export const RoomNativeStopResultSchema = z.object({
     operationId:z.string().uuid(),hapiSessionId:z.string(),state:z.enum(['stopped','unknown'])
 }).strict()
+
+/** Only native control responses; never a guessed model/effort preset. */
+export const RoomClaudeModelsResultSchema = z.object({
+    success: z.literal(true), source: z.literal('provider-api'),
+    models: z.array(z.object({ value:z.string().min(1).max(256), displayName:z.string().max(512),
+        resolvedModel:z.string().max(256).optional(), supportsEffort:z.boolean().optional(),
+        supportedEffortLevels:z.array(z.string().min(1).max(64)).max(32).optional()
+    })).max(500)
+})
+export type RoomClaudeModelsResult = z.infer<typeof RoomClaudeModelsResultSchema>
+
+/** Private authenticated launch envelope; never persist it in the public identity ledger. */
+export const RoomNativeLaunchEnvelopeSchema = RoomNativeTaskDispatchSchema.extend({ piConnection: PiConnectionSchema.optional() }).strict()
+export type RoomNativeLaunchEnvelope = z.infer<typeof RoomNativeLaunchEnvelopeSchema>

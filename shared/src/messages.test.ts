@@ -6,11 +6,24 @@ import {
     extractNotifySummary,
     getLiveReasoningStreamId,
     getReasoningStreamId,
+    isCompactionCommandContent,
     isRedundantGoalStatusEventContent,
     splitNotifySummary,
     stripNotifySummaryFooter,
     type NotifySummary
 } from './messages'
+
+describe('compaction command history placement', () => {
+    test('only identifies the exact user control command', () => {
+        const user = (text: string) => ({ role: 'user', content: { type: 'text', text } })
+        expect(isCompactionCommandContent(user(' /compact\n'))).toBe(true)
+        for (const text of ['/compactness', 'please /compact', '/compact is an example']) {
+            expect(isCompactionCommandContent(user(text))).toBe(false)
+        }
+        expect(isCompactionCommandContent({ role: 'agent', content: { type: 'text', text: '/compact' } })).toBe(false)
+        expect(isCompactionCommandContent(null)).toBe(false)
+    })
+})
 
 describe('extractAssistantPlainText', () => {
     test('returns null for non-objects', () => {

@@ -1,3 +1,4 @@
+import { DictationLevel } from '@/components/ChatInput/DictationLevel'
 import { DictationButton, UnifiedButton } from '@/components/AssistantChat/ComposerButtons'
 import { useRoomText } from '@/lib/room-ui'
 import { useEffect, useRef, useState } from 'react'
@@ -17,6 +18,7 @@ interface RoomDictationInputProps {
     canSend: boolean
     sendDisabled: boolean
     isSending: boolean
+    onErrorChange: (error: string | null) => void
     onSend: () => void
 }
 
@@ -30,6 +32,10 @@ function RoomDictationSession(props: RoomDictationInputProps & {
     const { t } = useTranslation()
     const navigate = useNavigate()
     const dictation = useDictation(props)
+    useEffect(() => {
+        props.onErrorChange(dictation.error)
+        return () => props.onErrorChange(null)
+    }, [dictation.error, props.onErrorChange])
     const action = useRef<HTMLDivElement>(null)
     const recording = dictation.status === 'connected'
     const busy = dictation.status === 'connecting'
@@ -59,6 +65,7 @@ function RoomDictationSession(props: RoomDictationInputProps & {
     }, [props.isSending, busy, dictation.supported, dictation.toggle])
 
     return <div ref={action} className="relative flex min-w-0 shrink-0 items-center gap-1" data-room-composer-action>
+        <DictationLevel stream={dictation.recordingStream}/>
         {active ? <button type="button" onClick={props.onCancel} aria-label={rt("Cancel voice input")} className="min-h-11 rounded-lg px-2 text-xs font-semibold text-[var(--app-link)] focus-visible:ring-2 focus-visible:ring-[var(--app-link)]">{rt("Cancel")}</button> : null}
         <DictationButton enabled={dictation.supported} canSend={props.canSend}
             voiceEnabled={dictation.supported} voiceStatus={dictation.status}
@@ -68,7 +75,6 @@ function RoomDictationSession(props: RoomDictationInputProps & {
             onSend={props.onSend} onVoiceToggle={toggle}
             voiceLabel={unavailable ? rt("Voice input is unavailable in this browser.") : !props.provider ? rt("Set up voice input") : t('composer.dictate')} />
         <span role="status" aria-live="polite" className="sr-only">{props.isSending ? rt("Sending message") : busy ? rt("Processing voice…") : recording ? rt("Recording") : ''}</span>
-        {dictation.error ? <span role="alert" className="absolute bottom-full right-0 mb-2 w-max max-w-[min(20rem,calc(100vw-2rem))] rounded-lg border border-[var(--app-border)] bg-[var(--app-bg)] px-3 py-2 text-xs text-red-600 shadow-sm">{dictation.error}</span> : null}
     </div>
 }
 

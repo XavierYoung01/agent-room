@@ -47,10 +47,11 @@ export function HappyUserMessage() {
         if (custom?.kind !== 'cli-output') return ''
         return s.message.content.find((part): part is TextMessagePart => part.type === 'text')?.text ?? ''
     })
+    const roomRead = useAuiState(({message}) => (message.metadata.custom as Partial<HappyChatMessageMetadata> | undefined)?.roomRead)
     if (role !== 'user') return null
     const canRetry = status === 'failed' && typeof localId === 'string' && Boolean(ctx.onRetryMessage)
     const onRetry = canRetry ? () => ctx.onRetryMessage!(localId) : undefined
-    const showStatus = shouldShowMessageStatus(status)
+    const showStatus = shouldShowMessageStatus(status) || Boolean(roomRead)
 
     const history = ctx.metadata?.capabilities?.conversationHistory
     const hasNativePoint = typeof localId === 'string'
@@ -110,7 +111,7 @@ export function HappyUserMessage() {
                     </div>
                     {showStatus && (
                         <div className="happy-message-actions-first-line flex shrink-0 items-center gap-1">
-                            {showStatus ? <MessageStatusIndicator status={status} onRetry={onRetry} /> : null}
+                            {showStatus ? <MessageStatusIndicator status={status} roomRead={roomRead} onRetry={onRetry} /> : null}
                         </div>
                     )}
                 </div>

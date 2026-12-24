@@ -30,6 +30,7 @@ export type RunnerCapabilities = typeof RUNNER_CAPABILITIES
  */
 export const MACHINE_CAPABILITIES = {
     NativeRoomLaunch: RPC_METHODS.LaunchNativeRoomTask,
+    CustomPiRoomAgent: 'custom-pi-room-agent-v1',
     NativeRoomSessionRename: RPC_METHODS.RenameNativeRoomSession,
     AgentAvailability: RPC_METHODS.AgentAvailability,
     CursorChatStoreStatus: RPC_METHODS.CursorChatStoreStatus,
@@ -43,6 +44,7 @@ export type MachineCapability =
 /** Capabilities this CLI generation registers on the machine socket. */
 export const CURRENT_MACHINE_CAPABILITIES: readonly MachineCapability[] = [
     MACHINE_CAPABILITIES.NativeRoomLaunch,
+    MACHINE_CAPABILITIES.CustomPiRoomAgent,
     MACHINE_CAPABILITIES.NativeRoomSessionRename,
     MACHINE_CAPABILITIES.AgentAvailability,
     MACHINE_CAPABILITIES.CursorChatStoreStatus,

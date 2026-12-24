@@ -7,7 +7,6 @@ import { initializeTheme } from '@/hooks/useTheme'
 import { initializeThemeColors } from '@/hooks/useThemeColors'
 import { useAuth } from '@/hooks/useAuth'
 import { useAuthSource } from '@/hooks/useAuthSource'
-import { useServerUrl } from '@/hooks/useServerUrl'
 import { useSSE } from '@/hooks/useSSE'
 import { useReconnectingState } from '@/hooks/useReconnectingState'
 import { useSyncingState } from '@/hooks/useSyncingState'
@@ -21,9 +20,7 @@ import { useAppGoBack } from '@/hooks/useAppGoBack'
 import { useTranslation } from '@/lib/use-translation'
 import { translateInputRequestTitle } from '@/lib/input-request-toast'
 import { VoiceProvider } from '@/lib/voice-context'
-import { requireHubUrlForLogin } from '@/lib/runtime-config'
 import { getAppGlobalSseSubscription } from '@/lib/appSseSubscriptions'
-import { LoginPrompt } from '@/components/LoginPrompt'
 import { RoomWorkspaceSurface } from '@/components/RoomWorkspaceSurface'
 import { AccountLoginPrompt } from '@/components/AccountLoginPrompt'
 import { InstallPrompt } from '@/components/InstallPrompt'
@@ -40,8 +37,6 @@ import { ToastProvider, useToast } from '@/lib/toast-context'
 import type { SyncEvent } from '@/types/api'
 
 type ToastEvent = Extract<SyncEvent, { type: 'toast' }>
-
-const REQUIRE_SERVER_URL = requireHubUrlForLogin()
 
 function withPwaBanner(content: ReactNode) {
     return (
@@ -64,9 +59,9 @@ export function App() {
 
 function AppInner() {
     const { t } = useTranslation()
-    const { serverUrl, baseUrl, setServerUrl, clearServerUrl } = useServerUrl()
-    const { authSource, isLoading: isAuthSourceLoading, setAccessToken, clearAuth } = useAuthSource(baseUrl)
-    const { token, user, api, isLoading: isAuthLoading, error: authError, needsBinding, needsAccountLogin, bind, loginWithAccount, logoutAccount } = useAuth(authSource, baseUrl)
+    const baseUrl = window.location.origin
+    const { authSource } = useAuthSource()
+    const { token, user, api, isLoading: isAuthLoading, error: authError, needsAccountLogin, loginWithAccount, logoutAccount } = useAuth(authSource, baseUrl)
     const [titleSuggestionAvailable, setTitleSuggestionAvailable] = useState(false)
     const goBack = useAppGoBack()
     const pathname = useLocation({ select: (location) => location.pathname })
@@ -385,45 +380,7 @@ function AppInner() {
         enabled: sseEnabled
     })
 
-    // Loading auth source
-    if (isAuthSourceLoading) {
-        return withPwaBanner(
-            <div className="h-full flex items-center justify-center p-4">
-                <LoadingState label={t('loading')} className="text-sm" />
-            </div>,
-        )
-    }
-
-    // No auth source (browser environment, not logged in)
-    if (!authSource) {
-        return withPwaBanner(
-            <LoginPrompt
-                onLogin={setAccessToken}
-                baseUrl={baseUrl}
-                serverUrl={serverUrl}
-                setServerUrl={setServerUrl}
-                clearServerUrl={clearServerUrl}
-                requireServerUrl={REQUIRE_SERVER_URL}
-            />,
-        )
-    }
-
-    if (needsBinding) {
-        return withPwaBanner(
-            <LoginPrompt
-                mode="bind"
-                onBind={bind}
-                baseUrl={baseUrl}
-                serverUrl={serverUrl}
-                setServerUrl={setServerUrl}
-                clearServerUrl={clearServerUrl}
-                requireServerUrl={REQUIRE_SERVER_URL}
-                error={authError ?? undefined}
-            />,
-        )
-    }
-
-    if (authSource.type === 'accountSession' && needsAccountLogin) {
+    if (needsAccountLogin) {
         return withPwaBanner(
             <AccountLoginPrompt onLogin={loginWithAccount} error={authError} />,
         )
@@ -438,40 +395,8 @@ function AppInner() {
         )
     }
 
-    // Auth error
     if (authError || !token || !api) {
-        if (authSource.type === 'accountSession') {
-            return withPwaBanner(
-                <AccountLoginPrompt onLogin={loginWithAccount} error={authError} />,
-            )
-        }
-        // If using access token and auth failed, show login again
-        if (authSource.type === 'accessToken') {
-            return withPwaBanner(
-                <LoginPrompt
-                    onLogin={setAccessToken}
-                    baseUrl={baseUrl}
-                    serverUrl={serverUrl}
-                    setServerUrl={setServerUrl}
-                    clearServerUrl={clearServerUrl}
-                    requireServerUrl={REQUIRE_SERVER_URL}
-                    error={authError ?? t('login.error.authFailed')}
-                />,
-            )
-        }
-
-        // Telegram auth failed
-        return withPwaBanner(
-            <div className="p-4 space-y-3">
-                <div className="text-base font-semibold">{t('login.title')}</div>
-                <div className="text-sm text-red-600">
-                    {authError ?? t('login.error.authFailed')}
-                </div>
-                <div className="text-xs text-[var(--app-hint)]">
-                    Open this page from Telegram using the bot's "Open App" button (not "Open in browser").
-                </div>
-            </div>,
-        )
+        return withPwaBanner(<AccountLoginPrompt onLogin={loginWithAccount} error={authError} />)
     }
 
     return (
@@ -481,10 +406,7 @@ function AppInner() {
             baseUrl,
             user,
             titleSuggestionAvailable,
-            logout: async () => {
-                if (authSource.type === 'accountSession') await logoutAccount()
-                else clearAuth()
-            }
+            logout: logoutAccount
         }}>
             <VoiceProvider>
                 <PwaUpdateBannerWithStatusOffset

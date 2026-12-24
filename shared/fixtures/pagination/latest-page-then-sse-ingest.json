@@ -1,5 +1,5 @@
 {
-    "description": "Cold start: a latest page seeds the window, epoch, older cursor (page.nextBefore) and newest cursor (page.snapshotHead); a live SSE message appends and advances the newest cursor to its position.",
+    "description": "Cold start: REST seeds the window and verified cursors; SSE appends immediately without advancing REST coverage over potentially missing messages.",
     "expectedState": {
         "epoch": 0,
         "hasMore": true,
@@ -33,8 +33,8 @@
             }
         ],
         "newestCursor": {
-            "at": 3000,
-            "seq": 3
+            "at": 2000,
+            "seq": 2
         },
         "olderCursor": {
             "at": 1000,

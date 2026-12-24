@@ -667,33 +667,6 @@ html[data-theme="oled"] .shiki span:not([data-line-number]) {
     text-decoration: var(--shiki-dark-text-decoration) !important;
 }
 
-/* Ultrathink rainbow sparkle effect - per-letter wave animation */
-@keyframes rainbow-wave {
-  0% { color: #ff5555; }      /* red */
-  14% { color: #ffaa00; }     /* orange */
-  28% { color: #ffff55; }     /* yellow */
-  42% { color: #55ff55; }     /* green */
-  57% { color: #55ffff; }     /* cyan */
-  71% { color: #5555ff; }     /* blue */
-  85% { color: #ff55ff; }     /* magenta/pink */
-  100% { color: #ff5555; }    /* red */
-}
-
-@keyframes sparkle-wave {
-  0%, 100% {
-    filter: brightness(1);
-  }
-  50% {
-    filter: brightness(0.7);
-  }
-}
-
-.rainbow-letter {
-  display: inline-block;
-  animation: rainbow-wave 2s linear infinite, sparkle-wave 2s ease-in-out infinite;
-  font-weight: 600;
-}
-
 /* PWA install prompt animation */
 @keyframes slide-up {
   from {
@@ -790,3 +763,70 @@ html[data-theme="oled"] .shiki span:not([data-line-number]) {
     transition: none;
   }
 }
+
+/* Portal dialogs must use the visual viewport too: dvh alone excludes neither
+ * the iOS keyboard nor Safari's pan offset. Keep desktop and pinch zoom intact. */
+html[data-keyboard-viewport] #root {
+    height: var(--app-viewport-height);
+    position: fixed;
+    inset-inline: 0;
+    top: var(--app-viewport-top, 0px);
+}
+html[data-keyboard-viewport] .ui-workspace-dialog {
+    top: calc(var(--app-viewport-top, 0px) + .5rem);
+    bottom: auto;
+    height: calc(var(--app-viewport-height) - 1rem);
+}
+html[data-keyboard-viewport] .ui-centered-dialog {
+    top: calc(var(--app-viewport-top, 0px) + var(--app-viewport-height) / 2);
+    max-height: calc(var(--app-viewport-height) - 1rem);
+    overflow-y: auto;
+}
+@media (min-width: 640px) {
+    html[data-keyboard-viewport] .ui-workspace-dialog {
+        top: calc(var(--app-viewport-top, 0px) + 1rem);
+        height: calc(var(--app-viewport-height) - 2rem);
+    }
+}
+@media (max-width: 639px) {
+    html[data-keyboard-viewport] .ui-viewport-fullscreen {
+        top: var(--app-viewport-top, 0px);
+    }
+}
+@media (max-width: 767px) {
+    /* Sub-16px editable text triggers Safari's automatic focus zoom. */
+    input:not([type="range"]):not([type="checkbox"]):not([type="radio"]),
+    textarea, [contenteditable="true"][role="textbox"] {
+        font-size: max(16px, var(--app-chat-font-size, 16px));
+    }
+}
+
+.dictation-level {
+    --dictation-level: 0;
+    display: inline-flex;
+    flex: 0 0 20px;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    width: 20px;
+    height: 20px;
+    color: var(--app-hint);
+}
+.dictation-level i {
+    width: 2px;
+    height: calc(3px + var(--dictation-level) * 9px);
+    border-radius: 2px;
+    background: currentColor;
+    transition: height 80ms linear;
+}
+.dictation-level i:nth-child(2) { height: calc(3px + var(--dictation-level) * 15px); }
+@media (prefers-reduced-motion: reduce) {
+    .dictation-level i { height: 4px; transition: none; }
+}
+
+html[data-keyboard-viewport] .ui-inset-dialog {
+    top: calc(var(--app-viewport-top, 0px) + .75rem);
+    bottom: auto;
+    height: calc(var(--app-viewport-height) - 1.5rem);
+}
+html[data-keyboard-viewport] .ui-login-page { min-height: 0; }

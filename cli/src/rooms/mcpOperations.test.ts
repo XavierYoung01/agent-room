@@ -1,5 +1,5 @@
 import {describe,it,expect} from 'vitest'
-import {mkdtempSync,rmSync,chmodSync,writeFileSync} from 'node:fs'
+import {mkdtempSync,rmSync,chmodSync,writeFileSync,readFileSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {RoomMcpOperations} from './mcpOperations'
@@ -39,6 +39,8 @@ describe('Room operation identities',()=>{
   expect(withNativeRoomInstructions('Custom\n<agent_room_protocol version="2">old instructions</agent_room_protocol>')).not.toContain('old instructions')
   expect(once).toContain('NO task prompt is sent at startup')
   expect(once).toContain("to:'owner'")
+  expect(once).toContain('choose restore versus a new Agent')
+  expect(once).not.toContain('Only the owner restores archived workers')
   expect(once).toContain('instead of copying it')
  })
 })
@@ -48,5 +50,31 @@ it('reclaims a proven dead process lock but retains an uncertain operation after
  const file=join(dir,'ops.json'),journal=new RoomMcpOperations(file),first=journal.begin('/post',{text:'a'},'a')
  writeFileSync(file+'.lock',JSON.stringify({pid:99999999,marker:'dead'}),{mode:0o600})
  expect(journal.begin('/post',{text:'a'},'a',first.retry).commandId).toBe(first.commandId)
+ }finally{rmSync(dir,{recursive:true,force:true})}
+})
+
+it('keeps a pending creation separate from visible messages without dropping its identity',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'room-ops-lanes-'));try {
+  const file=join(dir,'journal.json'),journal=new RoomMcpOperations(file)
+  const create=journal.begin('/api/room-tools/create-agent',{provider:'claude',workspace:'/tmp'},'a')
+  const original=JSON.parse(readFileSync(file,'utf8'))[0]
+  writeFileSync(file,JSON.stringify([original,...Array.from({length:199},(_,i)=>({...original,retry:'old-'+i,commandId:'old-'+i,path:'/api/room-tools/post-short',state:'settled',result:'posted'}))]))
+  for(let i=0;i<3;i++) {
+   const post=journal.begin('/api/room-tools/post-short',{to:'owner',text:'Report '+i},'a')
+   journal.settle(post.commandId,'posted',false)
+  }
+  expect(journal.list().find(op=>op.retry===create.retry)?.state).toBe('pending')
+  expect(()=>journal.begin('/api/room-tools/create-agent',{provider:'claude',workspace:'/other'},'a')).toThrow('unsettled')
+  expect(journal.begin('/api/room-tools/create-agent',{workspace:'/tmp',provider:'claude'},'a',create.retry).commandId).toBe(create.commandId)
+  expect(()=>journal.begin('/api/room-tools/create-agent',{provider:'claude',workspace:'/other'},'a',create.retry)).toThrow('body changed')
+  expect(()=>journal.begin('/api/room-tools/create-agent',{provider:'claude',workspace:'/tmp'},'b',create.retry)).toThrow('identity changed')
+ }finally{rmSync(dir,{recursive:true,force:true})}
+})
+it('keeps post aliases and forwards behind the same uncertain visible-message fence',()=>{
+ const dir=mkdtempSync(join(tmpdir(),'room-ops-message-'));try {
+  const journal=new RoomMcpOperations(join(dir,'journal.json'))
+  journal.begin('/api/room-tools/post-short',{to:'owner',text:'Original'},'a')
+  for(const path of ['/api/room-tools/post','/api/room-tools/forward'])
+   expect(()=>journal.begin(path,{text:'changed'},'a')).toThrow('unsettled')
  }finally{rmSync(dir,{recursive:true,force:true})}
 })

@@ -8,9 +8,10 @@ import { join } from 'node:path'
 import { getSessionInfo, listSessions } from '@anthropic-ai/claude-agent-sdk'
 import { codexHome, runtimeAuthHash } from '@/codex/shared/registry'
 import { configuration } from '@/configuration'
+import { inspectNativeSessionUsage, type NativeSessionUsage } from './nativeSessionUsage'
 
 export type NativeSavedSession = { nativeSessionId: string; providerStoreFingerprint: string;
-    provider: 'claude' | 'codex'; workspace: string; title: string; modifiedAt: number }
+    provider: 'claude' | 'codex'; workspace: string; title: string; modifiedAt: number; usage?:NativeSessionUsage }
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 export async function nativeStoreFingerprint(provider: 'claude' | 'codex'): Promise<string> {
     const home = await realpath(provider === 'claude' ? process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude') : codexHome())
@@ -24,10 +25,10 @@ async function codexSaved(workspace:string,exactId?:string,limit=51):Promise<Nat
     const client=new CodexAppServerClient({cwd:workspace,command:resolveSharedCodex()})
     const fingerprint=await nativeStoreFingerprint('codex'),found:NativeSavedSession[]=[]
     const add=async(value:unknown)=> {
-        const t=value as {id?:string;cwd?:string;preview?:string;updatedAt?:number;parentThreadId?:string}
+        const t=value as {id?:string;cwd?:string;name?:string;preview?:string;updatedAt?:number;parentThreadId?:string}
         if(!t.id||!uuid.test(t.id)||!t.cwd||t.parentThreadId||await realpath(t.cwd).catch(()=>null)!==workspace)return
         if(found.some(s=>s.nativeSessionId===t.id))return
-        found.push({provider:'codex',nativeSessionId:t.id,providerStoreFingerprint:fingerprint,workspace,title:t.preview?.slice(0,200)||t.id,modifiedAt:(t.updatedAt??0)*1000})
+        found.push({provider:'codex',nativeSessionId:t.id,providerStoreFingerprint:fingerprint,workspace,title:t.name?.trim()||t.preview?.slice(0,200)||t.id,modifiedAt:(t.updatedAt??0)*1000})
     }
     try {
         await initializeSharedClient(client)
@@ -48,15 +49,18 @@ async function codexSaved(workspace:string,exactId?:string,limit=51):Promise<Nat
 }
 
 export async function listNativeSavedSessions(provider: 'claude' | 'codex', directory: string,
-    offset = 0): Promise<{ sessions: NativeSavedSession[]; nextOffset: number | null }> {
+    offset = 0, nativeSessionId?:string): Promise<{ sessions: NativeSavedSession[]; nextOffset: number | null }> {
     const workspace = await realpath(directory)
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > 10_000) throw new Error('Invalid session page')
     const fingerprint = await nativeStoreFingerprint(provider)
-    const results: NativeSavedSession[] = provider === 'codex' ? (await codexSaved(workspace,undefined,offset+51)).slice(offset,offset+51)
+    const results: NativeSavedSession[] = nativeSessionId ? provider==='codex' ? await codexSaved(workspace,nativeSessionId)
+        : await getSessionInfo(nativeSessionId,{dir:workspace}).then(s=>s&&s.cwd===workspace?[{nativeSessionId:s.sessionId,providerStoreFingerprint:fingerprint,provider,workspace,title:s.customTitle||s.summary||s.sessionId,modifiedAt:s.lastModified}]:[])
+        : provider === 'codex' ? (await codexSaved(workspace,undefined,offset+51)).slice(offset,offset+51)
         : (await listSessions({ dir: workspace, limit: 51, offset })).filter(s => uuid.test(s.sessionId) && s.cwd === workspace)
             .map(s => ({ nativeSessionId: s.sessionId, providerStoreFingerprint: fingerprint, provider,
                 workspace, title: s.customTitle || s.summary || s.sessionId, modifiedAt: s.lastModified }))
-    return { sessions: results.slice(0,50), nextOffset: results.length > 50 ? offset+50 : null }
+    const sessions=results.slice(0,50),usage=await inspectNativeSessionUsage(provider,sessions.map(s=>s.nativeSessionId))
+    return { sessions: sessions.map(session=>({...session,usage:usage.get(session.nativeSessionId)??'unknown'})), nextOffset: !nativeSessionId&&results.length > 50 ? offset+50 : null }
 }
 
 export async function verifyNativeResume(provider: 'claude' | 'codex', directory: string,
@@ -64,6 +68,8 @@ export async function verifyNativeResume(provider: 'claude' | 'codex', directory
     if (!uuid.test(selected.nativeSessionId) || await nativeStoreFingerprint(provider) !== selected.providerStoreFingerprint)
         throw new Error('Selected native session store identity changed')
     const workspace = await realpath(directory)
+    const usage=(await inspectNativeSessionUsage(provider,[selected.nativeSessionId])).get(selected.nativeSessionId)
+    if(usage!=='not_detected')throw new Error(usage==='in_use'?'This conversation is still in use; close its original client first':'Could not verify whether this conversation is in use; retry the process check')
     if (provider === 'codex') {
         if (!(await codexSaved(workspace, selected.nativeSessionId)).some(s => s.nativeSessionId === selected.nativeSessionId))
             throw new Error('Exact saved Codex session is unavailable in this workspace')

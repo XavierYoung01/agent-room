@@ -35,6 +35,14 @@ export function roomNoticeState(meta: unknown, invokedAt?: number | null): 'wait
     return value.nativeRoomNoticeUncertain ? 'unknown' : 'waiting';
 }
 
+/** Sanitized evidence projected by the owner-scoped Room history API. */
+export function roomMessageRead(meta: unknown): { readAt: number; source: 'native-input' | 'mcp-result' } | undefined {
+    const value = (meta as { nativeRoomRead?: { readAt?: unknown; source?: unknown } } | null)?.nativeRoomRead
+    if (!value || typeof value.readAt !== 'number' || !Number.isFinite(value.readAt) || value.readAt <= 0 ||
+        (value.source !== 'native-input' && value.source !== 'mcp-result')) return undefined
+    return { readAt: value.readAt, source: value.source }
+}
+
 function isOptimisticMessage(msg: DecryptedMessage): boolean {
     return Boolean(msg.localId && msg.id === msg.localId)
 }

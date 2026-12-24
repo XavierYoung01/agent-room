@@ -73,7 +73,8 @@ export class SharedCodexProjection {
         const p = record(params);
         if(!this.parentThreadId && this.session.nativeRoomEnrollment) {
             const context=codexContext(this.threadId,method,params);
-            if(context)this.session.updateMetadata(m=>({...m,nativeRoomContext:context}));
+            const contextModel=this.turnModels.get(string(p.turnId)??'')??modelAtReceipt;
+            if(context)this.session.updateMetadata(m=>({...m,nativeRoomContext:{...context,...(contextModel?{model:contextModel}:{})}}));
             if(p.threadId===this.threadId && (method==='thread/compacted'||(method==='item/completed'&&record(p.item).type==='contextCompaction')))
                 this.session.updateMetadata(m=>({...m,nativeRoomContext:null}));
         }

@@ -1,5 +1,5 @@
 /** Only native per-context measurements. Cumulative billing totals are not context occupancy. */
-export type NativeContext={nativeSessionId:string;usedTokens:number;windowTokens:number;observedAt:number;source:'codex-app-server'|'claude-sdk';measurementId:string}
+export type NativeContext={nativeSessionId:string;usedTokens:number;windowTokens:number;observedAt:number;source:'codex-app-server'|'claude-sdk';measurementId:string;model?:string}
 const record=(x:unknown):Record<string,unknown>=>x&&typeof x==='object'?x as Record<string,unknown>:{}
 const finite=(x:unknown):x is number=>typeof x==='number'&&Number.isFinite(x)&&x>=0
 export function codexContext(threadId:string,method:string,raw:unknown):NativeContext|null {

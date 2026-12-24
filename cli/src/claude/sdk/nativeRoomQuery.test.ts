@@ -4,6 +4,7 @@ import { AbortError, type SDKMessage } from './types'
 
 const control = vi.hoisted(() => ({ query: vi.fn() }))
 vi.mock('@anthropic-ai/claude-agent-sdk', () => ({ query: control.query }))
+import { NATIVE_ROOM_PROTOCOL_VERSION } from '@/rooms/nativeInstructions'
 import { nativeRoomQuery } from './nativeRoomQuery'
 
 describe('native Claude context control', () => {
@@ -51,7 +52,7 @@ it.each([undefined,'same-native-session'])('injects Room rules in the system ins
     const incoming=new PushableAsyncIterable<SDKMessage>()
     control.query.mockReturnValue(Object.assign(incoming,{getContextUsage:vi.fn().mockRejectedValue(Error('unsupported')),close:()=>incoming.end()}))
     const stream=nativeRoomQuery({prompt:new PushableAsyncIterable<SDKMessage>(),options:{cwd:'/tmp',resume,appendSystemPrompt:'User instruction'}},'same-native-session',Promise.resolve('same-native-session'))
-    try{await stream.next();const options=control.query.mock.calls.at(-1)![0].options;expect(options.systemPrompt.append).toContain('User instruction');expect(options.systemPrompt.append).toContain('<agent_room_protocol version="2">');expect(options.systemPrompt.snapshot).toBe(false);expect(options.resume).toBe(resume)}finally{await stream.return?.()}
+    try{await stream.next();const options=control.query.mock.calls.at(-1)![0].options;expect(options.systemPrompt.append).toContain('User instruction');expect(options.systemPrompt.append).toContain(`<agent_room_protocol version="${NATIVE_ROOM_PROTOCOL_VERSION}">`);expect(options.systemPrompt.snapshot).toBe(false);expect(options.resume).toBe(resume)}finally{await stream.return?.()}
 })
 
 it.each(['default','auto','bypassPermissions'] as const)('enables SDK Bypass capability without replacing selected mode (%s)',async permissionMode=>{

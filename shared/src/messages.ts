@@ -375,3 +375,14 @@ export function stripNotifySummaryFooter(text: string): string {
 }
 
 export type { RoleWrappedRecord }
+
+/** Administrative input belongs at its historical position, never in the
+ * out-of-page pending conversation overlay. No invocation proof is implied. */
+export function isCompactionCommandContent(content: unknown): boolean {
+    const record = unwrapRoleWrappedRecordEnvelope(content)
+    return record?.role === 'user'
+        && isObject(record.content)
+        && record.content.type === 'text'
+        && typeof record.content.text === 'string'
+        && record.content.text.trim() === '/compact'
+}

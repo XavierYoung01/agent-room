@@ -22,7 +22,8 @@ import type { InlineMediaSource } from "@/modules/common/inlineMediaSource";
 import { DISPLAY_IMAGE_PROMPT_CURSOR, DISPLAY_MEDIA_PROMPT_CURSOR, DISPLAY_VIDEO_PROMPT_CURSOR } from "@/modules/common/displayImagePrompt";
 import { resolveSkill } from "@/modules/common/skills";
 import { applySessionDisplayRename, normalizeSessionDisplayTitle } from "@/agent/sessionDisplayRename";
-import { NATIVE_ROOM_MCP_TOOL_NAMES, registerRoomMcpTools } from '@/rooms/roomMcp'
+import { NATIVE_ROOM_MCP_TOOL_NAMES } from '@/rooms/roomMcp'
+import { registerLiveRoomMcpTools } from '@/rooms/liveRoomMcp'
 import { join } from 'node:path'
 import { configuration } from '@/configuration'
 
@@ -59,12 +60,12 @@ export function toClaudeAllowedHapiMcpTools(toolNames: string[]): string[] {
         .map((toolName) => `mcp__hapi__${toolName}`);
 }
 
-function createHapiMcpServer(
+async function createHapiMcpServer(
     client: ApiSessionClient,
     emitTitleSummary: boolean,
     enableChangeTitle: boolean,
     skillLookup: StartHappyServerOptions['skillLookup']
-): McpServer {
+): Promise<McpServer> {
     const handler = async (title: string) => {
         logger.debug('[hapiMCP] Changing title to:', title);
         try {
@@ -87,10 +88,11 @@ function createHapiMcpServer(
         version: "1.0.0",
     });
 
-    if (client.nativeRoomEnrollment) registerRoomMcpTools(mcp, configuration.apiUrl,
-        () => client.nativeRoomEnrollment?.currentCredential() ?? null, true, fetch,
-        (text, proof) => client.roomMessageReads.cacheMcpResponse(text, proof),
-        join(configuration.happyHomeDir,'room-operations',`${client.sessionId}.json`))
+    if (client.nativeRoomEnrollment) await registerLiveRoomMcpTools(mcp, configuration.apiUrl,
+        () => client.nativeRoomEnrollment?.currentCredential() ?? null, {
+            onReadResponse:(text,proof)=>client.roomMessageReads.cacheMcpResponse(text,proof),
+            journalPath:join(configuration.happyHomeDir,'room-operations',`${client.sessionId}.json`)
+        })
 
     const changeTitleInputSchema: z.ZodTypeAny = z.object({
         title: z.string().describe('The new title for the chat session'),
@@ -346,8 +348,8 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
     const transports = new Map<string, StreamableHTTPServerTransport>();
     const mcps = new Map<string, McpServer>();
 
-    const createMcpTransport = () => {
-        const mcp = createHapiMcpServer(client, emitTitleSummary, enableChangeTitle, options.skillLookup);
+    const createMcpTransport = async () => {
+        const mcp = await createHapiMcpServer(client, emitTitleSummary, enableChangeTitle, options.skillLookup);
         const transport = new StreamableHTTPServerTransport({
             sessionIdGenerator: () => randomUUID(),
             onsessioninitialized: (sessionId) => {
@@ -370,7 +372,7 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
             const sessionId = readMcpSessionId(req);
             const transport = sessionId
                 ? transports.get(sessionId)
-                : createMcpTransport();
+                : await createMcpTransport();
 
             if (!transport) {
                 if (!res.headersSent) {

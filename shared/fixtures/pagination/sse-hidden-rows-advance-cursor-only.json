@@ -1,5 +1,5 @@
 {
-    "description": "SSE rows the chat pipeline hides (e.g. meta system output) are not retained in the window, but the newest cursor still advances past their position so a later tail sync does not refetch them.",
+    "description": "SSE can add visible messages and omit hidden rows, but neither certifies REST coverage; the next tail sync must start at the last verified snapshot cursor.",
     "expectedState": {
         "epoch": 0,
         "hasMore": false,
@@ -24,8 +24,8 @@
             }
         ],
         "newestCursor": {
-            "at": 3000,
-            "seq": 3
+            "at": 1000,
+            "seq": 1
         },
         "olderCursor": {
             "at": 1000,

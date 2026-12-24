@@ -138,3 +138,32 @@ it('persists an uncertain native stop and never repeats its effect after reopeni
         expect(stops).toBe(1)
     } finally {reopened.close()}
 })
+
+it('persists an initial Codex exit arriving after the timeout response; never replays the attempt', async () => {
+    const f = fixture()
+    let onExit: ((pid:number)=>void) | undefined
+    try {
+        expect((await dispatchNativeRoomTask(f.ledger,f.request,async()=>true,async options=>{
+            onExit = options.onInitialProcessExit
+            return {type:'error',errorMessage:'webhook timeout'}
+        })).state).toBe('unknown_attempt')
+        expect(await f.ledger.inspectInitialFailure(f.request,async()=>true)).toBeNull()
+        expect(onExit).toBeDefined();onExit!(777)
+        expect(await f.ledger.inspectInitialFailure(f.request,async()=>false)).toBeNull()
+        expect(await f.ledger.inspectInitialFailure(f.request,async()=>true)).toMatchObject({pid:777,reason:'verified_exit'})
+        expect((await dispatchNativeRoomTask(f.ledger,f.request,async()=>true,async()=>{throw Error('must not replay')})).state).toBe('unknown_attempt')
+    } finally { f.ledger.close() }
+})
+it('does not downgrade an attested launch when its process eventually exits', async () => {
+    const f = fixture()
+    let onExit: ((pid:number)=>void) | undefined
+    try {
+        await dispatchNativeRoomTask(f.ledger,f.request,async()=>true,async options=>{
+            onExit = options.onInitialProcessExit
+            return {type:'success',sessionId:'attested',nativeSessionId,providerStoreFingerprint}
+        })
+        expect(()=>onExit!(777)).not.toThrow()
+        expect(f.ledger.get(f.request.roomId,f.request.commandId)?.state).toBe('bound')
+        expect(await f.ledger.inspectInitialFailure(f.request,async()=>true)).toBeNull()
+    } finally { f.ledger.close() }
+})

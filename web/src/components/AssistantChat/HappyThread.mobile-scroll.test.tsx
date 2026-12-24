@@ -1,6 +1,6 @@
-import { act, cleanup, fireEvent, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import type { PropsWithChildren } from 'react'
+import type { ComponentProps, PropsWithChildren } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '@/lib/i18n-context'
 
@@ -46,7 +46,7 @@ class TestResizeObserver {
     disconnect() {}
 }
 
-function renderThread(onViewModeChange = vi.fn(), unseenCount = 0) {
+function renderThread(onViewModeChange = vi.fn(), unseenCount = 0, overrides: Partial<ComponentProps<typeof HappyThread>> = {}) {
     const queryClient = new QueryClient({
         defaultOptions: { queries: { retry: false } }
     })
@@ -76,6 +76,7 @@ function renderThread(onViewModeChange = vi.fn(), unseenCount = 0) {
                     outlineOpen={false}
                     outlineItems={[]}
                     onOutlineOpenChange={vi.fn()}
+                    {...overrides}
                 />
             </I18nProvider>
         </QueryClientProvider>
@@ -96,7 +97,10 @@ function renderThread(onViewModeChange = vi.fn(), unseenCount = 0) {
         ...result,
         viewport,
         onViewModeChange,
-        rerenderThread: (forceScrollToken: number) => result.rerender(renderHappyThread(forceScrollToken))
+        rerenderThread: (forceScrollToken: number, next: Partial<ComponentProps<typeof HappyThread>> = {}) => {
+            Object.assign(overrides, next)
+            result.rerender(renderHappyThread(forceScrollToken))
+        }
     }
 }
 
@@ -352,5 +356,55 @@ describe('explicit tail scrolling', () => {
         viewport.scrollTop = 870
         fireEvent.scroll(viewport)
         expect(onViewModeChange).not.toHaveBeenCalledWith('history')
+    })
+})
+
+describe('history loading feedback lifecycle', () => {
+    it('loads another page from a new wheel event at the unchanged top after the previous page settles', async () => {
+        let complete!: () => void
+        const load=vi.fn().mockImplementation((beforeApply:(version:number)=>boolean)=>new Promise(resolve=>{
+            complete=()=>{beforeApply(load.mock.calls.length);resolve({kind:'applied',historyVersion:load.mock.calls.length,hasMore:true,addedRenderableCount:1})}
+        }))
+        const view=renderThread(vi.fn(),0,{hasLoadedMessages:true,hasMoreMessages:true,onLoadMore:load})
+        const sentinel=view.container.querySelector('.chat-scroll-content > [aria-hidden="true"]')!
+        vi.spyOn(sentinel,'getBoundingClientRect').mockImplementation(()=>({top:-view.viewport.scrollTop,bottom:1-view.viewport.scrollTop} as DOMRect))
+        view.viewport.scrollTop=0
+        await act(async()=>{fireEvent.wheel(view.viewport,{deltaY:-100});await Promise.resolve()})
+        for(let i=0;i<3;i++)act(()=>{vi.advanceTimersByTime(50);fireEvent.wheel(view.viewport,{deltaY:-100})})
+        expect(load).toHaveBeenCalledTimes(1)
+        await act(async()=>complete())
+        view.rerenderThread(0,{historyVersion:1,messagesVersion:2})
+        expect(view.viewport.scrollTop).toBe(0)
+        await act(async()=>{vi.advanceTimersByTime(50);fireEvent.wheel(view.viewport,{deltaY:-100});await Promise.resolve()})
+        expect(load).toHaveBeenCalledTimes(2)
+        await act(async()=>complete())
+        view.rerenderThread(0,{historyVersion:2,messagesVersion:3})
+    })
+    it('stays visible through retry backoff and the render/scroll restore boundary', async () => {
+        let finish!: (value: any) => void
+        let apply!: (version: number) => boolean
+        const load = vi.fn().mockRejectedValueOnce(new Error('fixture temporary failure'))
+            .mockImplementationOnce((beforeApply) => {
+                apply = beforeApply
+                return new Promise(resolve => { finish = resolve })
+            })
+        vi.spyOn(console, 'error').mockImplementation(() => {})
+        const view = renderThread(vi.fn(), 0, { hasLoadedMessages: true, hasMoreMessages: true, onLoadMore: load })
+        const sentinel = view.container.querySelector('.chat-scroll-content > [aria-hidden="true"]')!
+        vi.spyOn(sentinel, 'getBoundingClientRect').mockImplementation(() => ({ top: -view.viewport.scrollTop, bottom: 1 - view.viewport.scrollTop } as DOMRect))
+        view.viewport.scrollTop = 0
+        await act(async () => { fireEvent.wheel(view.viewport, { deltaY: -100 }); await Promise.resolve() })
+        expect(load).toHaveBeenCalledTimes(1)
+        expect(screen.getByRole('status')).toHaveTextContent(/earlier|更早/)
+        await act(async () => { vi.advanceTimersByTime(2000); await Promise.resolve() })
+        expect(load).toHaveBeenCalledTimes(2)
+        expect(screen.getByRole('status')).toBeInTheDocument()
+        await act(async () => { apply(1); finish({ kind: 'applied', historyVersion: 1, hasMore: true, addedRenderableCount: 1 }) })
+        act(() => vi.advanceTimersByTime(1000))
+        expect(screen.getByRole('status')).toBeInTheDocument()
+        view.rerenderThread(0, { historyVersion: 1, messagesVersion: 2 })
+        act(() => vi.advanceTimersByTime(500))
+        expect(screen.queryByRole('status')).toBeNull()
+        vi.mocked(console.error).mockRestore()
     })
 })

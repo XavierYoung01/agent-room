@@ -34,3 +34,11 @@ it('requires a real Claude SessionStart, same child PID and store', () => {
     expect(nativeCodexBindingFromRunnerWebhook('claude', { ...claude, claudeNativeIdentitySource: undefined }, 42)).toBeUndefined()
     expect(nativeCodexBindingFromRunnerWebhook('claude', { ...claude, claudeStoreFingerprint: undefined }, 42)).toBeUndefined()
 })
+
+it('requires Pi get_state identity, store and the exact Runner child before issuing a receipt',()=>{
+    const pi={...metadata,piSessionId:nativeId,piStoreFingerprint:providerStoreFingerprint,piNativeIdentitySource:'rpc-get-state' as const}
+    expect(nativeCodexBindingFromRunnerWebhook('pi',pi,42)).toEqual({nativeSessionId:nativeId,providerStoreFingerprint})
+    expect(nativeCodexBindingFromRunnerWebhook('pi',pi,43)).toBeUndefined()
+    expect(nativeCodexBindingFromRunnerWebhook('pi',{...pi,piNativeIdentitySource:undefined},42)).toBeUndefined()
+    expect(nativeCodexBindingFromRunnerWebhook('pi',{...pi,piStoreFingerprint:undefined},42)).toBeUndefined()
+})

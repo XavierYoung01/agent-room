@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 
-type Identity = { token: string; nativeSessionKey: string; provider: 'claude' | 'codex' }
+type Identity = { token: string; nativeSessionKey: string; provider: 'claude' | 'codex' | 'pi' }
 type Evidence = { nativeSessionKey: string; proof?: string; responseHash?: string; deliveryIds?: string[] }
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const record = (value: unknown): Record<string, any> | null => value && typeof value === 'object' ? value as Record<string, any> : null
@@ -54,6 +54,16 @@ export class RoomMessageReadTracker {
             if (identity && response.token === identity.token && response.expires >= Date.now())
                 this.report({ proof: response.proof, responseHash })
         }
+    }
+    observePi(value: unknown): void {
+        const m = record(value), identity = this.identity()
+        if (!identity || identity.provider !== 'pi' || !m) return
+        if (m.role === 'user') {
+            const text = strings(m.content).join('').trim()
+            const index = this.prompts.findIndex(p => p.text === text && p.token === identity.token && p.expires >= Date.now())
+            if (index >= 0) { const [p] = this.prompts.splice(index, 1); this.report({ deliveryIds: p.ids }) }
+        }
+        if (m.role === 'toolResult' && /^(?:mcp__hapi__)?room_(read|message)$/.test(m.toolName ?? '') && !m.isError) this.result(m.content)
     }
     observeClaude(value: unknown): void {
         const m = record(value), identity = this.identity()

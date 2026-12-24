@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { ApiError, type ApiClient, type TranscriptionCredentialStatus, type TranscriptionCredentialsUpdate } from '@/api/client'
 import { useTranslation } from '@/lib/use-translation'
+import { useRoomText } from '@/lib/room-ui'
 import { ChoiceSelect } from '@/components/ui/choice-select'
 import { Button } from '@/components/ui/button'
 import { DICTATION_PROVIDER_PRESETS, dictationOnboardProviders, type DictationProviderPreset } from './transcriptionProviders'
@@ -26,7 +27,7 @@ function providerLabel(provider: CloudProvider, t: (key: string) => string): str
         case 'deepgram':
             return 'Deepgram'
         case 'openai-compatible':
-            return t('settings.voice.credentials.openaiCompatible')
+            return 'OpenAI-compatible'
         case 'voice-studio':
             return t('settings.voice.credentials.voiceStudio')
         case 'gemini-live':
@@ -79,9 +80,13 @@ function errorMessage(err: unknown, fallback: string): string {
 export function TranscriptionProviderOnboard(props: {
     api: ApiClient
     mode: 'dictation' | 'assistant'
+    initialProvider?: string | null
     onConfigured: (provider?: DictationProvider) => void
 }) {
     const { t } = useTranslation()
+    const rt = useRoomText()
+    const [loading, setLoading] = useState(true)
+    const [loadFailed, setLoadFailed] = useState(false)
     const [status, setStatus] = useState<TranscriptionCredentialStatus | null>(null)
     const [provider, setProvider] = useState<CloudProvider>(props.mode === 'assistant' ? ASSISTANT_PROVIDERS[0]! : DICTATION_PROVIDER_PRESETS[0]!)
     const [apiKey, setApiKey] = useState('')
@@ -96,11 +101,11 @@ export function TranscriptionProviderOnboard(props: {
         : dictationOnboardProviders(status?.deepgram.configured ?? false)
 
     useEffect(() => {
-        setProvider(props.mode === 'assistant' ? ASSISTANT_PROVIDERS[0]! : DICTATION_PROVIDER_PRESETS[0]!)
+        setProvider(props.mode === 'assistant' ? ASSISTANT_PROVIDERS[0]! : dictationOnboardProviders(true).find(item => item === props.initialProvider) ?? DICTATION_PROVIDER_PRESETS[0]!)
         setApiKey('')
         setError(null)
         setMessage(null)
-    }, [props.mode])
+    }, [props.mode, props.initialProvider])
 
     // If the selected provider left the list (e.g. its credentials were cleared),
     // fall back to the mode-appropriate first option.
@@ -111,12 +116,14 @@ export function TranscriptionProviderOnboard(props: {
     }, [providers, provider, props.mode])
 
     const reload = useCallback(async () => {
+        setLoading(true)
+        setLoadFailed(false)
         try {
             const next = await props.api.fetchTranscriptionCredentials()
             setStatus(next)
         } catch {
-            setStatus(null)
-        }
+            setLoadFailed(true)
+        } finally { setLoading(false) }
     }, [props.api])
 
     useEffect(() => {
@@ -132,6 +139,8 @@ export function TranscriptionProviderOnboard(props: {
     }, [provider, status])
 
     const selected = statusForProvider(status, provider)
+    const keyStatus = provider === 'openai-compatible' ? status?.openaiCompatible.apiKey
+        : provider === 'voice-studio' ? status?.voiceStudio.apiKey : selected
     const compatible = status?.openaiCompatible
     const baseUrlEditable = provider === 'voice-studio'
         ? status?.voiceStudio.baseUrlEditable !== false
@@ -195,22 +204,19 @@ export function TranscriptionProviderOnboard(props: {
         }
     }
 
-    const clear = async () => {
-        if (!selected?.editable) return
-        setBusy(true)
-        setError(null)
-        setMessage(null)
+    const deleteKey = async () => {
+        if (!keyStatus?.editable || !keyStatus.configured) return
+        setBusy(true); setError(null); setMessage(null)
         try {
-            const next = await props.api.updateTranscriptionCredentials(buildUpdate(true))
-            setStatus(next)
+            const update: TranscriptionCredentialsUpdate = provider === 'openai-compatible'
+                ? { openaiCompatible: { apiKey: null } }
+                : provider === 'voice-studio' ? { voiceStudio: { apiKey: null } } : buildUpdate(true)
+            setStatus(await props.api.updateTranscriptionCredentials(update))
             setApiKey('')
-            setMessage(t('settings.voice.credentials.cleared'))
+            setMessage(rt('Key deleted'))
             props.onConfigured()
-        } catch (err) {
-            setError(errorMessage(err, t('settings.voice.credentials.saveFailed')))
-        } finally {
-            setBusy(false)
-        }
+        } catch (err) { setError(errorMessage(err, t('settings.voice.credentials.saveFailed'))) }
+        finally { setBusy(false) }
     }
 
     return (
@@ -227,17 +233,6 @@ export function TranscriptionProviderOnboard(props: {
                     options={providers.map(option=>({value:option,label:providerLabel(option,t)}))}/>
 
             </label>
-
-            {selected?.configured ? (
-                <p className="text-xs text-[var(--app-hint)]">
-                    {t('settings.voice.credentials.configuredAs', {
-                        source: selected.source === 'env'
-                            ? t('settings.voice.credentials.source.env')
-                            : t('settings.voice.credentials.source.settings'),
-                        hint: selected.hint ?? '••••',
-                    })}
-                </p>
-            ) : null}
 
             {provider === 'openai-compatible' || provider === 'voice-studio' ? (
                 <>
@@ -267,18 +262,22 @@ export function TranscriptionProviderOnboard(props: {
             ) : null}
 
             <label className="block space-y-1">
-                <span className="text-sm font-medium text-[var(--app-fg)]">{t('settings.voice.credentials.apiKey')}</span>
+                <span className="flex flex-wrap items-center justify-between gap-2 text-sm font-medium text-[var(--app-fg)]"><span>{t('settings.voice.credentials.apiKey')}</span><span role="status" className="text-xs font-normal text-[var(--app-hint)]">{loading ? rt('Loading…') : loadFailed ? rt('Key status unavailable') : keyStatus?.configured ? rt('Key saved') : rt('No key saved')}</span></span>
                 <input
                     type="password"
                     autoComplete="off"
                     spellCheck={false}
                     value={apiKey}
                     onChange={(event) => setApiKey(event.target.value)}
-                    placeholder={selected?.configured ? t('settings.voice.credentials.apiKeyReplace') : t('settings.voice.credentials.apiKeyPlaceholder')}
-                    disabled={busy || !apiKeyEditable}
+                    placeholder={keyStatus?.configured ? t('settings.voice.credentials.apiKeyReplace') : t('settings.voice.credentials.apiKeyPlaceholder')}
+                    disabled={busy || loading || loadFailed || !apiKeyEditable}
                     className="w-full rounded-lg border border-[var(--app-border)] bg-[var(--app-bg)] px-2 py-1.5 text-sm text-[var(--app-fg)]"
                 />
             </label>
+
+            {keyStatus?.configured && keyStatus.editable ? <div className="flex justify-end"><Button type="button" size="sm" variant="outline" disabled={busy || loading || loadFailed} onClick={() => void deleteKey()}>{rt('Delete key')}</Button></div> : null}
+
+            {loadFailed ? <button type="button" className="ui-button" onClick={() => void reload()}>{rt('Retry')}</button> : null}
 
             {selected?.editable === false ? (
                 <p className="text-xs text-[var(--app-hint)]">{t('settings.voice.credentials.envLocked')}</p>
@@ -288,28 +287,10 @@ export function TranscriptionProviderOnboard(props: {
             {message ? <p className="text-xs text-[var(--app-hint)]">{message}</p> : null}
 
             <div className="flex flex-wrap items-center justify-end gap-2">
-                <Button type="button" size="sm" disabled={busy || selected?.editable === false} onClick={() => void save()}>
-                    {t('settings.voice.credentials.save')}
+                <Button type="button" size="sm" disabled={busy || loading || loadFailed || selected?.editable === false} onClick={() => void save()}>
+                    {rt('Save')}
                 </Button>
-                {(() => {
-                    const canClearCompatible = provider === 'openai-compatible' && Boolean(
-                        (baseUrlEditable && compatible?.baseUrl)
-                        || (modelEditable && compatible?.model)
-                        || (apiKeyEditable && compatible?.apiKey.configured)
-                    )
-                    const canClearVoiceStudio = provider === 'voice-studio' && Boolean(
-                        (baseUrlEditable && status?.voiceStudio.baseUrl)
-                        || (apiKeyEditable && status?.voiceStudio.apiKey.configured)
-                    )
-                    const canClear = canClearCompatible || canClearVoiceStudio || Boolean(
-                        provider !== 'openai-compatible' && provider !== 'voice-studio' && selected?.configured && selected.editable
-                    )
-                    return canClear ? (
-                        <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void clear()}>
-                            {t('settings.voice.credentials.clear')}
-                        </Button>
-                    ) : null
-                })()}
+
             </div>
         </div>
     )

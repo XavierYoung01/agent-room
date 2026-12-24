@@ -1,3 +1,11 @@
+import { notifyRunnerSessionStarted } from '@/runner/controlClient';
+import { confirmPiRoomStartup } from './roomStartup';
+import { loadPiRoomProfile, findPiRoomSession, writePrivateJson } from './roomProfile';
+import { RoomNativeTaskProcessBindingSchema } from '@hapi/protocol/roomAgentPolicy';
+import { NATIVE_ROOM_INSTRUCTIONS } from '@/rooms/nativeInstructions';
+import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { logger } from '@/ui/logger';
 import { convertAgentMessage } from '@/agent/messageConverter';
@@ -196,6 +204,13 @@ export async function runPi(opts: {
     workingDirectory?: string;
 } = {}): Promise<void> {
     const workingDirectory = opts.workingDirectory ?? getInvokedCwd();
+    const binding = process.env.HAPI_NATIVE_ROOM_BINDING
+        ? RoomNativeTaskProcessBindingSchema.parse(JSON.parse(process.env.HAPI_NATIVE_ROOM_BINDING)) : null;
+    if (binding && binding.provider !== 'pi') throw new Error('Pi Room provider identity changed');
+    const roomProfile = binding ? await loadPiRoomProfile(binding) : null;
+    const resumePath = roomProfile && binding && opts.resumeSessionId
+        ? await findPiRoomSession(binding, opts.resumeSessionId, workingDirectory) : opts.resumeSessionId;
+
     const startedBy = opts.startedBy ?? 'terminal';
     // Pi only runs as `pi --mode rpc` with piped stdio — there is no local
     // terminal/TUI input path (unlike Claude/Codex). Defaulting a terminal
@@ -211,11 +226,13 @@ export async function runPi(opts: {
         ? await bootstrapExistingSession({
             sessionId: opts.existingSessionId,
             flavor: 'pi',
+            reportStarted: binding ? false : undefined,
             startedBy,
             workingDirectory,
         })
         : await bootstrapSession({
             flavor: 'pi',
+            reportStarted: binding ? false : undefined,
             startedBy,
             workingDirectory,
             // Do not seed the hub session model from opts.model: it is unconfirmed
@@ -240,16 +257,32 @@ export async function runPi(opts: {
         expectedNativeSessionId: opts.resumeSessionId,
     });
 
-    const titleExtensionPath = await materializePiTitleExtension();
-    const transportArgs = ['--mode', 'rpc', '--extension', titleExtensionPath];
-    if (opts.resumeSessionId) {
-        transportArgs.push('--session', opts.resumeSessionId);
+    let roomBridge: Awaited<ReturnType<typeof buildHapiMcpBridge>> | null = null;
+    let transportArgs: string[];
+    if (roomProfile) {
+        roomBridge = await buildHapiMcpBridge(apiSession, { enableChangeTitle: false });
+        const bridge = roomBridge.mcpServers.hapi;
+        await writePrivateJson(join(roomProfile.dir, 'mcp.json'), {mcpServers:{hapi:{
+            command:bridge.command,args:bridge.args,exposure:'direct'
+        }}});
+        const rules = join(roomProfile.dir, 'room-instructions.md');
+        await writeFile(rules, NATIVE_ROOM_INSTRUCTIONS, {mode:0o600});
+        // Pi reapplies this system prompt every run, including after native compaction.
+        transportArgs = ['--mode','rpc','--approve','--session-dir',join(roomProfile.dir,'sessions'),
+            '--provider','agent-room','--model',roomProfile.connection.model,'--thinking','off',
+            '--append-system-prompt',rules];
+        piSession.updateMetadata(meta => ({...meta,piStoreFingerprint:roomProfile.fingerprint}));
+    } else {
+        const titleExtensionPath = await materializePiTitleExtension();
+        transportArgs = ['--mode', 'rpc', '--extension', titleExtensionPath];
     }
+    if (resumePath) transportArgs.push('--session', resumePath);
     const transport = new PiTransport({
         command: getAgentLaunchCommand('pi'),
         args: transportArgs,
         cwd: workingDirectory,
-        env: process.env,
+        env: roomProfile ? {...process.env, PI_CODING_AGENT_DIR:roomProfile.dir,
+            AGENT_ROOM_PI_API_KEY:roomProfile.connection.apiKey || 'agent-room-no-key'} : process.env,
     });
     const conversationHistory = new PiConversationHistory(
         piSession,
@@ -263,7 +296,7 @@ export async function runPi(opts: {
     };
     const initializeHistory = (): Promise<void> => {
         historyInitialization ??= initializeHistoryBaseline().then(async (baselineReady) => {
-            if (baselineReady) await conversationHistory.probeCapabilities();
+            if (baselineReady && !binding) await conversationHistory.probeCapabilities();
         });
         return historyInitialization;
     };
@@ -298,6 +331,7 @@ export async function runPi(opts: {
             piSession.stopKeepAlive();
             killedByCleanup = true;
             transport.kill();
+            roomBridge?.server.stop();
         }
     });
 
@@ -587,13 +621,44 @@ export async function runPi(opts: {
             conversationHistory.registerUserEntry(dequeued.localId);
             pendingLocalIds.push(dequeued.localId);
         }
+        if (binding && dequeued.localId) apiSession.roomMessageReads.notePrompt(dequeued.message, [dequeued.localId]);
         transport.send({ id: promptId, type: 'prompt', message: dequeued.message, ...(dequeued.images.length > 0 ? { images: dequeued.images } : {}) });
     };
 
+    if (binding) {
+        apiSession.rpcHandlerManager.registerHandler(RPC_METHODS.RenameNativeSession, async (raw: unknown) => {
+            const request = raw as {nativeSessionId?:string;title?:string};
+            const title = request.title?.trim();
+            const id = apiSession.getMetadata()?.piSessionId;
+            if (!id || id !== request.nativeSessionId || !title || title.length > 512 || /[\r\n\0]/.test(title))
+                throw new Error('Pi session naming identity changed');
+            await sendPiRpcAndWait(piSession, transport, {type:'set_session_name',name:title});
+            const state = await sendPiRpcAndWait(piSession, transport, {type:'get_state'}) as {sessionId?:string;sessionName?:string};
+            if (state.sessionId !== id || state.sessionName !== title) throw new Error('Pi session name was not confirmed');
+            apiSession.updateMetadata(meta=>({...meta,name:title,nativeSessionTitle:title}));
+            return {nativeSessionId:id,title};
+        });
+    }
+
+    let nativeReported = false;
+    const reportRoomNativeReady = async () => {
+        if (!binding || !roomProfile || nativeReported) return;
+        nativeReported = true;
+        const metadata = await confirmPiRoomStartup(apiSession, piSession, roomProfile);
+        piSession.expectedNativeSessionId = metadata.piSessionId;
+        // Name the new session without starting a model turn; Pi persists its journal on first user input.
+        if (!opts.resumeSessionId) await sendPiRpcAndWait(piSession,transport,{type:'set_session_name',name:'Agent'});
+        if (!await apiSession.flushMetadata()) throw new Error('Pi native identity was not acknowledged by Hub');
+        const result = await notifyRunnerSessionStarted(apiSession.sessionId, apiSession.getMetadata()!);
+        if (result?.error) throw new Error('Pi native identity could not be reported to Runner');
+    };
     transportEvents = wireTransportEvents(transport, piSession, pendingLocalIds, {
         onStartupFailure: failNativeStartup,
         conversationHistory,
-        onReady: () => piSession.runWhenReady(pumpPromptQueue),
+        onReady: () => {
+            void reportRoomNativeReady().catch(failNativeStartup);
+            piSession.runWhenReady(pumpPromptQueue);
+        },
         onAgentLifecycleStarted: () => {
             const wasStarted = agentLifecycleStarted;
             agentLifecycleStarted = true;
@@ -659,6 +724,7 @@ export async function runPi(opts: {
     });
 
     apiSession.rpcHandlerManager.registerHandler(RPC_METHODS.ForkConversation, async (payload: unknown) => {
+        if (binding) throw new Error('Room Agent conversation identity is fixed');
         const messageLocalId = payload && typeof payload === 'object'
             && typeof (payload as { messageLocalId?: unknown }).messageLocalId === 'string'
             ? (payload as { messageLocalId: string }).messageLocalId
@@ -718,6 +784,7 @@ export async function runPi(opts: {
     });
 
     apiSession.rpcHandlerManager.registerHandler(RPC_METHODS.RewindConversation, async (payload: unknown) => {
+        if (binding) throw new Error('Room Agent conversation identity is fixed');
         if (!payload || typeof payload !== 'object' || typeof (payload as { messageLocalId?: unknown }).messageLocalId !== 'string') {
             throw new Error('messageLocalId is required');
         }
@@ -1438,7 +1505,7 @@ export async function runPi(opts: {
     // worse. markReady is idempotent, so a real get_state that lands first wins.
     const readyFallback = setTimeout(() => {
         if (piSession.isReady) return;
-        if (piSession.expectedNativeSessionId) {
+        if (binding || piSession.expectedNativeSessionId) {
             failNativeStartup(new Error(`Pi native resume did not become ready within ${PI_READY_FALLBACK_MS}ms`));
         } else {
             logger.debug('[pi] get_state ready signal not seen within grace — establishing history baseline before draining buffered messages');

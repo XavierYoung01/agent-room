@@ -1,3 +1,5 @@
+import { useState } from 'react'
+import { VoiceInputErrorNotice } from '@/components/ChatInput/VoiceInputErrorNotice'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import type { ApiClient } from '@/api/client'
@@ -18,11 +20,16 @@ vi.mock('@/hooks/useDictation', () => ({ useDictation: () => ({
     partialTranscript: '', toggle: mocks.toggle,
 }) }))
 
+function FixtureContent({ props }: { props: Omit<Parameters<typeof RoomDictationInput>[0], 'onErrorChange'> }) {
+    const [error, setError] = useState<string | null>(null)
+    return <I18nProvider><form><VoiceInputErrorNotice error={error} /><textarea aria-label="Private Room draft" /><RoomDictationInput {...props} onErrorChange={setError} /></form></I18nProvider>
+}
+
 function fixture(overrides: Partial<Parameters<typeof RoomDictationInput>[0]> = {}) {
     const onSend = vi.fn()
     const props = { api: {} as ApiClient, roomId: 'private-room', getCurrentText: () => '',
         onTextChange: vi.fn(), canSend: false, sendDisabled: true, isSending: false, onSend, ...overrides }
-    const content = () => <I18nProvider><form><textarea aria-label="Private Room draft" /><RoomDictationInput {...props} /></form></I18nProvider>
+    const content = () => <FixtureContent props={props} />
     const view = render(content())
     return { ...view, onSend, update: (changes: typeof overrides) => {
         Object.assign(props, changes)
@@ -107,6 +114,11 @@ describe('Room reuses native chat voice/send controls', () => {
         view.update({ canSend: true, sendDisabled: false })
         expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled()
         expect(screen.getByRole('alert')).toHaveTextContent('Private transcription failure')
+        expect(screen.getByRole('alert').parentElement).not.toHaveAttribute('data-room-composer-action')
+        fireEvent.click(screen.getByRole('button', { name: 'Dismiss voice error' }))
+        expect(screen.queryByRole('alert')).toBeNull()
+        expect(screen.getByRole('textbox')).toBeEnabled()
+        expect(view.onSend).not.toHaveBeenCalled()
     })
 
     it('keeps the native dictate shortcut scoped to this Room composer, not other dialogs or fields', () => {

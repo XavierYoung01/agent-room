@@ -15,6 +15,8 @@ import { getHapiBlobsDir } from "@/constants/uploadPaths";
 import { getDefaultClaudeCodePath } from "./sdk/utils";
 import { filterCatalogAffectingClaudeArgs } from "./sdk/metadataExtractor";
 
+type NativeInput = { message: string; mode: EnhancedMode; uuid?: string; isolate?: boolean };
+
 export async function claudeRemote(opts: {
 
     // Fixed parameters
@@ -33,7 +35,8 @@ export async function claudeRemote(opts: {
 
     // Dynamic parameters
     roomNoticeContext?: () => Promise<string | undefined>,
-    nextMessage: () => Promise<{ message: string, mode: EnhancedMode, uuid?: string } | null>,
+    continuousInput?: boolean,
+    nextMessage: (request?: { signal: AbortSignal; waitForIdle?: () => Promise<void> }) => Promise<NativeInput | null>,
     onReady: (completionEvent?: string) => void | Promise<void>,
     isAborted: (toolCallId: string) => boolean,
 
@@ -100,24 +103,43 @@ export async function claudeRemote(opts: {
     // the first child prompt arrives. plan/auto must be present at process start.
     const bootstrapMode: EnhancedMode = opts.bootstrapMode ?? { permissionMode: 'default' };
     let mode: EnhancedMode = bootstrapMode;
-    let initial: { message: string; mode: EnhancedMode; uuid?: string } | null = null;
+    let initial: NativeInput | null = null;
     let specialCommand: ReturnType<typeof parseSpecialCommand> = { type: null };
     // Claude reports the /compact outcome on a `system`/`status` message that
     // arrives before the `result` message. Hold it here so the completion event
     // can report what actually happened. Stays null unless a failure is
     // reported, so an unseen or successful status keeps the success path.
     let isCompactCommand = false;
+    let inputIsolated = false;
     let compactFailure: string | null = null;
     let awaitingForkInit = forkSession;
     let awaitingNativeInit = !!nativeBinding;
     const expectedNativeId = startFrom ?? nativeBinding?.launchNonce;
 
     const messages = new PushableAsyncIterable<SDKUserMessage>();
+    const inputController = new AbortController();
+    const abortInput = () => inputController.abort();
+    opts.signal?.addEventListener('abort', abortInput, { once: true });
+    if (opts.signal?.aborted) abortInput();
+    let thinking = false;
+    const idleWaiters = new Set<() => void>();
+    const waitForIdle = (): Promise<void> => {
+        if (inputController.signal.aborted) return Promise.reject(new AbortError('Input stream closed'));
+        if (!thinking) return Promise.resolve();
+        return new Promise((resolve, reject) => {
+            const finish = () => { cleanup(); resolve(); };
+            const abort = () => { cleanup(); reject(new AbortError('Input stream closed')); };
+            const cleanup = () => { idleWaiters.delete(finish); inputController.signal.removeEventListener('abort', abort); };
+            idleWaiters.add(finish);
+            inputController.signal.addEventListener('abort', abort, { once: true });
+        });
+    };
 
-    const applyInitialTurn = async (): Promise<{ message: string; mode: EnhancedMode; uuid?: string } | null> => {
-        let next: { message: string; mode: EnhancedMode; uuid?: string } | null;
+
+    const applyInitialTurn = async (): Promise<NativeInput | null> => {
+        let next: NativeInput | null;
         try {
-            next = await opts.nextMessage();
+            next = await opts.nextMessage({ signal: inputController.signal });
         } catch (e) {
             if (e instanceof AbortError) {
                 logger.debug(`[claudeRemote] Aborted during initial message`);
@@ -134,6 +156,7 @@ export async function claudeRemote(opts: {
         logger.debug(`${debugPrefix} initial message acquired`);
 
         specialCommand = parseSpecialCommand(next.message);
+        inputIsolated = next.isolate === true || specialCommand.type !== null;
         if (specialCommand.type === 'clear') {
             if (opts.onCompletionEvent) {
                 opts.onCompletionEvent('Context was reset');
@@ -198,6 +221,8 @@ export async function claudeRemote(opts: {
     if (!awaitingForkInit && !awaitingNativeInit) {
         const first = await applyInitialTurn();
         if (!first) {
+            inputController.abort();
+            opts.signal?.removeEventListener('abort', abortInput);
             return;
         }
         initial = first;
@@ -218,7 +243,6 @@ export async function claudeRemote(opts: {
     }
 
     // Track thinking state
-    let thinking = false;
     const updateThinking = (newThinking: boolean) => {
         if (thinking !== newThinking) {
             thinking = newThinking;
@@ -255,7 +279,8 @@ export async function claudeRemote(opts: {
         logger.debug(`${debugPrefix} scheduleNextMessage start fetchId=${fetchId}`);
         void (async () => {
             try {
-                const next = await opts.nextMessage();
+                const next = await opts.nextMessage({ signal: inputController.signal, waitForIdle });
+                if (inputEnded || inputController.signal.aborted) return;
                 if (!next) {
                     inputEnded = true;
                     messages.end();
@@ -265,6 +290,7 @@ export async function claudeRemote(opts: {
                     return;
                 }
                 mode = next.mode;
+                updateThinking(true);
                 messages.push({ type: 'user', uuid: next.uuid, message: { role: 'user', content: next.message } });
                 logger.debug(
                     `${debugPrefix} nextMessage resolved fetchId=${fetchId} elapsedMs=${Date.now() - startedAt} ` +
@@ -277,16 +303,24 @@ export async function claudeRemote(opts: {
                     logger.debug(`${debugPrefix} nextMessage aborted fetchId=${fetchId}`);
                     return;
                 }
-                messages.setError(e instanceof Error ? e : new Error(String(e)));
+                if (opts.continuousInput) {
+                    // Throwing from the SDK prompt iterator aborts the provider.
+                    // Hold this input and end only the producer; existing work
+                    // must retain its response stream until native completion.
+                    messages.end();
+                    opts.onCompletionEvent?.('New input needs checking. Current work can continue.');
+                } else messages.setError(e instanceof Error ? e : new Error(String(e)));
                 logger.debug(`${debugPrefix} nextMessage error fetchId=${fetchId}`, e);
             } finally {
                 nextMessageFetchInFlight = false;
                 logger.debug(`${debugPrefix} scheduleNextMessage done fetchId=${fetchId}`);
+                if (opts.continuousInput && !inputEnded && !inputController.signal.aborted) queueMicrotask(scheduleNextMessage);
             }
         })();
     };
 
     updateThinking(!awaitingNativeInit);
+    if (opts.continuousInput && !inputIsolated && !awaitingNativeInit && !awaitingForkInit) scheduleNextMessage();
     try {
         logger.debug(`[claudeRemote] Starting to iterate over response`);
 
@@ -306,8 +340,11 @@ export async function claudeRemote(opts: {
                 if (!first) return;
                 initial = first;
                 updateThinking(true);
+                if (opts.continuousInput && !inputIsolated) scheduleNextMessage();
                 continue;
             }
+            // Provider activity can follow a result for input already streamed.
+            if (opts.continuousInput && message.type === 'assistant') updateThinking(true);
             // Handle messages
             opts.onMessage(message);
 
@@ -358,6 +395,7 @@ export async function claudeRemote(opts: {
                         return;
                     }
                     initial = first;
+                    if (opts.continuousInput && !inputIsolated) scheduleNextMessage();
                 }
             }
 
@@ -398,8 +436,10 @@ export async function claudeRemote(opts: {
                     compactFailure = null;
                 }
 
+                inputIsolated = false;
                 // Flush the result carrier before completion, then announce ready.
                 await opts.onReady(completionEvent);
+                for (const ready of [...idleWaiters]) ready();
                 logger.debug(`${debugPrefix} onReady emitted for result #${resultSeq}`);
 
                 // Pull next user message without blocking response stream processing.
@@ -432,6 +472,10 @@ export async function claudeRemote(opts: {
             throw e;
         }
     } finally {
+        inputEnded = true;
+        inputController.abort();
+        opts.signal?.removeEventListener('abort', abortInput);
+        messages.end();
         logger.debug(
             `${debugPrefix} finally ` +
             `(streamMessages=${streamMessageSeq}, results=${resultSeq}, nextFetches=${nextMessageFetchSeq}, inputEnded=${inputEnded})`

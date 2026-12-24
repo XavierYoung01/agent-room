@@ -37,6 +37,7 @@ export type SessionBootstrapOptions = {
 }
 
 export type SessionBootstrapResult = {
+    nativeRoomContextSetup?: import('@hapi/protocol/roomAgentPolicy').RoomCodexContextSetup | null
     api: ApiClient
     session: ApiSessionClient
     sessionInfo: Session
@@ -355,6 +356,13 @@ export async function bootstrapExistingSession(options: {
     })
 
     const sessionInfo = await api.getSession(options.sessionId)
+    // Capture before generation bootstrap intentionally clears old telemetry.
+    // Do not preserve stale occupancy just to retain a context-window hint.
+    let nativeRoomContextSetup: import('@hapi/protocol/roomAgentPolicy').RoomCodexContextSetup | null | undefined
+    if (options.flavor === 'codex' && process.env.HAPI_NATIVE_ROOM_BINDING) {
+        try { nativeRoomContextSetup = await api.getRoomContextSetup(options.sessionId) }
+        catch { nativeRoomContextSetup = null }
+    }
     const baseMetadata = buildSessionMetadata({
         flavor: options.flavor,
         startedBy,
@@ -384,6 +392,7 @@ export async function bootstrapExistingSession(options: {
     if (options.reportStarted !== false) await reportSessionStarted(sessionInfo.id, metadata)
 
     return {
+        nativeRoomContextSetup,
         api,
         session,
         sessionInfo,

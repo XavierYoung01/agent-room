@@ -13,6 +13,7 @@ const harness = vi.hoisted(() => ({
 
 vi.mock('@modelcontextprotocol/sdk/server/mcp.js', () => ({
     McpServer: class {
+        async close(): Promise<void> {}
         registerTool(name: string, config: Record<string, unknown>, handler: ToolHandler): void {
             harness.tools.set(name, handler)
             harness.configs.set(name, config)
@@ -30,6 +31,10 @@ vi.mock('@modelcontextprotocol/sdk/client/index.js', () => ({
     Client: class {
         async connect(): Promise<void> {}
 
+        setNotificationHandler():void {}
+
+        async listTools() {return {tools:NATIVE_ROOM_MCP_TOOL_NAMES.map(name=>({name,inputSchema:z.toJSONSchema(ROOM_TOOL_SCHEMAS[name])}))}}
+
         async callTool(request: unknown): Promise<unknown> {
             return harness.callTool(request)
         }
@@ -43,7 +48,8 @@ vi.mock('@modelcontextprotocol/sdk/client/streamableHttp.js', () => ({
 }))
 
 import { runHappyMcpStdioBridge } from './happyMcpStdioBridge'
-import { NATIVE_ROOM_MCP_TOOL_NAMES } from '@/rooms/roomMcp'
+import { NATIVE_ROOM_MCP_TOOL_NAMES, ROOM_TOOL_SCHEMAS } from '@/rooms/roomMcp'
+import {z} from 'zod'
 
 describe('runHappyMcpStdioBridge tool forwarding', () => {
     beforeEach(() => {
@@ -111,9 +117,9 @@ describe('runHappyMcpStdioBridge tool forwarding', () => {
             'change_title,room_read,room_members,room_status,room_post,room_create_agent'
         ])
 
-        expect([...harness.tools.keys()]).toEqual([
+        expect(new Set(harness.tools.keys())).toEqual(new Set([
             'change_title', 'room_read', 'room_members', 'room_status', 'room_post', 'room_create_agent'
-        ])
+        ]))
         const args = { commandId: '11111111-1111-4111-8111-111111111111',
             text: 'Ready [仅通知]', recipientIds: [], replyToEventId: null }
         expect(harness.configs.get('room_post')?.inputSchema).toBeDefined()

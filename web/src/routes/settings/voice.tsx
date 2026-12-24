@@ -36,7 +36,7 @@ export default function SettingsVoicePage() {
         if (provider) voice.setProvider(provider)
         voice.refreshProviders()
         voice.refreshBackends()
-        setShowCredentials(false)
+        // Keep the form open so the persisted key status remains visible.
     }
 
     return (
@@ -112,6 +112,7 @@ export default function SettingsVoicePage() {
                         {credentialsOpen ? (
                             <TranscriptionProviderOnboard
                                 api={api}
+                                initialProvider={voice.provider}
                                 mode={voice.voiceMode === 'assistant' ? 'assistant' : 'dictation'}
                                 onConfigured={onCredentialsConfigured}
                             />

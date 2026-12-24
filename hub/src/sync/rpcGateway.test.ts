@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test'
 import type { Server } from 'socket.io'
 import { PERMISSION_REQUEST_NOT_FOUND_MESSAGE } from '@hapi/protocol/rpcMethods'
 import type { RpcRegistry } from '../socket/rpcRegistry'
-import { PermissionRequestNotFoundError, RpcGateway, RpcTargetMissingError } from './rpcGateway'
+import { NativeRoomCredentialMissingError, PermissionRequestNotFoundError, RpcGateway, RpcTargetMissingError } from './rpcGateway'
 
 function createGateway(responseFor?: (method: string) => unknown) {
     const timeouts: number[] = []
@@ -220,5 +220,21 @@ describe('RpcGateway permission RPC error surfacing (tiann/hapi#1735)', () => {
     it('resolves normally when the CLI accepts the answer', async () => {
         const { gateway } = createGateway()
         await expect(gateway.approvePermission('session-1', 'request-1')).resolves.toBeUndefined()
+    })
+})
+
+describe('native enrollment error envelopes',()=>{
+    const request={binding:{namespace:'test',roomId:crypto.randomUUID(),commandId:crypto.randomUUID(),memberId:crypto.randomUUID(),launchNonce:crypto.randomUUID(),provider:'claude' as const,workspace:'/tmp',machineId:'machine',runnerGeneration:'runner'},hapiSessionId:'session',nativeSessionKey:'native',providerStoreFingerprint:'a'.repeat(64),credentialId:crypto.randomUUID()}
+    it('preserves exact missing-vault rejection instead of converting it into a schema error',async()=>{
+        const {gateway}=createGateway(()=>({error:'Native Room credential is not live in this HAPI process'}))
+        await expect(gateway.inspectNativeRoomEnrollment(request)).rejects.toBeInstanceOf(NativeRoomCredentialMissingError)
+    })
+    it('reports native errors and malformed acknowledgements without a user-input ZodError',async()=>{
+        for(const response of [{error:'Native Room provider binding is not exact'},{},null]){
+            const {gateway}=createGateway(()=>response)
+            const error=await gateway.inspectNativeRoomEnrollment(request).catch(e=>e)
+            expect(error).toBeInstanceOf(Error);expect(error.name).not.toBe('ZodError');expect(error).not.toBeInstanceOf(NativeRoomCredentialMissingError)
+            await expect(gateway.enrollNativeRoomTask({...request,token:'room_'+'a'.repeat(43)})).rejects.toThrow('Native Room enrollment')
+        }
     })
 })

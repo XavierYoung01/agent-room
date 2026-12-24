@@ -1,17 +1,7 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { render, screen } from '@testing-library/react'
 
-vi.mock('@/components/LazyRainbowText', () => ({
-    LazyRainbowText: ({ text, inline, preserveSingleLineBreaks }: { text: string; inline?: boolean; preserveSingleLineBreaks?: boolean }) => (
-        <span
-            data-testid="lazy-rainbow-text"
-            data-inline={inline ? 'true' : 'false'}
-            data-preserve-single-line-breaks={preserveSingleLineBreaks ? 'true' : 'false'}
-        >
-            {text}
-        </span>
-    )
-}))
+import { I18nProvider } from '@/lib/i18n-context'
 
 import { UserBubbleContent, extractLeadingDirectives, formatDirectiveLabel, getUserBubbleClassName } from '@/components/AssistantChat/messages/user-bubble'
 
@@ -40,19 +30,22 @@ describe('extractLeadingDirectives', () => {
 
 describe('UserBubbleContent', () => {
     it('renders directive chips inline with the remaining single-line message body', () => {
-        render(<UserBubbleContent text="$ralplan polish the user bubble" />)
+        render(<I18nProvider><UserBubbleContent text="$ralplan polish the user bubble" /></I18nProvider>)
 
         expect(screen.getByText('ralplan')).toBeInTheDocument()
         expect(screen.getByText('polish the user bubble')).toBeInTheDocument()
         expect(screen.getByTitle('$ralplan')).toBeInTheDocument()
-        expect(screen.getByTestId('lazy-rainbow-text')).toHaveAttribute('data-inline', 'true')
+        expect(screen.getByTitle('$ralplan').parentElement).toContainElement(screen.getByText('polish the user bubble'))
     })
 
-    it('asks LazyRainbowText to preserve single newlines in sent prompt bodies', () => {
-        const { container } = render(<UserBubbleContent text={'Line one\nLine two\nLine three'} />)
-        const lazyText = container.querySelector('[data-testid="lazy-rainbow-text"]')
+    it('preserves newlines and ordinary Markdown without keyword effects', () => {
+        const { container } = render(<I18nProvider><UserBubbleContent text={'求你 **就改这里**\n大哥 `ultrathink`'} /></I18nProvider>)
 
-        expect(lazyText).toHaveAttribute('data-preserve-single-line-breaks', 'true')
+        expect(container.textContent).toContain('求你')
+        expect(container.querySelector('strong')).toHaveTextContent('就改这里')
+        expect(container.querySelector('code')).toHaveTextContent('ultrathink')
+        expect(container.querySelector('br')).toBeInTheDocument()
+        expect(container.querySelector('.rainbow-letter, [style*="animation"]')).toBeNull()
     })
 
     it('preserves original directive casing in chip labels', () => {

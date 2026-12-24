@@ -32,14 +32,18 @@ describe('Room task-agent admission', () => {
             { lease: { ...lease, state: 'held' as const } }
         ]) expect(authorizeTaskAgent({ ...admission, ...changed }).allowed).toBe(false)
     })
-    it('rejects disabled policy, resource limits and capacity', () => {
+    it('rejects disabled policy and provider resource limits', () => {
         for (const changed of [
             { policy: { ...policy, managerMayCreateTaskAgents: false } },
-            { capacity: { ...admission.capacity, providerResource: 'limited' as const } },
-            { capacity: { ...admission.capacity, active: 2 } },
-            { capacity: { ...admission.capacity, inAssignment: 1 } },
-            { capacity: { ...admission.capacity, total: 12 } }
+            { capacity: { ...admission.capacity, providerResource: 'limited' as const } }
         ]) expect(authorizeTaskAgent({ ...admission, ...changed }).allowed).toBe(false)
+    })
+    it('does not impose concurrent, per-assignment or lifetime counts, including legacy zero policies', () => {
+        for (const counts of [0, 3, 24, 100_000]) {
+            const oldPolicy = { ...policy, maxConcurrent: counts, maxPerAssignment: counts, maxTotal: counts }
+            expect(authorizeTaskAgent({ ...admission, policy: oldPolicy,
+                capacity: { ...admission.capacity, active: 100_000, inAssignment: 100_000, total: 100_000 } })).toEqual({ allowed: true })
+        }
     })
     it('does not confuse a sibling path or relative path with an allowed root', () => {
         for (const workspace of ['/work/project-other', 'work/project/feature', '/work/elsewhere']) {
@@ -58,7 +62,7 @@ const context: RoomContextObservation = {
     nativeCompactionSupported: true, turnState: 'idle', pendingNativeRequests: 0, unsettledDeliveries: 0
 }
 
-describe('Room permanent-agent compaction', () => {
+describe('Room native-agent compaction', () => {
     const automatic = { mode: 'automatic' as const, triggerPercent: 75, reserveTokens: 10_000 }
     it('compacts the same native session only at a safe idle boundary', () => {
         expect(decideRoomCompaction(automatic, context, 1_000_001)).toEqual({
@@ -69,12 +73,19 @@ describe('Room permanent-agent compaction', () => {
             { nativeCompactionSupported: false }
         ]) expect(decideRoomCompaction(automatic, { ...context, ...changed }, 1_000_001).action).toBe('hold')
     })
-    it('holds on missing, estimated or stale telemetry and never compacts a task agent', () => {
+    it('holds on missing, estimated or stale telemetry and ignores unclassified legacy agents', () => {
         for (const changed of [
             { source: 'estimated' as const }, { contextUsedTokens: null }, { observedAt: null }
         ]) expect(decideRoomCompaction(automatic, { ...context, ...changed }, 1_000_001).action).toBe('hold')
         expect(decideRoomCompaction(automatic, context, 1_200_001).action).toBe('hold')
-        expect(decideRoomCompaction(automatic, { ...context, lifecycle: 'task' }, 1_000_001).action).toBe('none')
+        expect(decideRoomCompaction(automatic, { ...context, lifecycle: 'legacy-unclassified' }, 1_000_001).action).toBe('none')
+    })
+    it('applies the same owner threshold and safe boundary to task Agents',()=>{
+        const task={...context,lifecycle:'task' as const}
+        expect(decideRoomCompaction(automatic,task,1_000_001)).toMatchObject({action:'compact',sessionId:task.sessionId})
+        expect(decideRoomCompaction({...automatic,triggerPercent:90},task,1_000_001).action).toBe('none')
+        expect(decideRoomCompaction(automatic,{...task,turnState:'running'},1_000_001).action).toBe('hold')
+        expect(decideRoomCompaction({mode:'off'},task,1_000_001).action).toBe('none')
     })
     it('notifies without invoking compaction when the owner chose notify-only', () => {
         expect(decideRoomCompaction({ mode: 'notify-only', triggerPercent: 75 }, context, 1_000_001).action).toBe('notify')
@@ -112,11 +123,12 @@ describe('compact and delegated defaults',()=>{
         for(const triggerPercent of [40,80,100])expect(RoomContextPolicySchema.safeParse({mode:'automatic',triggerPercent,reserveTokens:8000}).success).toBe(true)
         for(const triggerPercent of [39,101,80.5])expect(RoomContextPolicySchema.safeParse({mode:'automatic',triggerPercent,reserveTokens:8000}).success).toBe(false)
     })
-    it('permits unknown quota under the finite default but rejects limits and stale leases',()=>{
+    it('permits unknown quota without count limits but rejects provider limits and stale leases',()=>{
         const policy={...ROOM_DEFAULT_DELEGATION_POLICY,allowedProviders:[...ROOM_DEFAULT_DELEGATION_POLICY.allowedProviders],allowedWorkspaceRoots:['/']}
         const normal={...admission,policy,capacity:{...admission.capacity,providerResource:'unknown' as const}}
         expect(authorizeTaskAgent(normal).allowed).toBe(true)
-        for(const capacity of [{...normal.capacity,providerResource:'limited' as const},{...normal.capacity,active:3},{...normal.capacity,total:24}])expect(authorizeTaskAgent({...normal,capacity}).allowed).toBe(false)
+        expect(authorizeTaskAgent({...normal,capacity:{...normal.capacity,providerResource:'limited' as const}}).allowed).toBe(false)
+        for(const capacity of [{...normal.capacity,active:3},{...normal.capacity,total:24}])expect(authorizeTaskAgent({...normal,capacity}).allowed).toBe(true)
         expect(authorizeTaskAgent({...normal,managerControlEpoch:3}).allowed).toBe(false)
     })
 })

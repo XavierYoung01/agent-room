@@ -234,3 +234,18 @@ describe('Runner native Room launch fence', () => {
         expect(() => RoomLaunchLedger.open(file)).toThrow('private regular file')
     })
 })
+
+it('migrates a nonempty legacy two-provider ledger without changing its launch or receipt',async()=>{
+    const {file}=fixture(),legacy=request(),first=RoomLaunchLedger.open(file)
+    await first.runOnce(legacy,async()=>receipt);const before=first.get(legacy.roomId,legacy.commandId);first.close()
+    const db=new Database(file)
+    db.transaction(()=>{
+        const sql=(db.prepare("SELECT sql FROM sqlite_master WHERE name='room_launches'").get() as {sql:string}).sql
+        db.exec(sql.replace('CREATE TABLE "room_launches"','CREATE TABLE legacy_launches').replace('CREATE TABLE room_launches','CREATE TABLE legacy_launches').replace("'codex','claude','pi'","'codex','claude'"))
+        db.exec('INSERT INTO legacy_launches SELECT * FROM room_launches; DROP TABLE room_launches; ALTER TABLE legacy_launches RENAME TO room_launches')
+    })();db.close()
+    const upgraded=RoomLaunchLedger.open(file)
+    try{expect(upgraded.get(legacy.roomId,legacy.commandId)).toEqual(before)
+        const pi={...request(),provider:'pi' as const};expect((await upgraded.runOnce(pi,async()=>receipt)).state).toBe('bound')
+    }finally{upgraded.close()}
+})

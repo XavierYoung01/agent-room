@@ -24,6 +24,9 @@ import { getCodexSystemPrompt } from '../utils/systemPrompt';
 import { record, string } from './gateway';
 import { initializeSharedClient, type SharedLaunchOptions } from './launch';
 import { inheritedSandbox, settingsMatch } from './settings';
+import { ensureRoomProtocol } from './roomProtocol';
+import type { RoomCodexContextSetup } from '@hapi/protocol/roomAgentPolicy';
+import { roomNativeCompactLimit } from './contextSetup';
 import { planImplementationMessageId, planProposalForItem, planProposalForTurn } from './plan';
 
 type RuntimeSettings = NonNullable<Parameters<ApiSessionClient['keepAlive']>[2]>;
@@ -74,6 +77,8 @@ export class SharedCodexRoot {
     private settingsNotification?: Record<string, unknown>;
     private readonly settingsListeners = new Set<() => void>();
     private ready!: () => void;
+    private contextSetup: RoomCodexContextSetup | null = null;
+    private nativeCompactLimit: number | undefined;
     private readonly bound = new Promise<void>(resolve => { this.ready = resolve; });
 
     constructor(readonly bootstrap: SessionBootstrapResult, private readonly host: RootHost) {
@@ -151,11 +156,23 @@ export class SharedCodexRoot {
     }
 
     async prepare(): Promise<void> {
+        if (this.session.nativeRoomEnrollment) {
+            try { this.contextSetup = this.bootstrap.nativeRoomContextSetup !== undefined ? this.bootstrap.nativeRoomContextSetup : await this.bootstrap.api.getRoomContextSetup(this.session.sessionId); }
+            catch (error) { logger.debug('[Codex shared] native context setup unavailable; retaining provider default', error); }
+        }
         // Descendants share this bridge. The projection applies successful
         // root title calls so a child cannot rename the parent session.
         this.bridge = await buildHapiMcpBridge(this.session, { exportSessionEnv: false, emitTitleSummary: false,
             skillLookup: { workingDirectory: this.bootstrap.workingDirectory, flavor: 'codex' } });
         await initializeSharedClient(this.client);
+        if (this.contextSetup?.windowTokens) {
+            // The persisted native model, rather than a cached Hub label,
+            // determines whether this window can be reused on cold resume.
+            try {
+                const response = record(await this.client.request('thread/read', { threadId: this.contextSetup.nativeSessionId, includeTurns: false }));
+                if (record(response.thread).model !== this.contextSetup.model) this.contextSetup = { ...this.contextSetup, windowTokens: null };
+            } catch { this.contextSetup = { ...this.contextSetup, windowTokens: null }; }
+        }
         this.permissions = new SharedCodexPermissions(this.session, this.client, this.host.generation);
         this.client.setServerRequestHandler(request => { void this.receiveRequest(request); });
     }
@@ -184,9 +201,12 @@ export class SharedCodexRoot {
         return false;
     }
     config(params: Record<string, unknown>): Record<string, unknown> {
+        this.nativeCompactLimit = roomNativeCompactLimit(this.contextSetup, params.threadId, params.model);
         return { ...params, cwd: params.cwd ?? this.bootstrap.workingDirectory,
             developerInstructions: this.session.nativeRoomEnrollment ? withNativeRoomInstructions(String(params.developerInstructions ?? getCodexSystemPrompt())) : (params.developerInstructions ?? getCodexSystemPrompt()), config: {
-            ...record(params.config), 'mcp_servers.hapi': this.bridge.mcpServers.hapi,
+            ...record(params.config),
+            ...(this.nativeCompactLimit !== undefined ? { model_auto_compact_token_limit: this.nativeCompactLimit } : {}),
+            'mcp_servers.hapi': this.bridge.mcpServers.hapi,
             'shell_environment_policy.set.HAPI_SESSION_ID': this.session.sessionId
         } };
     }
@@ -205,6 +225,10 @@ export class SharedCodexRoot {
         await this.queue.load();
         this.projection = new SharedCodexProjection(this.session, threadId, id => this.queue.committed(id));
         this.session.updateMetadata(metadata => ({ ...metadata, codexSessionId: threadId,
+            ...(this.session.nativeRoomEnrollment ? { nativeRoomCompactConfig: {
+                nativeSessionId: threadId, model: this.contextSetup?.model ?? null, policyRevision: this.contextSetup?.revision ?? null,
+                tokenLimit: this.nativeCompactLimit ?? null, source: this.nativeCompactLimit === undefined ? 'native-default' as const : 'cold-resume' as const
+            } } : {}),
             ...(this.session.nativeRoomEnrollment ? {nativeRoomProtocolVersion:NATIVE_ROOM_PROTOCOL_VERSION,nativeRoomNoticeProtocolVersion:1,nativeRoomSkillsCatalogVersion:1} : {}),
             codexStoreFingerprint: this.host.codexStoreFingerprint, capabilities: {
             ...metadata.capabilities, concurrentClients: true, terminal: true,
@@ -221,6 +245,9 @@ export class SharedCodexRoot {
         await this.projection.history(response.thread); await this.refresh(); await this.refreshChildren(true);
     }
     async activate(options: SharedLaunchOptions = {}): Promise<void> {
+        if(this.session.nativeRoomEnrollment && options.resumeSessionId) {
+            await ensureRoomProtocol(this.client,this.host.directory,this.session.sessionId,this.threadId);
+        }
         // Restored input cannot run before the cold-resume settings are applied.
         await this.initialSettings(options);
         if (this.stopping) throw new Error('Codex execution is stopping');

@@ -1,4 +1,5 @@
 export default {
+  'settings.modelApis.title': 'Model APIs',
   'chat.noConversation': 'No conversation yet',
   // Loading states
   'loading': 'Loading…',
@@ -675,6 +676,9 @@ export default {
   'queuedMessages.retryFailed': 'Retry failed',
   'queuedMessages.retryMissing': 'The message is no longer available',
   'queuedMessages.retryUnavailable': 'The agent is still resolving this delivery',
+  'message.roomRead': 'Read',
+  'message.roomReadQueued': 'Read through Room tools; the queued input has not yet been received by the native turn.',
+  'message.queued': 'Queued',
   'roomNotice.waiting': 'Waiting for a safe input point',
   'roomNotice.unknown': 'Delivery unconfirmed; inspect before retrying',
   'roomNotice.received': 'Context received',
@@ -1102,6 +1106,7 @@ export default {
   'misc.newMessage': '{n} new message{s}',
   'misc.scrollToBottom': 'Scroll to bottom',
   'misc.loadingMessages': 'Loading messages…',
+  'misc.loadingEarlierMessages': 'Loading earlier messages…',
   'misc.pullToLoadOlder': 'Keep pulling to load earlier messages',
   'misc.releaseToLoadOlder': 'Release to load earlier messages',
   'misc.typeMessage': "Type 'continue' to resume...",

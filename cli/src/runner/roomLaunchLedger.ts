@@ -1,8 +1,12 @@
+import { unlink } from 'node:fs/promises'
+import { piRoomDirectory } from '@/pi/roomProfile'
+import { join } from 'node:path'
 import { Database } from 'bun:sqlite'
 import { randomUUID } from 'node:crypto'
 import { closeSync, constants, lstatSync, mkdirSync, openSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createHash } from 'node:crypto'
+import { RoomNativeInitialFailureProofSchema, type RoomNativeInitialFailureProof } from '@hapi/protocol/roomAgentPolicy'
 import type { RoomNativeStopRequest, RoomNativeTaskDispatch, RoomNativeLedgerPurge, RoomNativeLaunchFailureProof } from '@hapi/protocol/roomAgentPolicy'
 
 export type RoomLaunchRequest = {
@@ -11,7 +15,7 @@ export type RoomLaunchRequest = {
     commandId: string
     memberId: string
     launchNonce: string
-    provider: 'codex' | 'claude'
+    provider: 'codex' | 'claude' | 'pi'
     workspace: string
     machineId: string
     runnerGeneration: string
@@ -33,7 +37,7 @@ export type RoomLaunchRecord = RoomLaunchRequest & {
 
 type Row = {
     namespace: string; room_id: string; command_id: string; member_id: string; launch_nonce: string
-    provider: 'codex' | 'claude'; workspace: string
+    provider: 'codex' | 'claude' | 'pi'; workspace: string
     machine_id: string; runner_generation: string
     state: RoomLaunchRecord['state']; receipt_json: string | null; resume_json: string | null
 }
@@ -95,8 +99,24 @@ export class RoomLaunchLedger {
             db.exec(`CREATE TABLE IF NOT EXISTS room_launch_failures (
                 room_id TEXT NOT NULL, command_id TEXT NOT NULL, proof_json TEXT NOT NULL,
                 PRIMARY KEY(room_id,command_id))`)
+            db.exec(`CREATE TABLE IF NOT EXISTS room_initial_launch_failures (
+                room_id TEXT NOT NULL, command_id TEXT NOT NULL, proof_json TEXT NOT NULL,
+                PRIMARY KEY(room_id,command_id))`)
             const columns = db.prepare('PRAGMA table_info(room_launches)').all() as Array<{name:string}>
             if (!columns.some(c => c.name === 'resume_json')) db.exec('ALTER TABLE room_launches ADD COLUMN resume_json TEXT')
+            const table = (db.prepare("SELECT sql FROM sqlite_master WHERE name='room_launches'").get() as {sql:string}).sql
+            if (!table.includes("'pi'")) db.transaction(() => {
+                db.exec(`CREATE TABLE room_launches_pi (
+                    namespace TEXT NOT NULL, room_id TEXT NOT NULL, command_id TEXT NOT NULL,
+                    member_id TEXT NOT NULL, launch_nonce TEXT NOT NULL UNIQUE,
+                    provider TEXT NOT NULL CHECK(provider IN ('codex','claude','pi')),
+                    workspace TEXT NOT NULL, machine_id TEXT NOT NULL, runner_generation TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN ('starting','unknown_attempt','bound')),
+                    receipt_json TEXT, resume_json TEXT, PRIMARY KEY(room_id,command_id));
+                    INSERT INTO room_launches_pi SELECT * FROM room_launches;
+                    DROP TABLE room_launches;
+                    ALTER TABLE room_launches_pi RENAME TO room_launches;`)
+            })()
             // A lost Runner may have launched a child. Never infer that a
             // pending row is safe to dispatch after restart.
             db.prepare("UPDATE room_launches SET state='unknown_attempt' WHERE state='starting'").run()
@@ -167,6 +187,28 @@ export class RoomLaunchLedger {
         return proof
     }
 
+    recordInitialFailure(request: RoomLaunchRequest, reason: 'not_started' | 'verified_exit', pid?: number): void {
+        const record = this.inspect(request)
+        if (!record || record.resume || record.receipt || !['starting','unknown_attempt'].includes(record.state))
+            throw new Error('Initial failure differs from the unbound launch')
+        const { resume: _resume, state: _state, receipt: _receipt, ...identity } = record
+        const proof = RoomNativeInitialFailureProofSchema.parse({ ...identity, reason, ...(pid ? { pid } : {}) })
+        this.db.prepare('INSERT OR IGNORE INTO room_initial_launch_failures VALUES (?,?,?)').run(request.roomId, request.commandId, JSON.stringify(proof))
+    }
+
+    async inspectInitialFailure(request: RoomNativeTaskDispatch, groupGone: (pid: number) => Promise<boolean>): Promise<RoomNativeInitialFailureProof | null> {
+        const record = this.inspect(request)
+        if (!record || record.resume || record.receipt || record.state !== 'unknown_attempt') return null
+        const row = this.db.prepare('SELECT proof_json FROM room_initial_launch_failures WHERE room_id=? AND command_id=?')
+            .get(request.roomId, request.commandId) as { proof_json: string } | undefined
+        if (!row) return null
+        const proof = RoomNativeInitialFailureProofSchema.parse(JSON.parse(row.proof_json))
+        // Pi and Runner-owned Codex app-server children inherit the wrapper's
+        // process group. A wrapper exit alone never proves descendants exited.
+        if (proof.reason === 'verified_exit' && (!['pi', 'codex'].includes(record.provider) || !await groupGone(proof.pid!))) return null
+        return this.inspect(request)?.state === 'unknown_attempt' ? proof : null
+    }
+
     /** Commit before any provider or child process call. */
     private claim(request: RoomLaunchRequest): { record: RoomLaunchRecord; inserted: boolean } {
         return this.db.transaction(() => {
@@ -222,6 +264,11 @@ export class RoomLaunchLedger {
             this.db.prepare("UPDATE room_stops SET state='stopped' WHERE operation_id=? AND state='unknown'")
                 .run(request.operationId)
         const row=this.db.prepare('SELECT state FROM room_stops WHERE operation_id=?').get(request.operationId) as {state:string}
+        if(row.state==='stopped'&&request.launch.provider==='pi') {
+            // Hub supplies the owner's current configuration again on exact resume.
+            // Remove the stopped process's cached API key without deleting native history.
+            await unlink(join(piRoomDirectory(request.launch),'connection.json')).catch(error=>{if(error.code!=='ENOENT')throw error})
+        }
         return {operationId:request.operationId,hapiSessionId:request.hapiSessionId,state:row.state==='stopped'?'stopped' as const:'unknown' as const}
     }
 
@@ -254,6 +301,11 @@ export class RoomLaunchLedger {
         for (const row of rows) {
             if (this.db.prepare('SELECT 1 FROM room_launch_failures WHERE room_id=? AND command_id=?')
                 .get(row.room_id, row.command_id)) continue
+            const initial = await this.inspectInitialFailure(map(row), async pid => {
+                const { initialProcessGroupGone } = await import('./initialRoomLaunch')
+                return initialProcessGroupGone(pid)
+            })
+            if (initial) continue
             if (row.state !== 'bound' || !row.receipt_json) {
                 this.db.prepare("UPDATE room_ledger_purges SET state='unknown' WHERE room_id=?").run(request.roomId)
                 return { roomId: request.roomId, commandId: request.commandId, state: 'unknown' as const, records: rows.length }
@@ -278,6 +330,11 @@ export class RoomLaunchLedger {
                 return { roomId: request.roomId, commandId: request.commandId, state: 'unknown' as const, records: rows.length }
             }
         }
+        // Clear only this stopped Room's managed API key. Native histories may remain.
+        for (const row of rows.filter(row=>row.provider==='pi'&&!retained.includes(row.command_id))) {
+            const dir=piRoomDirectory({namespace:row.namespace,roomId:row.room_id,memberId:row.member_id})
+            await unlink(join(dir,'connection.json')).catch(error=>{if(error.code!=='ENOENT')throw error})
+        }
         this.db.transaction(() => {
             this.db.exec('PRAGMA secure_delete=ON')
             for (const row of rows) {
@@ -287,6 +344,7 @@ export class RoomLaunchLedger {
             }
             this.db.prepare('DELETE FROM room_launches WHERE room_id=?').run(request.roomId)
             this.db.prepare('DELETE FROM room_launch_failures WHERE room_id=?').run(request.roomId)
+            this.db.prepare('DELETE FROM room_initial_launch_failures WHERE room_id=?').run(request.roomId)
             this.db.prepare("UPDATE room_ledger_purges SET state='file_pending',records=? WHERE room_id=?")
                 .run(rows.length, request.roomId)
         })()

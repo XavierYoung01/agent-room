@@ -1,56 +1,56 @@
 /**
- * Remark plugin that strips CJK/fullwidth punctuation from the end of
- * auto-linked URLs.
+ * Keep Chinese annotations/prose outside literal auto-linked URLs.
  *
  * `remark-gfm` auto-links bare URLs but its boundary detection only
  * handles ASCII punctuation.  When a URL is followed by CJK punctuation
  * (e.g. `，`、`。`) without whitespace, the punctuation is swallowed
- * into the link.  This plugin walks the MDAST after GFM runs and moves
- * any trailing CJK punctuation out of the link node into a sibling text
- * node.
+ * into the link, including the entire sentence after it. Move everything
+ * from that boundary into plain text. Explicit Markdown/angle links can
+ * still name URLs containing these characters without guessing intent.
  */
 
-// CJK / fullwidth sentence-ending punctuation that should never be part of a
-// URL, optionally followed by closing brackets/parens (which on their own are
-// valid URL characters but should be stripped when they trail sentence-enders).
-const TRAILING_CJK_PUNCT = /(?:[，。、；：！？\u3000\uFF0E]+[）】」』》〉]*)$/
+// Chinese paths, queries, fragments and closing brackets remain valid. A
+// sentence delimiter or opening annotation starts prose in a *bare* URL;
+// explicitly linked and percent-encoded punctuation is left alone.
+const CJK_BOUNDARY = /[，。、；：！？\u3000\uFF0E（【「『《〈]/
 
 interface MdastNode {
     type: string
     url?: string
     value?: string
     children?: MdastNode[]
+    position?: { start: { offset?: number } }
 }
 
-function visitLinks(node: MdastNode): void {
+function visitLinks(node: MdastNode, source?: string): void {
     if (!node.children) return
 
     for (let i = 0; i < node.children.length; i++) {
         const child = node.children[i]
 
         if (child.type === 'link' && typeof child.url === 'string') {
-            // Only process auto-linked URLs (where the link text matches the URL).
-            // Explicit markdown links like [text](url) should not be modified.
+            // GFM adds http:// for www links. Check source too: an explicit
+            // [url](url) or <url> may have identical label and destination.
             const textChild = child.children?.[0]
+            const offset = child.position?.start.offset
+            const explicit = offset !== undefined && source !== undefined
+                && (source[offset] === '[' || source[offset] === '<')
             const isAutolink = child.children?.length === 1
                 && textChild?.type === 'text'
                 && typeof textChild.value === 'string'
-                && textChild.value === child.url
+                && (textChild.value === child.url || `http://${textChild.value}` === child.url)
+                && !explicit
 
             if (isAutolink) {
-                const match = child.url.match(TRAILING_CJK_PUNCT)
+                const match = textChild!.value!.match(CJK_BOUNDARY)
                 if (match) {
-                    const punct = match[0]
+                    const suffix = textChild!.value!.slice(match.index)
 
-                    // Strip punctuation from the URL
-                    child.url = child.url.slice(0, -punct.length)
+                    child.url = child.url.slice(0, -suffix.length)
 
-                    // Strip from the link's text child
-                    textChild!.value = textChild!.value!.slice(0, -punct.length)
+                    textChild!.value = textChild!.value!.slice(0, -suffix.length)
 
-                    // Insert the punctuation as a plain text node after the link
-                    const punctNode: MdastNode = { type: 'text', value: punct }
-                    node.children.splice(i + 1, 0, punctNode)
+                    node.children.splice(i + 1, 0, { type: 'text', value: suffix })
                     // Skip the newly inserted node
                     i++
                 }
@@ -58,12 +58,12 @@ function visitLinks(node: MdastNode): void {
         }
 
         // Recurse into children
-        visitLinks(child)
+        visitLinks(child, source)
     }
 }
 
 export default function remarkStripCjkAutolink() {
-    return (tree: MdastNode) => {
-        visitLinks(tree)
+    return (tree: MdastNode, file?: { value?: unknown }) => {
+        visitLinks(tree, typeof file?.value === 'string' ? file.value : undefined)
     }
 }

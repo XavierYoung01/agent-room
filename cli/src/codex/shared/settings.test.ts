@@ -7,6 +7,13 @@ describe('native shared settings', () => {
         expect(settingsMatch({ model: 'b', effort: 'high' }, { threadId: 't', model: 'b' })).toBe(true);
         expect(settingsMatch({ serviceTier: 'priority' }, { serviceTier: null })).toBe(false);
     });
+    it('recognizes the native default echo when null clears Fast, without accepting missing or other tiers', () => {
+        expect(settingsMatch({ serviceTier: 'default' }, { serviceTier: null })).toBe(true);
+        expect(settingsMatch({ serviceTier: null }, { serviceTier: null })).toBe(true);
+        for (const tier of [undefined, 'priority', 'fast', 'auto', 'flex', 'unknown'])
+            expect(settingsMatch({ serviceTier: tier }, { serviceTier: null })).toBe(false);
+        expect(settingsMatch({ serviceTier: 'default', model: 'a' }, { serviceTier: null, model: 'b' })).toBe(false);
+    });
     it('matches collaboration settings including model and effort, but accepts expanded built-in instructions', () => {
         const expected = { collaborationMode: { mode: 'plan', settings: { model: 'b', reasoning_effort: 'high', developer_instructions: null } } };
         expect(settingsMatch({ collaborationMode: { mode: 'plan', settings: { model: 'a', reasoning_effort: 'high' } } }, expected)).toBe(false);

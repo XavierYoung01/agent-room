@@ -1,4 +1,7 @@
-import { roomMemberHandle } from '../../rooms/mentions'
+import { managerAgentAction } from '../../rooms/managerAgentAction'
+import { verifyRoomWorkspace } from '../../rooms/workspace'
+import { AgentLifecycleActionSchema, parseAgentLifecycleCommand } from '../../rooms/agentLifecycle'
+import { roomMentionHandles, roomMemberHandle, roomMemberHandles } from '../../rooms/mentions'
 import type { SyncEngine } from '../../sync/syncEngine'
 import { RoomTaskAgentRequestSchema } from '@hapi/protocol/roomAgentPolicy'
 import { launchReservedNativeTaskThroughRpc, enrollReservedNativeTaskThroughRpc } from '../../rooms/nativeTaskLaunch'
@@ -15,6 +18,8 @@ import type { CodexNativeRoomChannel } from '../../rooms/codexNative'
 import { readVerifiedRoomImage } from '../../rooms/roomImages'
 import { parseProcessingCommand } from '../../rooms/processingCommand'
 import { parseSupervisionCommand } from '../../rooms/supervisionCommand'
+import { createHash } from 'node:crypto'
+import { roomToolDefinitions, roomToolRequest, type RemoteRoomToolName } from '@hapi/protocol/roomToolCatalog'
 
 function token(header: string | undefined): string | null {
     return header?.startsWith('Bearer room_') ? header.slice('Bearer '.length) : null
@@ -44,6 +49,38 @@ export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManag
         if (wake) wakeManager?.(result.namespace, result.event.roomId)
         return result
     }
+    app.get('/room-tools/catalog', c => run(c, credential => {
+        c.header('Cache-Control','private, no-store')
+        const tools = roomToolDefinitions(store.rooms.roomToolCapabilities(credential).roomImage)
+        return {protocol:1,revision:createHash('sha256').update(JSON.stringify(tools)).digest('hex'),tools}
+    }))
+    app.post('/room-tools/invoke', c => run(c, async credential => {
+        // Authenticate every invocation, including requests from an old catalog.
+        store.rooms.readForWorker(credential, Number.MAX_SAFE_INTEGER, 1)
+        const input = z.object({name:z.string(),arguments:z.record(z.string(),z.unknown())}).strict()
+            .safeParse(await c.req.json().catch(() => null))
+        if (!input.success) throw new RoomValidationError('Invalid Room tool request')
+        let request: ReturnType<typeof roomToolRequest>
+        try { request = roomToolRequest(input.data.name as RemoteRoomToolName,input.data.arguments) }
+        catch { throw new RoomValidationError('Unknown Room tool or invalid arguments; refresh its definition') }
+        const response = await app.request('http://room-tools.local'+request.path, {
+            method:request.method,headers:{authorization:'Bearer '+credential,'content-type':'application/json'},
+            ...('body' in request ? {body:JSON.stringify(request.body)} : {})
+        })
+        const proof = response.headers.get('x-room-read-proof')
+        if (proof) c.header('X-Room-Read-Proof',proof)
+        if (input.data.name === 'room_image' && response.ok) {
+            const bytes = Buffer.from(await response.arrayBuffer())
+            const mimeType = response.headers.get('content-type')
+            if (!['image/png','image/jpeg'].includes(mimeType ?? '') ||
+                createHash('sha256').update(bytes).digest('hex') !== response.headers.get('x-room-image-sha256'))
+                throw new RoomValidationError('Room image integrity check failed')
+            return c.json({content:[{type:'image',mimeType,data:bytes.toString('base64')}]})
+        }
+        const text = await response.text()
+        return new Response(JSON.stringify({content:[{type:'text',text:response.ok ? text : `Room API ${response.status}: ${text}`}],
+            ...(!response.ok ? {isError:true} : {})}), {status:response.status,headers:{'content-type':'application/json','cache-control':'private, no-store',...(proof?{'X-Room-Read-Proof':proof}:{})}})
+    }))
     for (const path of ['task', 'task-close', 'complete', 'artifacts']) app.post('/room-tools/' + path, c =>
         run(c, credential => {
             store.rooms.readForWorker(credential, Number.MAX_SAFE_INTEGER, 1)
@@ -51,10 +88,13 @@ export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManag
         }))
     app.post('/room-tools/agent', async c => {
         if(process.env.AGENT_ROOM_NATIVE_FALLBACK==='1')return c.json({error:'Agent lifecycle is paused in data-preserving fallback mode'},503)
-        const input = z.object({ commandId:z.string().uuid(),agent:z.string().min(1).max(120),action:z.literal('archive'),
-            expectedControlEpoch:z.number().int().nonnegative().optional() }).strict().safeParse(await c.req.json().catch(()=>null))
+        const input = AgentLifecycleActionSchema.extend({commandId:z.string().uuid()}).strict().safeParse(await c.req.json().catch(()=>null))
         if (!input.success) return c.json({error:'Invalid Agent action'},422)
-        return run(c, credential => broadcast(store.rooms.archiveTaskAgentForManager(credential,input.data)))
+        return run(c, async credential => {
+            const result=await managerAgentAction(store.rooms,getEngine?.(),credential,input.data)
+            if(result.event&&result.inserted)broadcast({...result,event:result.event})
+            return result
+        })
     })
     app.post('/room-tools/:creating{task-agent|create-agent}', async c => {
         const input=RoomTaskAgentRequestSchema.safeParse(await c.req.json().catch(()=>null))
@@ -65,7 +105,8 @@ export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManag
             const limits=store.rooms.reachLimitStatuses(context.namespace,context.roomId).filter(s=>s.provider===input.data.provider)
             const resource=limits.some(s=>s.phase==='limited'||s.phase==='recheck_due')?'limited':
                 limits.some(s=>s.phase==='recovered')?'available':'unknown'
-            const created=store.rooms.native.reserveTaskAgent(context.namespace,context.roomId,context.credentialId,input.data,resource)
+            const verifiedWorkspace = await verifyRoomWorkspace(input.data.workspace)
+            const created=store.rooms.native.reserveTaskAgent(context.namespace,context.roomId,context.credentialId,input.data,resource,verifiedWorkspace)
             if (!created.inserted) {const handoff=store.rooms.taskHandoffStatus(credential,input.data.commandId);return c.req.path.endsWith('/create-agent')?{inserted:false,creationState:created.reservation.state,handoff}:{reservation:created.reservation,inserted:false,taskInput:handoff}}
             await launchReservedNativeTaskThroughRpc(store.rooms.native,context.namespace,context.roomId,input.data.commandId,context.machineId,engine)
             const member=await enrollReservedNativeTaskThroughRpc(store.rooms,context.namespace,context.roomId,input.data.commandId,engine)
@@ -113,7 +154,7 @@ export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManag
             const context=store.rooms.readForWorker(credential,Number.MAX_SAFE_INTEGER,1),snapshot=context.snapshot
             const events=[...new Map((input.data.eventIds ?? [input.data.eventId!]).map(id=>{const event=store.rooms.getRoomEvent(snapshot.room.namespace,snapshot.room.id,String(id));return [event.id,event] as const})).values()]
             const members=input.data.to ? (Array.isArray(input.data.to)?input.data.to:[input.data.to]).map(handle=>{
-                const matches=snapshot.members.filter(m=>m.state!=='removed'&&roomMemberHandle(m)===handle.replace(/^@/,'').toLocaleLowerCase())
+                const matches=snapshot.members.filter(m=>m.state!=='removed'&&roomMemberHandles(m).includes(handle.replace(/^@/,'').toLocaleLowerCase()))
                 if(matches.length!==1)throw new RoomValidationError('Unknown or ambiguous forward recipient')
                 return matches[0]
             }) : (input.data.recipientIds??[]).map(id=>snapshot.members.find(m=>m.id===id))
@@ -148,7 +189,7 @@ export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManag
     })
     app.get('/room-tools/members', (c) => run(c, credential => {
         const page = store.rooms.readForWorker(credential, Number.MAX_SAFE_INTEGER, 1)
-        return { members: page.snapshot.members, ...(page.taskDelegation ? { taskDelegation: page.taskDelegation } : {}) }
+        return { members: page.snapshot.members, ...(page.taskDelegation ? { taskDelegation: page.taskDelegation } : {}), ...(page.agentLifecycle ? {agentLifecycle:page.agentLifecycle} : {}) }
     }))
     app.get('/room-tools/status', (c) => run(c, async credential => {
         const snapshot = store.rooms.readForWorker(credential, Number.MAX_SAFE_INTEGER, 1).snapshot
@@ -173,11 +214,15 @@ export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManag
                 const ids: string[]=[]
                 for(const handle of handles) {
                     if(handle==='owner'||handle==='房主')continue
-                    const matches=context.snapshot.members.filter(m=>m.state!=='removed'&&roomMemberHandle(m)===handle)
+                    const matches=context.snapshot.members.filter(m=>m.state!=='removed'&&roomMemberHandles(m).includes(handle))
                     if(matches.length!==1)throw new RoomValidationError('Unknown or ambiguous Room recipient: '+handle)
                     ids.push(matches[0]!.id)
                 }
-                const text=handles.map(h=>'@'+h).join(' ')+' '+short.data.text
+                const visible = new Set(roomMentionHandles(short.data.text,
+                    [...handles, 'owner', '房主', ...context.snapshot.members.map(roomMemberHandle)]))
+                const missing = handles.filter(handle => !visible.has(handle) &&
+                    !(['owner', '房主'].includes(handle) && (visible.has('owner') || visible.has('房主'))))
+                const text = [...missing.map(handle => '@' + handle), short.data.text].join(' ')
                 if(roomMentionedMembers(text,context.snapshot.members).some(m=>!ids.includes(m.id)))
                     throw new RoomValidationError('Visible Agent mentions must match to; add each intended recipient explicitly')
                 normalized={commandId:short.data.commandId,text,recipientIds:ids,
@@ -185,6 +230,16 @@ export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManag
             }
             const parsed = RoomWorkerPostSchema.safeParse(normalized)
             if (!parsed.success) throw new RoomValidationError('Invalid Room message')
+            const agentAction = parseAgentLifecycleCommand(parsed.data.text)
+            if (agentAction) {
+                if (process.env.AGENT_ROOM_NATIVE_FALLBACK === '1') return c.json({error:'Agent lifecycle is paused in data-preserving fallback mode'},503)
+                if (parsed.data.recipientIds.length || parsed.data.assignmentId || parsed.data.externalEventId || parsed.data.replyToEventId || parsed.data.referenceEventIds?.length)
+                    throw new RoomValidationError('ROOM_AGENT_V1 cannot have recipients or message metadata')
+                const input = {...agentAction, commandId:parsed.data.commandId}
+                const result = await managerAgentAction(store.rooms,getEngine?.(),credential,input)
+                if(result.event&&result.inserted)broadcast({...result,event:result.event})
+                return {...result, deliveries:[], warnings:[]}
+            }
             const supervision = parseSupervisionCommand(parsed.data.text)
             if (supervision) {
                 if (parsed.data.recipientIds.length || parsed.data.assignmentId || parsed.data.externalEventId || parsed.data.replyToEventId) {

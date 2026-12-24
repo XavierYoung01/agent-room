@@ -368,6 +368,7 @@ describe('message tail synchronization', () => {
         const api = createApi(getMessages)
 
         await syncTailMessages(api, id)
+        setMessageViewMode(id, 'history')
         invalidateMessageWindow(id)
 
         expect(getMessageWindowState(id).messages.map((message) => message.id)).toEqual(['current'])
@@ -761,7 +762,7 @@ describe('message tail synchronization', () => {
         ])
     })
 
-    it('keeps the newest SSE cursor when a forward page finishes behind it', async () => {
+    it('keeps SSE visible without skipping REST history after a forward page finishes behind it', async () => {
         const id = sessionId('forward-sse-cursor')
         const initial = makeAgentMessage({ id: 'initial', seq: 10, at: 1_000 })
         const stalePage = deferred<MessagesResponse>()
@@ -797,8 +798,8 @@ describe('message tail synchronization', () => {
         await syncTailMessages(api, id)
 
         expect(getMessages.mock.calls[2]?.[1]).toEqual({
-            afterAt: 1_200,
-            afterSeq: 12,
+            afterAt: 1_100,
+            afterSeq: 11,
             untilAt: null,
             untilSeq: null,
             epoch: 5,
@@ -809,6 +810,40 @@ describe('message tail synchronization', () => {
             'page',
             'concurrent'
         ])
+    })
+
+    it('fetches the missing interval when a live update arrives beyond the verified tail', async () => {
+        const id = sessionId('live-gap')
+        const rows = [1, 2, 3, 4].map(seq => makeAgentMessage({ id: `row-${seq}`, seq, at: seq * 1_000 }))
+        const getMessages = vi.fn()
+            .mockResolvedValueOnce(latestResponse([rows[0]], { epoch: 1 }))
+            .mockImplementationOnce(async (_id, options) => afterResponse(
+                rows.filter(row => row.seq! > options.afterSeq),
+                { epoch: 1, nextAfterAt: 4_000, nextAfterSeq: 4, snapshotHeadAt: 4_000, snapshotHeadSeq: 4 }
+            ))
+        const api = createApi(getMessages)
+        await syncTailMessages(api, id)
+        ingestIncomingMessages(id, [rows[3]])
+        await syncTailMessages(api, id)
+        expect(getMessages.mock.calls[1][1]).toMatchObject({ afterAt: 1_000, afterSeq: 1 })
+        expect(getMessageWindowState(id).messages.map(message => message.id)).toEqual(rows.map(row => row.id))
+    })
+
+    it('does not certify a concurrent SSE row as part of an older latest snapshot', async () => {
+        const id = sessionId('snapshot-live-gap')
+        const snapshot = deferred<MessagesResponse>()
+        const getMessages = vi.fn().mockImplementationOnce(() => snapshot.promise)
+            .mockImplementationOnce(async (_id, options) => afterResponse(
+                [2, 3, 4].filter(seq => seq > options.afterSeq).map(seq => makeAgentMessage({ id: `row-${seq}`, seq, at: seq * 1_000 })),
+                { epoch: 1, nextAfterAt: 4_000, nextAfterSeq: 4, snapshotHeadAt: 4_000, snapshotHeadSeq: 4 }
+            ))
+        const api = createApi(getMessages), sync = syncTailMessages(api, id)
+        ingestIncomingMessages(id, [makeAgentMessage({ id: 'row-4', seq: 4, at: 4_000 })])
+        snapshot.resolve(latestResponse([makeAgentMessage({ id: 'row-1', seq: 1, at: 1_000 })], { epoch: 1 }))
+        await sync
+        await syncTailMessages(api, id)
+        expect(getMessages.mock.calls[1][1]).toMatchObject({ afterAt: 1_000, afterSeq: 1 })
+        expect(getMessageWindowState(id).messages.map(message => message.id)).toEqual(['row-1', 'row-2', 'row-3', 'row-4'])
     })
 
     it('invalidates an in-flight incremental request when re-entry prioritizes latest', async () => {
@@ -1077,27 +1112,147 @@ describe('message tail synchronization', () => {
         expect(getMessageWindowState(id).warning).toBeNull()
     })
 
-    it('does not backfill older pages during the latest-tail request', async () => {
+    it('fills a tools-only latest window with recent assistant prose without scrolling', async () => {
         const id = sessionId('no-cold-backfill')
-        const traceRows = Array.from({ length: 200 }, (_, index) =>
+        const traceRows = Array.from({ length: INITIAL_PAGE_SIZE }, (_, index) =>
             makeAgentRunMessage(`trace-${index}`, index + 101, index + 10_000)
         )
-        const getMessages = vi.fn(async () => latestResponse(traceRows, {
+        const getMessages = vi.fn().mockResolvedValueOnce(latestResponse(traceRows, {
             epoch: 0,
             hasMore: true,
             nextBeforeAt: 10_000,
             nextBeforeSeq: 101
-        }))
+        })).mockResolvedValueOnce(beforeResponse([
+            makeAgentMessage({ id:'recent-body',seq:100,at:9_999 })
+        ], { epoch:0,hasMore:true,nextBeforeAt:9_999,nextBeforeSeq:100 }))
 
         await syncTailMessages(createApi(getMessages), id)
 
-        expect(getMessages).toHaveBeenCalledTimes(1)
+        expect(getMessages).toHaveBeenCalledTimes(2)
         expect(getMessages).toHaveBeenCalledWith(id, { limit: INITIAL_PAGE_SIZE })
+        expect(getMessages).toHaveBeenLastCalledWith(id, { beforeAt:10_000,beforeSeq:101,limit:200 })
+        expect(getMessageWindowState(id).messages.map(message=>message.id)).toContain('recent-body')
         expect(getMessageWindowState(id).hasMore).toBe(true)
+        expect(getMessageWindowState(id).newestSeq).toBe(120)
+        expect(getMessageWindowState(id).isSyncingTail).toBe(false)
+    })
+
+    it('fills tools-only cached re-entry while retaining queued input and the latest cursor', async () => {
+        const id = sessionId('sparse-reentry')
+        const queued = makeUserMessage({ id:'queued-old',seq:1,localId:'queued-old',createdAt:1,invokedAt:null })
+        const getMessages = vi.fn()
+            .mockResolvedValueOnce(latestResponse([makeAgentMessage({id:'cached-body',seq:2,at:2})]))
+            .mockResolvedValueOnce(latestResponse([queued,makeAgentRunMessage('tool',300,300)], {hasMore:true,nextBeforeAt:300,nextBeforeSeq:300}))
+            .mockResolvedValueOnce(beforeResponse([makeAgentMessage({id:'recent-body',seq:299,at:299})], {hasMore:true,nextBeforeAt:299,nextBeforeSeq:299}))
+            .mockResolvedValueOnce(beforeResponse([], {nextBeforeAt:null,nextBeforeSeq:null}))
+        const api = createApi(getMessages)
+        await syncTailMessages(api,id)
+        activateMessageWindow(id)
+        await syncTailMessages(api,id)
+        expect(getMessageWindowState(id).messages.map(message=>message.id)).toEqual(['queued-old','recent-body','tool'])
+        expect(getMessageWindowState(id).oldestSeq).toBe(1)
+        expect(getMessageWindowState(id).newestSeq).toBe(300)
+        await fetchOlderMessages(api,id)
+        expect(getMessages).toHaveBeenLastCalledWith(id,{beforeAt:299,beforeSeq:299,limit:200})
+    })
+
+    it('bounds tools-only automatic context to the visible window budget', async () => {
+        const id=sessionId('sparse-bounded')
+        const rows=(start:number,count:number)=>Array.from({length:count},(_,index)=>makeAgentRunMessage(`trace-${start+index}`,start+index,start+index))
+        const getMessages=vi.fn().mockResolvedValueOnce(latestResponse(rows(981,20),{hasMore:true,nextBeforeAt:981,nextBeforeSeq:981}))
+            .mockResolvedValueOnce(beforeResponse(rows(781,200),{hasMore:true,nextBeforeAt:781,nextBeforeSeq:781}))
+            .mockResolvedValueOnce(beforeResponse(rows(601,180),{hasMore:true,nextBeforeAt:601,nextBeforeSeq:601}))
+        await syncTailMessages(createApi(getMessages),id)
+        expect(getMessages.mock.calls.map(call=>call[1]?.limit)).toEqual([20,200,180])
+        expect(getMessageWindowState(id).messages).toHaveLength(400)
+        expect(getMessageWindowState(id).hasMore).toBe(true)
+        expect(getMessageWindowState(id).isSyncingTail).toBe(false)
+    })
+
+    it.each(['live','history','clear'] as const)('fences a delayed context page during %s',async mode=>{
+        const id=sessionId(`sparse-${mode}`),older=deferred<MessagesResponse>()
+        const getMessages=vi.fn().mockResolvedValueOnce(latestResponse([makeAgentRunMessage('tool',100,100)],{hasMore:true,nextBeforeAt:100,nextBeforeSeq:100}))
+            .mockImplementationOnce(()=>older.promise)
+        const api=createApi(getMessages),sync=syncTailMessages(api,id)
+        await vi.waitFor(()=>expect(getMessages).toHaveBeenCalledTimes(2))
+        expect(getMessageWindowState(id).isSyncingTail).toBe(true)
+        if(mode==='history')setMessageViewMode(id,'history')
+        else if(mode==='clear')clearMessageWindow(id)
+        else ingestIncomingMessages(id,[makeAgentMessage({id:'live-body',seq:101,at:101})])
+        older.resolve(beforeResponse([makeAgentMessage({id:'context-body',seq:99,at:99})],{hasMore:true,nextBeforeAt:99,nextBeforeSeq:99}))
+        await sync
+        const state=getMessageWindowState(id)
+        expect(state.isSyncingTail).toBe(false)
+        expect(state.messages.map(message=>message.id)).toEqual(mode==='live'?['context-body','tool','live-body']:mode==='history'?['tool']:[])
+        if(mode==='live') {
+            getMessages.mockResolvedValueOnce(afterResponse([],{nextAfterAt:101,nextAfterSeq:101,snapshotHeadAt:101,snapshotHeadSeq:101}))
+            await syncTailMessages(api,id)
+            expect(getMessages.mock.calls.at(-1)?.[1]).toMatchObject({afterAt:100,afterSeq:100})
+        }
+    })
+
+    it('rejects a context page from another epoch and fetches a fresh snapshot next',async()=>{
+        const id=sessionId('sparse-epoch')
+        const getMessages=vi.fn().mockResolvedValueOnce(latestResponse([makeAgentRunMessage('tool',100,100)],{epoch:1,hasMore:true,nextBeforeAt:100,nextBeforeSeq:100}))
+            .mockResolvedValueOnce(beforeResponse([makeAgentMessage({id:'wrong-epoch',seq:99,at:99})],{epoch:2,nextBeforeAt:99,nextBeforeSeq:99}))
+            .mockResolvedValueOnce(latestResponse([makeAgentMessage({id:'fresh-body',seq:101,at:101})],{epoch:2}))
+        const api=createApi(getMessages)
+        await syncTailMessages(api,id)
+        expect(getMessageWindowState(id).epoch).toBeNull()
+        expect(getMessageWindowState(id).messages.map(message=>message.id)).toEqual(['tool'])
+        await syncTailMessages(api,id)
+        expect(getMessageWindowState(id).messages.map(message=>message.id)).toEqual(['fresh-body'])
+        expect(getMessages).toHaveBeenLastCalledWith(id,{limit:200})
+    })
+
+    it('keeps the fast first page on failure and retries missing context on refresh',async()=>{
+        const id=sessionId('sparse-retry'),latest=latestResponse([makeAgentRunMessage('tool',100,100)],{hasMore:true,nextBeforeAt:100,nextBeforeSeq:100})
+        const getMessages=vi.fn().mockResolvedValueOnce(latest).mockRejectedValueOnce(Error('Context temporarily unavailable'))
+            .mockResolvedValueOnce(latest).mockResolvedValueOnce(beforeResponse([makeAgentMessage({id:'recent-body',seq:99,at:99})],{nextBeforeAt:99,nextBeforeSeq:99}))
+        const api=createApi(getMessages)
+        await syncTailMessages(api,id)
+        expect(getMessageWindowState(id).messages.map(message=>message.id)).toEqual(['tool'])
+        expect(getMessageWindowState(id).warning).toBe('Context temporarily unavailable')
+        await syncTailMessages(api,id)
+        expect(getMessages.mock.calls[2]?.[1]).toEqual({limit:20})
+        expect(getMessageWindowState(id).messages.map(message=>message.id)).toEqual(['recent-body','tool'])
+        expect(getMessageWindowState(id).warning).toBeNull()
     })
 })
 
 describe('history view and older pagination', () => {
+    it('never uses an out-of-page pending conversation as the older cursor after trimming', async () => {
+        const id = sessionId('pending-does-not-skip-history')
+        const pending = makeUserMessage({ id: 'pending', seq: 1, createdAt: 1, localId: 'pending-local', invokedAt: null })
+        const rows = (from: number, count: number) => Array.from({ length: count }, (_, index) => {
+            const seq = from + index
+            return makeAgentMessage({ id: `body-${seq}`, seq, at: seq })
+        })
+        const getMessages = vi.fn().mockResolvedValueOnce(latestResponse([pending, ...rows(601, 20)],
+            { hasMore: true, nextBeforeAt: 601, nextBeforeSeq: 601 }))
+            .mockResolvedValueOnce(beforeResponse(rows(422, 200), { hasMore: true, nextBeforeAt: 422, nextBeforeSeq: 422 }))
+        const api = createApi(getMessages)
+        await syncTailMessages(api, id)
+        ingestIncomingMessages(id, rows(621, 400))
+        await fetchOlderMessages(api, id)
+        expect(getMessages.mock.calls[1][1]).toEqual({ beforeAt: 622, beforeSeq: 622, limit: 200 })
+        expect(getMessageWindowState(id).messages.some(message => message.id === 'pending')).toBe(true)
+        expect(getMessageWindowState(id).messages.some(message => message.id === 'body-621')).toBe(true)
+    })
+
+    it('lets historical compact requests leave the bounded window while preserving pending conversation input', () => {
+        const id = sessionId('compact-window-budget')
+        const compact = makeUserMessage({ id: 'old-compact', seq: 1, createdAt: 1, localId: 'compact', invokedAt: null })
+        compact.content = { role: 'user', content: { type: 'text', text: '/compact' } }
+        const queued = makeUserMessage({ id: 'old-conversation', seq: 2, createdAt: 2, localId: 'queued', invokedAt: null })
+        ingestIncomingMessages(id, [compact, queued, ...Array.from({ length: VISIBLE_WINDOW_SIZE }, (_, index) =>
+            makeAgentMessage({ id: `recent-${index}`, seq: index + 3, at: index + 3 }))])
+        const state = getMessageWindowState(id)
+        expect(state.messages.some(message => message.id === compact.id)).toBe(false)
+        expect(state.messages.some(message => message.id === queued.id && message.invokedAt === null)).toBe(true)
+        expect(state.hasMore).toBe(true)
+    })
+
     it('appends while reading history, then compacts at the tail', () => {
         const id = sessionId('history-unseen')
         const initial = Array.from({ length: VISIBLE_WINDOW_SIZE }, (_, index) =>
@@ -1171,6 +1326,12 @@ describe('history view and older pagination', () => {
             makeAgentMessage({ id: `overflow-${index}`, seq: index + 2, at: index + 2 })
         ))
         expect(getMessageWindowState(id).messages).toHaveLength(HISTORY_WINDOW_SIZE)
+
+        const history=getMessageWindowState(id).messages
+        for(let heartbeat=0;heartbeat<3;heartbeat++)await syncTailMessages(api,id,{ensureAfterCurrent:true})
+        expect(getMessages).toHaveBeenCalledTimes(1)
+        expect(getMessageWindowState(id).messages).toBe(history)
+        expect(getMessageWindowState(id).viewMode).toBe('history')
 
         setMessageViewMode(id, 'tail')
         await syncTailMessages(api, id)
@@ -1702,4 +1863,22 @@ describe('reasoning snapshot compaction', () => {
         expect(state.oldestSeq).toBe(2)
         expect(state.newestSeq).toBe(3)
     })
+})
+
+
+describe('history pagination versus background heartbeats',()=>{
+ it('does not invalidate a slow older page or reset its cursor on a heartbeat',async()=>{
+  const id=sessionId('slow-older-poll'),latest=makeAgentMessage({id:'latest',seq:200,at:200})
+  let resolve!:(response:MessagesResponse)=>void
+  const getMessages=vi.fn().mockResolvedValueOnce(latestResponse([latest],{epoch:1,hasMore:true,nextBeforeAt:200,nextBeforeSeq:200}))
+   .mockImplementationOnce(()=>new Promise<MessagesResponse>(r=>{resolve=r}))
+   .mockResolvedValueOnce(beforeResponse([makeAgentMessage({id:'older-again',seq:198,at:198})],{epoch:1,hasMore:false,nextBeforeAt:198,nextBeforeSeq:198}))
+  const api=createApi(getMessages);await syncTailMessages(api,id);setMessageViewMode(id,'history')
+  const older=fetchOlderMessages(api,id)
+  await syncTailMessages(api,id,{ensureAfterCurrent:true});expect(getMessages).toHaveBeenCalledTimes(2)
+  resolve(beforeResponse([makeAgentMessage({id:'older',seq:199,at:199})],{epoch:1,hasMore:true,nextBeforeAt:199,nextBeforeSeq:199}))
+  expect(await older).toMatchObject({kind:'applied'});await fetchOlderMessages(api,id)
+  expect(getMessages.mock.calls[2]?.[1]).toMatchObject({beforeAt:199,beforeSeq:199})
+  expect(getMessageWindowState(id).messages.map(m=>m.id)).toEqual(['older-again','older','latest'])
+ })
 })

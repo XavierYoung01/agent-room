@@ -38,7 +38,7 @@ export function AccountLoginPrompt({ onLogin, error: outerError }: AccountLoginP
             ? t('login.account.invalid')
             : outerError)
     return (
-        <main className="relative flex h-full min-h-[100dvh] items-center justify-center overflow-y-auto bg-[var(--app-secondary-bg)] px-4 py-10 text-[var(--app-fg)]">
+        <main className="ui-login-page relative flex h-full min-h-[100dvh] items-center justify-center overflow-y-auto bg-[var(--app-secondary-bg)] px-4 py-10 text-[var(--app-fg)]">
             <div className="absolute right-4 top-4 z-20 rounded-lg bg-[var(--app-bg)] p-1">
                 <LanguageSwitcher />
             </div>

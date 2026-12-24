@@ -23,3 +23,23 @@ describe('short Room MCP endpoints',()=>{
   }finally{f.store.close()}
  })
 })
+
+it('adds only missing visible recipients, preserving body, aliases and strict routing',async()=>{
+ const f=fixture();try{
+  const manager=f.store.rooms.getSnapshot('private',f.room.id).members.find(m=>m.kind==='manager')!
+  const send=async(to:string|string[],text:string)=>{
+   const response=await f.app.request('/api/room-tools/post-short',{method:'POST',headers:{authorization:'Bearer '+f.credential,'content-type':'application/json'},body:JSON.stringify({commandId:crypto.randomUUID(),to,text})})
+   return {status:response.status,body:await response.json() as any}
+  }
+  for(const [to,body,expected] of [
+   ['manager','@manager Done [仅通知]','@manager Done [仅通知]'],
+   ['manager','@Manager 开始 [仅通知]','@Manager 开始 [仅通知]'],
+   ['owner','@房主 Done [仅通知]','@房主 Done [仅通知]'],
+   [['owner','manager'],'@manager Done [仅通知]','@owner @manager Done [仅通知]'],
+   ['manager','`@manager` is code [仅通知]','@manager `@manager` is code [仅通知]'],
+   ['manager','> @manager quoted\nDone [仅通知]','@manager > @manager quoted\nDone [仅通知]'],
+   ['manager','@manager @manager deliberate [仅通知]','@manager @manager deliberate [仅通知]'],
+  ] as const){const result=await send(to as unknown as string|string[],body);expect(result.status).toBe(200);expect(result.body.event.payload.text).toBe(expected);expect(result.body.event.recipientIds).toEqual((Array.isArray(to)?to.includes('manager'):to==='manager')?[manager.id]:[])}
+  expect((await send('owner','@manager unexpected [需处理]')).status).toBe(422)
+ }finally{f.store.close()}
+})

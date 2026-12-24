@@ -252,7 +252,8 @@ export function createCliRoutes(getSyncEngine: () => SyncEngine | null): Hono<Cl
         const sessionSummaryContract = await readSessionSummaryContractEnabled(
             getConfiguration().dataDir
         )
-        return c.json({ session: resolved.session, sessionSummaryContract })
+        return c.json({ session: resolved.session, sessionSummaryContract,
+            roomContextSetup: engine.nativeRoomContextSetup(resolved.sessionId, namespace) })
     })
 
     app.get('/sessions/:id/messages', (c) => {

@@ -38,7 +38,7 @@ export function RoomDirectoryPicker({ api, machineId, home, value, onChange, roo
             <FolderIcon/><span className="min-w-0 flex-1 truncate" title={value}>{value || 'Choose a folder'}</span><span aria-hidden="true">›</span>
         </button></Dialog.Trigger>
         <Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-[70] bg-black/50"/>
-            <Dialog.Content aria-describedby={undefined} className="ui-dialog fixed left-1/2 top-1/2 z-[80] flex max-h-[calc(100dvh-2rem)] w-[min(92vw,32rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden">
+            <Dialog.Content aria-describedby={undefined} className="ui-dialog ui-centered-dialog fixed left-1/2 top-1/2 z-[80] flex max-h-[calc(100dvh-2rem)] w-[min(92vw,32rem)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden">
                 <Dialog.Title className="ui-dialog-title px-4 pt-4">{rt("Choose a folder")}</Dialog.Title>
                 <div className="mt-3 flex min-w-0 items-center gap-2 border-y border-[var(--app-border)] px-3 py-2">
                     <button type="button" className="ui-icon-button shrink-0" aria-label={rt("Parent directory")} disabled={path === '/'} onClick={() => navigate(parent(path))}>↑</button>

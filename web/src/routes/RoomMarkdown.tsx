@@ -3,6 +3,7 @@ import { memo, useMemo } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkCjkFriendly from 'remark-cjk-friendly'
+import remarkStripCjkAutolink from '@/lib/remark-strip-cjk-autolink'
 
 const components: Components = {
     h1: ({ children }) => <h1 className="mb-3 mt-1 text-xl font-bold leading-tight">{children}</h1>,
@@ -10,7 +11,7 @@ const components: Components = {
     h3: ({ children }) => <h3 className="mb-2 mt-3 text-base font-semibold">{children}</h3>,
     p: ({ children }) => <p className="my-2 leading-[var(--app-chat-line-height)] first:mt-0 last:mb-0">{children}</p>,
     ul: ({ children }) => <ul className="my-2 list-disc space-y-1 pl-5">{children}</ul>,
-    ol: ({ children }) => <ol className="my-2 list-decimal space-y-1 pl-5">{children}</ol>,
+    ol: ({ children, start }) => <ol start={start} className="my-2 list-decimal space-y-1 pl-[2.5em]">{children}</ol>,
     blockquote: ({ children }) => <blockquote className="my-2 border-l-2 border-[var(--app-link)]/40 pl-3 text-[var(--app-hint)]">{children}</blockquote>,
     pre: ({ children }) => <pre className="my-2 max-w-full overflow-x-auto rounded-lg bg-[var(--app-code-bg)] p-3 text-xs leading-5 text-[var(--app-fg)]">{children}</pre>,
     code: ({ children, className }) => <code className={`${className ?? ''} rounded bg-[var(--app-inline-code-bg)] px-1 py-0.5 font-mono text-[.9em]`}>{children}</code>,
@@ -30,5 +31,5 @@ export const RoomMarkdown = memo(function RoomMarkdown({ text }: { text: string 
             ? <a href={href} target={openExternalLinksInNewTab ? '_blank' : undefined} rel="noopener noreferrer" className="font-medium text-[var(--app-link)] underline underline-offset-2 hover:opacity-80">{children}</a>
             : <span>{children}</span>
     }), [openExternalLinksInNewTab])
-    return <div className="max-w-full overflow-x-auto break-words"><ReactMarkdown remarkPlugins={[remarkGfm, remarkCjkFriendly]} skipHtml components={configuredComponents}>{text}</ReactMarkdown></div>
+    return <div className="max-w-full overflow-x-auto break-words"><ReactMarkdown remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkStripCjkAutolink]} skipHtml components={configuredComponents}>{text}</ReactMarkdown></div>
 })

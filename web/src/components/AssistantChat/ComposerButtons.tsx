@@ -1,3 +1,4 @@
+import { DictationLevel } from '@/components/ChatInput/DictationLevel'
 import { OrderedToolbarItems, ToolbarItemSlot, getComposerToolbarJustifyContent } from '@/components/ChatInput/ComposerToolbarItems'
 export { getComposerToolbarJustifyContent } from '@/components/ChatInput/ComposerToolbarItems'
 import { composerToolClass, composerSendClass } from '@/components/ChatInput/ChatComposerSurface'
@@ -458,6 +459,7 @@ export function ComposerButtons(props: {
     isSwitching: boolean
     onSwitch: () => void
     voiceEnabled: boolean
+    dictationStream?: MediaStream | null
     dictationEnabled?: boolean
     voiceStatus: ConversationStatus
     voiceMicMuted?: boolean
@@ -695,6 +697,7 @@ export function ComposerButtons(props: {
                 </OrderedToolbarItems>
             </div>
 
+            <DictationLevel stream={props.dictationStream ?? null}/>
             <DictationButton
                 enabled={props.dictationEnabled ?? false}
                 canSend={props.canSend}

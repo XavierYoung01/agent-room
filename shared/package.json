@@ -30,7 +30,9 @@
         "./usage": "./src/usage.ts",
         "./settingsFileLock": "./src/settingsFileLock.ts",
         "./agentCliSpawnLease": "./src/agentCliSpawnLease.ts",
-        "./roomSkills": "./src/roomSkills.ts"
+        "./roomSkills": "./src/roomSkills.ts",
+        "./piConnection": "./src/piConnection.ts",
+        "./roomToolCatalog": "./src/roomToolCatalog.ts"
     },
     "sideEffects": false,
     "scripts": {

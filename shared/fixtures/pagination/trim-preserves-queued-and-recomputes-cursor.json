@@ -3606,8 +3606,8 @@
             }
         ],
         "newestCursor": {
-            "at": 402000,
-            "seq": 402
+            "at": 350000,
+            "seq": 200
         },
         "olderCursor": {
             "at": 3000,

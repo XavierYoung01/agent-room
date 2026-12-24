@@ -25,6 +25,7 @@ import { createUsageRoutes } from './routes/usage'
 import { createCliRoutes } from './routes/cli'
 import { createPushRoutes } from './routes/push'
 import { createVoiceRoutes } from './routes/voice'
+import { createModelApisRoutes } from './routes/modelApis'
 import { createHubSettingsRoutes } from './routes/hubSettings'
 import { createWorkGraphRoutes } from './routes/workGraph'
 import { createRoomsRoutes } from './routes/rooms'
@@ -234,6 +235,7 @@ function createWebApp(options: {
     const app = new Hono<WebAppEnv>()
     const nativeFallback=process.env.AGENT_ROOM_NATIVE_FALLBACK==='1'
     const roomAutomationHeld = nativeFallback || ['1', 'true', 'yes'].includes((process.env.ROOM_AUTOMATION_HELD ?? '').toLowerCase())
+    const contextScheduler=new NativeRoomContextScheduler(options.store.rooms,options.getSyncEngine)
     const roomDeliveryPump = new RoomDeliveryPump(
         new RoomDeliveryDispatcher(options.store.rooms, new HapiRoomDeliveryAdapter(options.store.rooms,
             options.getSyncEngine),
@@ -243,13 +245,13 @@ function createWebApp(options: {
             const latest = options.store.rooms.latestEventEnvelope(delivery.roomId)
             if (latest) options.getSseManager()?.broadcast({ type: 'room-event', namespace: latest.namespace, roomId: delivery.roomId, eventId: latest.event.id, seq: latest.event.seq })
         },
-        roomAutomationHeld
+        roomAutomationHeld,
+        ()=>nativeFallback?Promise.resolve():contextScheduler.sweep()
     )
     // The native delivery queue is the only Room execution path. No implicit Manager wake.
     const wakeRoomManager = (_namespace: string, _roomId: string) => roomDeliveryPump.wake()
     const recovery=new NativeRoomRecovery(options.store.rooms,options.getSyncEngine)
     setInterval(()=>{!nativeFallback&&void recovery.sweep().catch(error=>console.error('[native-recovery]',error.message))},10_000).unref()
-    const contextScheduler=new NativeRoomContextScheduler(options.store.rooms,options.getSyncEngine)
     setInterval(()=>{!nativeFallback&&void contextScheduler.sweep().catch(error=>console.error('[native-context]',error.message))},5_000).unref()
     // Manager supervision (#2362): one due round per room at a time; restart-safe because it is DB-driven.
     const superviseRooms = () => {
@@ -338,6 +340,7 @@ function createWebApp(options: {
     app.route('/api', createUsageRoutes(options.store))
     app.route('/api', createPushRoutes(options.store, options.vapidPublicKey))
     app.route('/api', createVoiceRoutes({ dataDir: configuration.dataDir }))
+    app.route('/api', createModelApisRoutes(options.store))
     // Path is intentionally NOT `/api/events` — that route is the SSE stream.
     app.route('/api', createWorkGraphRoutes(options.store))
     const artifactRoot = join(configuration.dataDir, 'room-artifacts')

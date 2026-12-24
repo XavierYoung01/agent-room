@@ -69,9 +69,12 @@ export const MetadataSchema = z.object({
     nativeRoomSkillsCatalogVersion: z.literal(1).optional(),
     nativeSessionRenameVersion: z.literal(1).optional(),
     nativeSessionTitle: z.string().max(512).optional(),
-    nativeRoomProtocolVersion: z.union([z.literal(2), z.literal(3)]).optional(),
+    nativeRoomProtocolVersion: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6)]).optional(),
     nativeRoomNoticeProtocolVersion: z.literal(1).optional(),
-    nativeRoomContext:z.object({nativeSessionId:z.string(),usedTokens:z.number().nonnegative(),windowTokens:z.number().positive(),observedAt:z.number(),source:z.enum(['claude-sdk','codex-app-server']),measurementId:z.string()}).nullable().optional(),
+    nativeRoomStreamingInputVersion: z.literal(1).optional(),
+    nativeRoomCompactConfig: z.object({ nativeSessionId: z.string(), model: z.string().nullable(), policyRevision: z.number().int().positive().nullable(),
+        tokenLimit: z.number().int().positive().nullable(), source: z.enum(['native-default', 'cold-resume']) }).optional(),
+    nativeRoomContext:z.object({nativeSessionId:z.string(),usedTokens:z.number().nonnegative(),windowTokens:z.number().positive(),observedAt:z.number(),source:z.enum(['claude-sdk','codex-app-server','pi-rpc']),measurementId:z.string(),model:z.string().optional()}).nullable().optional(),
     // Parent HAPI session id when this session was created by message-level fork
     // (`claude --resume <id> --fork-session`). Lets the web list mark the new
     // session as a branch of `<id>` instead of an unrelated duplicate.
@@ -98,6 +101,8 @@ export const MetadataSchema = z.object({
     kimiSessionId: z.string().optional(),
     copilotSessionId: z.string().optional(),
     piSessionId: z.string().optional(),
+    piStoreFingerprint: z.string().optional(),
+    piNativeIdentitySource: z.literal('rpc-get-state').optional(),
     piResumeAttempt: z.object({
         state: z.enum(['resuming', 'terminating', 'quarantined']),
         machineId: z.string(),

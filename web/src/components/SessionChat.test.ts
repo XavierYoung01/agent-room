@@ -268,7 +268,7 @@ describe('buildGoalStateMessages', () => {
             .toEqual(['local-immediate'])
     })
 
-    it('uses every canonical message even when the thread hides queued rows', () => {
+    it('uses every canonical message including queued rows', () => {
         const now = 1_700_000_000_000
         const messages = [
             userMessage({ id: 'visible', createdAt: now - 10 }),

@@ -1,3 +1,5 @@
+import { PiConnectionSchema, publicPiConnection, type PiConnection } from '@hapi/protocol/piConnection'
+import { canonicalRoomWorkspace, type VerifiedRoomWorkspace } from './workspace'
 import type { RoomNativeStopRequest } from '@hapi/protocol/roomAgentPolicy'
 import { RoomNativeLaunchFailureProofSchema, type RoomNativeLaunchFailureProof } from '@hapi/protocol/roomAgentPolicy'
 import { Database } from 'bun:sqlite'
@@ -10,6 +12,19 @@ import { RoomTaskAgentRequestSchema, RoomTaskDelegationPolicySchema, RoomNativeT
     ROOM_DEFAULT_DELEGATION_POLICY, authorizeTaskAgent, type RoomTaskAgentRequest, type RoomTaskAgentInput,
     type RoomTaskDelegationPolicy, type RoomNativeTaskLaunchReceipt } from '@hapi/protocol/roomAgentPolicy'
 import { RoomAuthorizationError, RoomConflictError, RoomNotFoundError } from './errors'
+import { RoomNativeInitialFailureProofSchema, type RoomNativeInitialFailureProof } from '@hapi/protocol/roomAgentPolicy'
+
+export const NATIVE_LAUNCH_SETUP_SQL = `CREATE TABLE room_native_launch_setups (
+    room_id TEXT NOT NULL, command_id TEXT NOT NULL, failure_proof_json TEXT,
+    retry_command_id TEXT, deleted_at INTEGER, PRIMARY KEY(room_id,command_id),
+    FOREIGN KEY(room_id,command_id) REFERENCES room_native_task_reservations(room_id,command_id) ON DELETE CASCADE
+);`
+
+export const NATIVE_MANAGER_ACTION_SQL = `CREATE TABLE room_native_agent_actions (
+    room_id TEXT NOT NULL, command_id TEXT NOT NULL, manager_id TEXT NOT NULL, member_id TEXT NOT NULL,
+    request_hash TEXT NOT NULL, expected_epoch INTEGER NOT NULL, result_json TEXT,
+    PRIMARY KEY(room_id,command_id), FOREIGN KEY(room_id) REFERENCES room_rooms(id) ON DELETE CASCADE
+);`
 
 /** The v11 migration stores intent only; it never starts an agent or converts an existing member. */
 export const NATIVE_LIFECYCLE_SCHEMA_SQL = `
@@ -115,6 +130,19 @@ DROP TABLE room_native_task_reservations;
 ALTER TABLE room_native_task_reservations_v15 RENAME TO room_native_task_reservations;
 ${reservationIndexes}`
 
+export const NATIVE_PI_SCHEMA_SQL = `${reservationTable
+    .replace('CREATE TABLE room_native_task_reservations', 'CREATE TABLE room_native_task_reservations_v16')
+    .replace('assignment_id TEXT NOT NULL', 'assignment_id TEXT')
+    .replace("provider IN ('claude','codex')", "provider IN ('claude','codex','pi')")}
+INSERT INTO room_native_task_reservations_v16 SELECT * FROM room_native_task_reservations;
+DROP TABLE room_native_task_reservations;
+ALTER TABLE room_native_task_reservations_v16 RENAME TO room_native_task_reservations;
+${reservationIndexes}
+CREATE TABLE room_pi_connections (
+    member_id TEXT PRIMARY KEY, room_id TEXT NOT NULL, settings_json TEXT NOT NULL,
+    FOREIGN KEY(room_id) REFERENCES room_rooms(id) ON DELETE CASCADE
+);`
+
 const NATIVE_SCHEMA_OBJECTS = [
     'room_native_delegation_policies', 'room_native_manager_leases',
     'room_native_agent_profiles', 'idx_room_native_profiles_room_lifecycle',
@@ -123,19 +151,23 @@ const NATIVE_SCHEMA_OBJECTS = [
 ] as const
 
 /** Re-upgrades after a reviewed downgrade preserve rows only when every object is exact. */
-export function inspectNativeLifecycleSchema(db: Database, version: 11 | 12 | 15 = 12): 'absent' | 'exact' {
+export function inspectNativeLifecycleSchema(db: Database, version: 11 | 12 | 15 | 16 | 17 | 18 = 12): 'absent' | 'exact' {
     const template = new Database(':memory:')
     try {
         template.exec(NATIVE_LIFECYCLE_SCHEMA_SQL)
         if (version >= 12) template.exec(NATIVE_LIFECYCLE_ARCHIVE_SQL)
-        if (version === 15) template.exec(NATIVE_DOCUMENT_WORKFLOW_SQL)
+        if (version >= 15) template.exec(NATIVE_DOCUMENT_WORKFLOW_SQL)
+        if (version >= 16) template.exec(NATIVE_PI_SCHEMA_SQL)
+        if (version >= 17) template.exec(NATIVE_LAUNCH_SETUP_SQL)
+        if (version >= 18) template.exec(NATIVE_MANAGER_ACTION_SQL)
         const normalized = (value: string | null) => value?.replace(/\s+/g, ' ').trim() ?? null
         const sql = (source: Database, name: string) => (source.prepare('SELECT sql FROM sqlite_master WHERE name=?')
             .get(name) as { sql: string | null } | undefined)?.sql ?? null
-        const present = NATIVE_SCHEMA_OBJECTS.filter(name => sql(db, name) !== null)
+        const objects = [...NATIVE_SCHEMA_OBJECTS, ...(version >= 16 ? ['room_pi_connections'] : []), ...(version >= 17 ? ['room_native_launch_setups'] : []), ...(version >= 18 ? ['room_native_agent_actions'] : [])]
+        const present = objects.filter(name => sql(db, name) !== null)
         if (present.length === 0) return 'absent'
-        if (present.length !== NATIVE_SCHEMA_OBJECTS.length ||
-            NATIVE_SCHEMA_OBJECTS.some(name => normalized(sql(db, name)) !== normalized(sql(template, name)))) {
+        if (present.length !== objects.length ||
+            objects.some(name => normalized(sql(db, name)) !== normalized(sql(template, name)))) {
             throw new Error(`Native Room lifecycle schema differs from the reviewed v${version} schema`)
         }
         return 'exact'
@@ -147,7 +179,7 @@ type ReservationRow = {
     room_id: string; command_id: string; request_hash: string; launch_nonce: string;
     member_id: string; target_control_epoch: number; assignment_id: string | null;
     manager_member_id: string; manager_generation: number; manager_control_epoch: number;
-    policy_revision: number; provider: 'claude' | 'codex'; workspace: string; objective: string;
+    policy_revision: number; provider: 'claude' | 'codex' | 'pi'; workspace: string; objective: string;
     expected_output: string; max_tokens: number; state: RoomNativeTaskState;
     lifecycle: 'permanent' | 'task'; agent_role: 'manager' | 'decision' | 'worker';
     display_name: string | null; owner_user_id: number | null; context_policy_json: string;
@@ -163,7 +195,7 @@ export type RoomNativeTaskReservation = {
     roomId: string; commandId: string; launchNonce: string; memberId: string; targetControlEpoch: number;
     assignmentId: string | null; managerMemberId: string;
     managerGeneration: number; managerControlEpoch: number; policyRevision: number;
-    provider: 'claude' | 'codex'; workspace: string; objective: string; expectedOutput: string;
+    provider: 'claude' | 'codex' | 'pi'; workspace: string; objective: string; expectedOutput: string;
     maxTokens: number; lifecycle: 'permanent' | 'task'; agentRole: 'manager' | 'decision' | 'worker';
     displayName: string | null; ownerUserId: number | null; contextPolicy: RoomContextPolicy;
     resume: { nativeSessionId: string; providerStoreFingerprint: string } | undefined;
@@ -195,7 +227,8 @@ function mapReservation(row: ReservationRow): RoomNativeTaskReservation {
 
 function canonicalPolicy(policy: RoomTaskDelegationPolicy): RoomTaskDelegationPolicy {
     const parsed = RoomTaskDelegationPolicySchema.parse(policy)
-    return { ...parsed, allowedProviders: [...new Set(parsed.allowedProviders)].sort(),
+    return { ...parsed, maxConcurrent: null, maxPerAssignment: null, maxTotal: null,
+        allowedProviders: [...new Set(parsed.allowedProviders)].sort(),
         allowedWorkspaceRoots: [...new Set(parsed.allowedWorkspaceRoots.map(path => realpathSync(path)))].sort() }
 }
 
@@ -235,6 +268,60 @@ export class RoomNativeLifecycleStore {
             FROM room_native_member_operations WHERE room_id=? ORDER BY created_at DESC LIMIT 500`).all(roomId)
     }
 
+    memberOperation(namespace:string,roomId:string,commandId:string) {
+        this.listReservations(namespace,roomId)
+        return this.db.prepare('SELECT member_id memberId,expected_epoch controlEpoch,action,state FROM room_native_member_operations WHERE room_id=? AND command_id=?')
+            .get(roomId,commandId) as {memberId:string;controlEpoch:number;action:'stop'|'archive'|'remove';state:string}|null
+    }
+
+    pendingMemberOperation(namespace:string,roomId:string,memberId:string) {
+        this.listReservations(namespace,roomId)
+        return this.db.prepare("SELECT command_id commandId FROM room_native_member_operations WHERE room_id=? AND member_id=? AND state!='stopped' ORDER BY created_at DESC LIMIT 1")
+            .get(roomId,memberId) as {commandId:string}|null
+    }
+
+    /** Management follows the current Room role; creator identity remains audit evidence. */
+    managedAgent(namespace:string,roomId:string,managerId:string,handle:string,delegatedOnly=true) {
+        if (!this.db.prepare('SELECT 1 FROM room_rooms WHERE namespace=? AND id=? AND manager_member_id=?')
+            .get(namespace,roomId,managerId)) throw new RoomAuthorizationError('Current Room Manager required')
+        const rows=this.db.prepare(`SELECT n.*,COALESCE(m.display_name,n.display_name) current_name
+            FROM room_native_task_reservations n JOIN room_rooms r ON r.id=n.room_id
+            LEFT JOIN room_members m ON m.id=n.member_id AND m.room_id=n.room_id
+            WHERE r.namespace=? AND n.room_id=? ORDER BY n.target_control_epoch DESC,n.created_at DESC`).all(namespace,roomId) as (ReservationRow&{current_name:string})[]
+        const match=rows.find(r=>r.current_name.trim().toLocaleLowerCase().replace(/\s+/g,'-')===handle.replace(/^@/,'').toLocaleLowerCase())
+        if(!match)throw new RoomNotFoundError('Agent handle not found in this Room')
+        const creator=rows.filter(r=>r.member_id===match.member_id).at(-1)!
+        const managerCreator = this.db.prepare(`SELECT 1 FROM room_events WHERE room_id=? AND (
+            (kind='room_created' AND json_extract(payload_json,'$.managerMemberId')=?) OR
+            (kind='manager_transferred' AND (json_extract(payload_json,'$.previousManagerId')=? OR json_extract(payload_json,'$.managerMemberId')=?))) LIMIT 1`)
+            .get(roomId,creator.manager_member_id,creator.manager_member_id,creator.manager_member_id)
+        if(match.lifecycle!=='task'||match.agent_role!=='worker'||
+            (delegatedOnly&&(creator.owner_user_id!==null||creator.lifecycle!=='task'||!managerCreator)))
+            throw new RoomAuthorizationError('Current Manager may delete only Room-delegated temporary Agents')
+        return mapReservation(match)
+    }
+
+    /** Enrollment may be unfinished; only the attested original launch can
+     * substitute for the deliberately empty member.session_id during removal. */
+    private assertUnenrolledStopReceipt(request: RoomNativeStopRequest): void {
+        if (!request.launch) throw new RoomConflictError('Native stop has no launch identity')
+        const launch = request.launch
+        const row = this.db.prepare(`SELECT n.* FROM room_native_task_reservations n
+            JOIN room_rooms r ON r.id=n.room_id
+            WHERE r.namespace=? AND n.room_id=? AND n.command_id=? AND n.member_id=?`)
+            .get(launch.namespace, launch.roomId, launch.commandId, launch.memberId) as ReservationRow | undefined
+        if (!row || !['active', 'completed'].includes(row.state) || row.target_control_epoch !== request.controlEpoch ||
+            row.hapi_session_id !== request.hapiSessionId || row.native_session_key !== request.nativeSessionKey ||
+            row.provider_store_fingerprint !== request.providerStoreFingerprint || row.runner_generation !== request.runnerGeneration ||
+            row.launch_nonce !== launch.launchNonce || row.provider !== launch.provider || row.workspace !== launch.workspace ||
+            row.machine_id !== launch.machineId || row.resume_session_id !== (launch.resume?.nativeSessionId ?? null) ||
+            row.resume_store_fingerprint !== (launch.resume?.providerStoreFingerprint ?? null))
+            throw new RoomConflictError('Native removal launch receipt changed')
+        this.assertHapiSessionBinding(launch.namespace, { ...launch,
+            hapiSessionId: request.hapiSessionId, nativeSessionKey: request.nativeSessionKey,
+            providerStoreFingerprint: request.providerStoreFingerprint, runnerGeneration: request.runnerGeneration })
+    }
+
     inspectMemberStop(namespace: string, roomId: string, ownerUserId: number, memberId: string,
         commandId: string, expectedControlEpoch: number, allowArchivedRoomForPurge=false): { request: RoomNativeStopRequest; state: string } {
         const room = this.db.prepare('SELECT owner_user_id,lifecycle_state FROM room_rooms WHERE namespace=? AND id=?')
@@ -249,9 +336,10 @@ export class RoomNativeLifecycleStore {
         const member = this.db.prepare('SELECT control_epoch,session_id FROM room_members WHERE room_id=? AND id=?')
             .get(roomId, memberId) as { control_epoch: number; session_id: string | null } | undefined
         const request = JSON.parse(op.request_json) as RoomNativeStopRequest
-        if (!member || member.session_id !== request.hapiSessionId ||
+        if (!member || (member.session_id !== null && member.session_id !== request.hapiSessionId) ||
             member.control_epoch !== expectedControlEpoch + (op.state === 'stopped' ? 1 : 0))
             throw new RoomConflictError('Native member changed since this stop operation')
+        if (member.session_id === null) this.assertUnenrolledStopReceipt(request)
         return { request, state: op.state }
     }
 
@@ -272,7 +360,8 @@ export class RoomNativeLifecycleStore {
             }
             const member=this.db.prepare('SELECT * FROM room_members WHERE id=? AND room_id=?').get(memberId,roomId) as {execution_backend:string;origin:string;kind:string;control_epoch:number;session_id:string|null;state:string}|undefined
             if(!member||member.execution_backend!=='native-hapi'||member.origin!=='owned')throw new RoomConflictError('Only an exact Room-owned native member can be stopped here')
-            if(member.control_epoch!==input.expectedControlEpoch||!member.session_id||member.state==='removed')throw new RoomConflictError('Native member identity or epoch changed')
+            if(member.control_epoch!==input.expectedControlEpoch||member.state==='removed')throw new RoomConflictError('Native member identity or epoch changed')
+            if(input.action==='remove'&&member.kind==='manager')throw new RoomConflictError('Manager cannot be removed')
             const unsettled=this.db.prepare("SELECT command_id FROM room_native_member_operations WHERE room_id=? AND member_id=? AND state!='stopped' ORDER BY created_at DESC LIMIT 1")
                 .get(roomId,memberId) as {command_id:string}|undefined
             if(unsettled) {
@@ -286,15 +375,17 @@ export class RoomNativeLifecycleStore {
                 if(member.kind==='manager')throw new RoomConflictError('Manager cannot be archived')
                 const profile=this.db.prepare('SELECT archived_at FROM room_native_agent_profiles WHERE room_id=? AND member_id=?')
                     .get(roomId,memberId) as {archived_at:number|null}|undefined
-                if(!profile||profile.archived_at!==null)throw new RoomConflictError('Agent is already archived or has no native profile')
+                if(!profile)throw new RoomConflictError('Agent has no native profile')
             }
             const row=this.db.prepare("SELECT * FROM room_native_task_reservations WHERE room_id=? AND member_id=? AND state='active'").get(roomId,memberId) as ReservationRow|undefined
-            if(!row||row.hapi_session_id!==member.session_id||!row.native_session_key||!row.provider_store_fingerprint||!row.machine_id||!row.runner_generation)
+            if(!row||!row.hapi_session_id||(member.session_id!==null?row.hapi_session_id!==member.session_id:
+                input.action!=='remove'||member.state!=='enrollment-needed')||!row.native_session_key||!row.provider_store_fingerprint||!row.machine_id||!row.runner_generation)
                 throw new RoomConflictError('Native member has no attested launch receipt')
             const r=mapReservation(row)
             const request:RoomNativeStopRequest={operationId:input.commandId,controlEpoch:member.control_epoch,
                 launch:{namespace,roomId,commandId:r.commandId,memberId,launchNonce:r.launchNonce,provider:r.provider,workspace:r.workspace,machineId:row.machine_id,...(r.resume?{resume:r.resume}:{})},
                 hapiSessionId:row.hapi_session_id!,nativeSessionKey:row.native_session_key,providerStoreFingerprint:row.provider_store_fingerprint,runnerGeneration:row.runner_generation}
+            if(member.session_id===null)this.assertUnenrolledStopReceipt(request)
             const now=Date.now()
             this.db.prepare("INSERT INTO room_native_member_operations VALUES (?,?,?,?,?,'waiting',?,?,?)")
                 .run(roomId,input.commandId,memberId,input.expectedControlEpoch,input.action,JSON.stringify(request),now,now)
@@ -332,8 +423,12 @@ export class RoomNativeLifecycleStore {
             if(op.action==='archive')this.db.prepare(`UPDATE room_native_agent_profiles
                 SET archived_at=?,archive_command_id=?,restore_command_id=NULL,updated_at=?
                 WHERE room_id=? AND member_id=? AND archived_at IS NULL`).run(now,commandId,now,roomId,op.member_id)
+            if(op.action==='remove')this.db.prepare('DELETE FROM room_pi_connections WHERE room_id=? AND member_id=?').run(roomId,op.member_id)
             if(op.action==='remove'||op.action==='archive')this.db.prepare("UPDATE room_deliveries SET state='canceled',last_error=?,updated_at=? WHERE room_id=? AND member_id=? AND state='pending'")
                 .run(op.action==='archive'?'Agent archived after exact native stop':'Member removed after exact native stop',now,roomId,op.member_id)
+            if(op.action==='archive'||op.action==='remove')this.recordArchive(roomId,commandId,{
+                action:op.action==='archive'?'Task Agent archived':'Agent removed',memberId:op.member_id,
+                controlEpoch:op.expected_epoch+1,stopped:true})
             this.db.prepare('UPDATE room_rooms SET roster_version=roster_version+1 WHERE id=?').run(roomId)
         })()
     }
@@ -350,6 +445,20 @@ export class RoomNativeLifecycleStore {
             } | undefined
         return row ? { lifecycle: row.lifecycle, revision: row.context_policy_revision,archivedAt:row.archived_at,
             contextPolicy: RoomContextPolicySchema.parse(JSON.parse(row.context_policy_json)) } : null
+    }
+
+    /** Read only the policy belonging to this exact namespace/HAPI/native binding. */
+    getSessionContextPolicy(namespace: string, sessionId: string) {
+        const row = this.db.prepare(`SELECT n.native_session_key,p.context_policy_revision,p.context_policy_json
+            FROM room_native_agent_profiles p JOIN room_rooms r ON r.id=p.room_id
+            JOIN room_members m ON m.id=p.member_id AND m.room_id=p.room_id
+            JOIN room_native_task_reservations n ON n.member_id=m.id AND n.room_id=m.room_id
+            WHERE r.namespace=? AND m.session_id=? AND n.hapi_session_id=m.session_id
+            AND n.provider='codex' AND n.native_session_key IS NOT NULL
+            AND m.state!='removed' AND p.archived_at IS NULL AND r.lifecycle_state='active'`)
+            .get(namespace, sessionId) as { native_session_key: string; context_policy_revision: number; context_policy_json: string } | undefined
+        return row ? { nativeSessionId: row.native_session_key, revision: row.context_policy_revision,
+            policy: RoomContextPolicySchema.parse(JSON.parse(row.context_policy_json)) } : null
     }
 
     /** Task archival pauses Room participation without ending the native conversation. */
@@ -441,6 +550,9 @@ export class RoomNativeLifecycleStore {
             if(member.kind==='manager')throw new RoomConflictError('Manager cannot be archived')
             if(profile.archive_command_id===commandId&&profile.archived_at!==null&&member.control_epoch===expectedEpoch)
                 return {archived:false,controlEpoch:member.control_epoch}
+            if(profile.archived_at!==null&&member.control_epoch===expectedEpoch&&member.state==='offline'&&member.automation_held&&
+                this.db.prepare("SELECT 1 FROM room_native_member_operations WHERE room_id=? AND member_id=? AND state='stopped' AND expected_epoch=?").get(roomId,memberId,expectedEpoch-1))
+                return {archived:false,controlEpoch:member.control_epoch}
             if(member.control_epoch!==expectedEpoch||member.state!=='offline'||!member.automation_held||profile.archived_at!==null)
                 throw new RoomConflictError('Agent is not precisely stopped at this epoch')
             if(!this.db.prepare("SELECT 1 FROM room_native_member_operations WHERE room_id=? AND member_id=? AND state='stopped' AND expected_epoch=?")
@@ -454,6 +566,7 @@ export class RoomNativeLifecycleStore {
             this.db.prepare("UPDATE room_deliveries SET state='canceled',last_error='Agent archived after verified stop',updated_at=? WHERE room_id=? AND member_id=? AND state='pending'")
                 .run(now,roomId,memberId)
             this.db.prepare('UPDATE room_rooms SET roster_version=roster_version+1 WHERE id=?').run(roomId)
+            this.recordArchive(roomId,commandId,{action:'Agent archived',memberId,controlEpoch:expectedEpoch,stopped:true})
             return {archived:true,controlEpoch:member.control_epoch}
         })()
     }
@@ -493,13 +606,15 @@ export class RoomNativeLifecycleStore {
             this.db.prepare("UPDATE room_deliveries SET state='canceled',last_error='Member removed after verified stop',updated_at=? WHERE room_id=? AND member_id=? AND state='pending'")
                 .run(now,roomId,memberId)
             this.db.prepare('UPDATE room_worker_credentials SET revoked_at=? WHERE member_id=? AND revoked_at IS NULL').run(now,memberId)
+            this.db.prepare('DELETE FROM room_pi_connections WHERE room_id=? AND member_id=?').run(roomId,memberId)
             this.db.prepare('UPDATE room_rooms SET roster_version=roster_version+1 WHERE id=?').run(roomId)
+            this.recordArchive(roomId,commandId,{action:'Agent removed',memberId,controlEpoch:expectedEpoch+1,stopped:true})
             return {removed:true}
         })()
     }
 
-    /** Manager credentials cannot set a permanent member's compaction policy. */
-    setPermanentContextPolicy(namespace: string, roomId: string, ownerUserId: number,
+    /** Only the Room owner can set a native Agent's compaction policy. */
+    setAgentContextPolicy(namespace: string, roomId: string, ownerUserId: number,
         memberId: string, expectedRevision: number, proposed: RoomContextPolicy):
         { revision: number; contextPolicy: RoomContextPolicy } {
         const contextPolicy = RoomContextPolicySchema.parse(proposed)
@@ -507,15 +622,15 @@ export class RoomNativeLifecycleStore {
             const room = this.db.prepare('SELECT owner_user_id,lifecycle_state FROM room_rooms WHERE namespace=? AND id=?')
                 .get(namespace, roomId) as { owner_user_id: number; lifecycle_state: string } | undefined
             if (!room) throw new RoomNotFoundError('Room not found')
-            if (room.owner_user_id !== ownerUserId) throw new RoomAuthorizationError('Only the Room owner can set permanent-agent context policy')
+            if (room.owner_user_id !== ownerUserId) throw new RoomAuthorizationError('Only the Room owner can set Agent context policy')
             if (room.lifecycle_state !== 'active') throw new RoomConflictError('Room is not active')
             const current = this.getAgentProfile(namespace, roomId, memberId)
-            if (!current || current.lifecycle !== 'permanent')
-                throw new RoomConflictError('Member is not a bound permanent native agent')
+            if (!current)
+                throw new RoomConflictError('Member is not a bound native agent')
             if (current.revision !== expectedRevision)
                 throw new RoomConflictError('Context policy changed', current)
             this.db.prepare(`UPDATE room_native_agent_profiles SET context_policy_json=?,
-                context_policy_revision=?,updated_at=? WHERE room_id=? AND member_id=? AND lifecycle='permanent'`)
+                context_policy_revision=?,updated_at=? WHERE room_id=? AND member_id=?`)
                 .run(JSON.stringify(contextPolicy), expectedRevision + 1, Date.now(), roomId, memberId)
             return { revision: expectedRevision + 1, contextPolicy }
         })()
@@ -534,7 +649,10 @@ export class RoomNativeLifecycleStore {
         if (!room) throw new RoomNotFoundError('Room not found')
         const row = this.db.prepare('SELECT revision,policy_json FROM room_native_delegation_policies WHERE room_id=?')
             .get(roomId) as PolicyRow | undefined
-        return row ? { revision: row.revision, policy: RoomTaskDelegationPolicySchema.parse(JSON.parse(row.policy_json)) } :
+        return row ? { revision: row.revision, policy: {
+            ...RoomTaskDelegationPolicySchema.parse(JSON.parse(row.policy_json)),
+            maxConcurrent: null, maxPerAssignment: null, maxTotal: null
+        } } :
             { revision: 0, policy: { ...ROOM_DEFAULT_DELEGATION_POLICY, allowedProviders: [...ROOM_DEFAULT_DELEGATION_POLICY.allowedProviders], allowedWorkspaceRoots: [...ROOM_DEFAULT_DELEGATION_POLICY.allowedWorkspaceRoots] } }
     }
 
@@ -563,8 +681,30 @@ export class RoomNativeLifecycleStore {
         })()
     }
 
+    getPiConnection(namespace: string, roomId: string, memberId: string): PiConnection | null {
+        const row = this.db.prepare(`SELECT p.settings_json FROM room_pi_connections p
+            JOIN room_rooms r ON r.id=p.room_id AND r.namespace=?
+            WHERE p.room_id=? AND p.member_id=?`).get(namespace, roomId, memberId) as { settings_json: string } | undefined
+        return row ? PiConnectionSchema.parse(JSON.parse(row.settings_json)) : null
+    }
+
+    piConnectionStatus(namespace: string, roomId: string, memberId: string) {
+        const connection = this.getPiConnection(namespace, roomId, memberId)
+        return connection ? publicPiConnection(connection) : null
+    }
+
+    savePiConnection(namespace: string, roomId: string, userId: number, memberId: string, raw: PiConnection): void {
+        const connection = PiConnectionSchema.parse(raw)
+        const room = this.db.prepare('SELECT owner_user_id FROM room_rooms WHERE id=? AND namespace=?').get(roomId, namespace) as {owner_user_id:number} | undefined
+        if (!room || room.owner_user_id !== userId) throw new RoomAuthorizationError('Room owner required')
+        if (!this.db.prepare("SELECT 1 FROM room_native_task_reservations WHERE room_id=? AND member_id=? AND provider='pi'").get(roomId, memberId))
+            throw new RoomNotFoundError('Pi Agent not found')
+        this.db.prepare(`INSERT INTO room_pi_connections VALUES (?,?,?) ON CONFLICT(member_id)
+            DO UPDATE SET settings_json=excluded.settings_json`).run(memberId, roomId, JSON.stringify(connection))
+    }
+
     private nextAgentName(roomId:string):string {
-        const names=['Alex','Casey','Morgan','Robin','Sam','Taylor','Jamie','Riley','Avery','Jordan','Charlie','Quinn']
+        const names=['Alex','Casey','Morgan','Robin','Taylor','Jamie','Riley','Jordan','Charlie','Oscar','Felix','Hugo','Dylan','Logan','Mason','Nolan','Owen','Leo','Henry','Jasper','Peter','Simon','Wendy','Lucy','Sophie','Ruby','Molly','Emma','Lily','Daisy']
         const used=new Set((this.db.prepare('SELECT display_name FROM room_members WHERE room_id=? UNION SELECT display_name FROM room_native_task_reservations WHERE room_id=?')
             .all(roomId,roomId) as Array<{display_name:string|null}>).map(row=>row.display_name?.toLowerCase()))
         const available=names.find(name=>!used.has(name.toLowerCase()))
@@ -576,10 +716,10 @@ export class RoomNativeLifecycleStore {
 
     /** The caller must first authenticate the credential; this rechecks its active native lease in SQL. */
     reserveTaskAgent(namespace: string, roomId: string, credentialId: string, rawRequest: RoomTaskAgentInput,
-        providerResource: 'available' | 'limited' | 'unknown'):
+        providerResource: 'available' | 'limited' | 'unknown', verifiedWorkspace?: VerifiedRoomWorkspace):
         { reservation: RoomNativeTaskReservation; inserted: boolean } {
         const request = RoomTaskAgentRequestSchema.parse(rawRequest)
-        const workspace = realpathSync(request.workspace)
+        const workspace = canonicalRoomWorkspace(request.workspace, verifiedWorkspace)
         const normalized = { ...request, workspace }
         const requestHash = hashRequest(normalized)
         return this.db.transaction(() => {
@@ -630,7 +770,9 @@ export class RoomNativeLifecycleStore {
                 }, capacity: { active: capacity.active ?? 0, inAssignment: capacity.in_assignment ?? 0,
                     total: capacity.total, providerResource } })
             if (!decision.allowed) throw new RoomConflictError(decision.reason)
-            const displayName = request.displayName ?? this.nextAgentName(roomId)
+            // Room assigns delegated names, including calls from older Managers
+            // that still send their own naming hint. The returned handle is authoritative.
+            const displayName = this.nextAgentName(roomId)
             const now = Date.now(), memberId = randomUUID(), launchNonce = randomUUID()
             this.db.prepare(`INSERT INTO room_native_task_reservations
                 (room_id,command_id,request_hash,launch_nonce,member_id,assignment_id,manager_member_id,
@@ -649,7 +791,7 @@ export class RoomNativeLifecycleStore {
 
     /** A native identity belongs to one member even after stop/archive. Pending
      * adoption also reserves it, before any provider process can be launched. */
-    savedSessionUnavailable(machineId: string, provider: 'claude'|'codex', nativeSessionId: string, fingerprint: string): boolean {
+    savedSessionUnavailable(machineId: string, provider: 'claude'|'codex'|'pi', nativeSessionId: string, fingerprint: string): boolean {
         return Boolean(this.db.prepare(`SELECT 1 FROM room_native_task_reservations
             WHERE COALESCE(machine_id,dispatch_machine_id)=? AND provider=? AND (
                 (native_session_key=? AND provider_store_fingerprint=?) OR
@@ -660,9 +802,9 @@ export class RoomNativeLifecycleStore {
     /** Owner creation uses the same durable launch/enrollment path as delegated
      * workers. An empty Manager placeholder may be adopted, never a live legacy Manager. */
     reservePermanentAgent(namespace: string, roomId: string, ownerUserId: number,
-        raw: RoomPermanentAgentRequest): { reservation: RoomNativeTaskReservation; inserted: boolean } {
+        raw: RoomPermanentAgentRequest, verifiedWorkspace?: VerifiedRoomWorkspace): { reservation: RoomNativeTaskReservation; inserted: boolean } {
         const input = RoomPermanentAgentRequestSchema.parse(raw)
-        const workspace = realpathSync(input.workspace)
+        const workspace = canonicalRoomWorkspace(input.workspace, verifiedWorkspace)
         const digest = createHash('sha256').update(JSON.stringify({ ...input, workspace })).digest('hex')
         return this.db.transaction(() => {
             const room = this.db.prepare('SELECT owner_user_id,manager_member_id,lifecycle_state FROM room_rooms WHERE namespace=? AND id=?')
@@ -706,14 +848,14 @@ export class RoomNativeLifecycleStore {
         })()
     }
 
-    reserveOwnerTaskAgent(namespace:string,roomId:string,ownerUserId:number,raw:RoomOwnerTaskAgentRequest) {
+    reserveOwnerTaskAgent(namespace:string,roomId:string,ownerUserId:number,raw:RoomOwnerTaskAgentRequest, verifiedWorkspace?: VerifiedRoomWorkspace) {
         const request=RoomOwnerTaskAgentRequestSchema.parse(raw)
         return this.db.transaction(()=>{
         const result=this.reservePermanentAgent(namespace,roomId,ownerUserId,{
             commandId:request.commandId,role:'worker',displayName:request.displayName,
             provider:request.provider,workspace:request.workspace,machineId:request.machineId,
             contextPolicy:{mode:'off'},...(request.resume?{resume:request.resume}:{})
-        })
+        }, verifiedWorkspace)
         if(!result.inserted) {
             if(result.reservation.lifecycle!=='task'||result.reservation.objective!==request.objective)
                 throw new RoomConflictError('Task command ID was used with different content')
@@ -757,7 +899,7 @@ export class RoomNativeLifecycleStore {
     reservePermanentResume(namespace:string,roomId:string,ownerUserId:number,memberId:string,
         commandId:string,expectedEpoch:number):{reservation:RoomNativeTaskReservation;inserted:boolean} {
         return this.db.transaction(()=> {
-            const room=this.db.prepare('SELECT owner_user_id,lifecycle_state FROM room_rooms WHERE namespace=? AND id=?').get(namespace,roomId) as {owner_user_id:number;lifecycle_state:string}|undefined
+            const room=this.db.prepare('SELECT owner_user_id,lifecycle_state,manager_member_id FROM room_rooms WHERE namespace=? AND id=?').get(namespace,roomId) as {owner_user_id:number;lifecycle_state:string;manager_member_id:string}|undefined
             if(!room)throw new RoomNotFoundError('Room not found')
             if(room.owner_user_id!==ownerUserId)throw new RoomAuthorizationError('Room owner required')
             if(room.lifecycle_state!=='active')throw new RoomConflictError('Room is not active')
@@ -766,7 +908,7 @@ export class RoomNativeLifecycleStore {
                 if(prior.memberId!==memberId||prior.targetControlEpoch!==expectedEpoch||!prior.resume)throw new RoomConflictError('Resume command identity changed')
                 return {reservation:prior,inserted:false}
             }
-            const member=this.db.prepare('SELECT state,control_epoch,execution_backend,session_id FROM room_members WHERE id=? AND room_id=?').get(memberId,roomId) as {state:string;control_epoch:number;execution_backend:string;session_id:string|null}|undefined
+            const member=this.db.prepare('SELECT state,control_epoch,execution_backend,session_id,kind,role,display_name FROM room_members WHERE id=? AND room_id=?').get(memberId,roomId) as {state:string;control_epoch:number;execution_backend:string;session_id:string|null;kind:string;role:string;display_name:string}|undefined
             if(!member||member.state!=='offline'||member.control_epoch!==expectedEpoch||member.execution_backend!=='native-hapi'||!member.session_id)
                 throw new RoomConflictError('Resume needs a precisely stopped native member at this epoch')
             if(this.db.prepare('SELECT archived_at FROM room_native_agent_profiles WHERE room_id=? AND member_id=? AND archived_at IS NOT NULL').get(roomId,memberId))
@@ -787,8 +929,9 @@ export class RoomNativeLifecycleStore {
                 manager_generation,manager_control_epoch,policy_revision,provider,workspace,objective,expected_output,max_tokens,
                 lifecycle,agent_role,display_name,owner_user_id,context_policy_json,resume_session_id,resume_store_fingerprint,dispatch_machine_id,state,created_at,updated_at)
                 VALUES (?,?,?,?,?,?,?,?,0,?,0,?,?,?,'',0,?,?,?,?,?,?,?,?,'reserved',?,?)`)
-                .run(roomId,commandId,createHash('sha256').update(JSON.stringify({memberId,expectedEpoch})).digest('hex'),randomUUID(),memberId,expectedEpoch,old.assignment_id,old.manager_member_id,
-                    expectedEpoch,old.provider,old.workspace,'Resume exact native session',old.lifecycle,old.agent_role,old.display_name,ownerUserId,
+                .run(roomId,commandId,createHash('sha256').update(JSON.stringify({memberId,expectedEpoch})).digest('hex'),randomUUID(),memberId,expectedEpoch,old.assignment_id,room.manager_member_id,
+                    expectedEpoch,old.provider,old.workspace,'Resume exact native session',old.lifecycle,
+                    member.kind==='manager'?'manager':member.role==='decision'?'decision':'worker',member.display_name,ownerUserId,
                     old.context_policy_json,old.native_session_key,old.provider_store_fingerprint,old.machine_id,now,now)
             return {reservation:this.getReservation(namespace,roomId,commandId)!,inserted:true}
         })()
@@ -944,7 +1087,10 @@ export class RoomNativeLifecycleStore {
         let metadata: Record<string, unknown>
         try { metadata = JSON.parse(row.metadata) as Record<string, unknown> }
         catch { throw new RoomConflictError('HAPI session metadata is not readable') }
-        const exactProvider = receipt.provider === 'claude'
+        const exactProvider = receipt.provider === 'pi'
+            ? metadata.piSessionId === receipt.nativeSessionKey &&
+                metadata.piStoreFingerprint === receipt.providerStoreFingerprint && metadata.piNativeIdentitySource === 'rpc-get-state'
+            : receipt.provider === 'claude'
             ? metadata.claudeSessionId === receipt.nativeSessionKey &&
                 metadata.claudeStoreFingerprint === receipt.providerStoreFingerprint &&
                 metadata.claudeNativeIdentitySource === 'sdk-session-start'
@@ -1005,6 +1151,74 @@ export class RoomNativeLifecycleStore {
         const row = this.db.prepare('SELECT * FROM room_native_task_reservations WHERE room_id=? AND command_id=?')
             .get(roomId, commandId) as ReservationRow | undefined
         return row ? mapReservation(row) : null
+    }
+
+    setupVisible(roomId: string, commandId: string): boolean {
+        const row = this.db.prepare('SELECT retry_command_id,deleted_at FROM room_native_launch_setups WHERE room_id=? AND command_id=?')
+            .get(roomId, commandId) as { retry_command_id: string | null; deleted_at: number | null } | undefined
+        return !row?.retry_command_id && !row?.deleted_at
+    }
+
+    initialSetup(namespace: string, roomId: string, owner: number, commandId: string) {
+        const room = this.db.prepare('SELECT owner_user_id FROM room_rooms WHERE namespace=? AND id=?').get(namespace,roomId) as {owner_user_id:number}|undefined
+        if (!room) throw new RoomNotFoundError('Room not found')
+        if (room.owner_user_id !== owner) throw new RoomAuthorizationError('Room owner required')
+        const r = this.getReservation(namespace,roomId,commandId)
+        const delegated = r?.ownerUserId === null && r.lifecycle === 'task' && r.agentRole === 'worker'
+        if (!r || (r.ownerUserId !== owner && !delegated) || r.agentRole === 'manager' || r.resume || r.nativeSessionKey || r.hapiSessionId ||
+            !['reserved','starting','unknown_attempt','failed','blocked'].includes(r.state))
+            throw new RoomConflictError('Only an unconnected Agent setup can be changed')
+        return r
+    }
+
+    settleInitialFailure(namespace: string, raw: RoomNativeInitialFailureProof) {
+        const proof = RoomNativeInitialFailureProofSchema.parse(raw)
+        return this.db.transaction(() => {
+            const r = this.getReservation(namespace,proof.roomId,proof.commandId)
+            if (!r || proof.namespace !== namespace || r.resume || r.hapiSessionId || r.nativeSessionKey ||
+                !['starting','unknown_attempt','failed'].includes(r.state) || r.memberId !== proof.memberId ||
+                r.launchNonce !== proof.launchNonce || r.provider !== proof.provider || r.workspace !== proof.workspace ||
+                r.dispatchMachineId !== proof.machineId) throw new RoomConflictError('Initial failure proof changed launch identity')
+            this.db.prepare(`INSERT INTO room_native_launch_setups(room_id,command_id,failure_proof_json) VALUES (?,?,?)
+                ON CONFLICT(room_id,command_id) DO UPDATE SET failure_proof_json=excluded.failure_proof_json`).run(r.roomId,r.commandId,JSON.stringify(proof))
+            return r.state === 'failed' ? r : this.transition(r.roomId,r.commandId,r.state,'failed')
+        })()
+    }
+
+    setupRetry(namespace: string, roomId: string, commandId: string) {
+        const row = this.db.prepare('SELECT retry_command_id FROM room_native_launch_setups WHERE room_id=? AND command_id=?')
+            .get(roomId,commandId) as {retry_command_id:string|null}|undefined
+        return row?.retry_command_id ? this.getReservation(namespace,roomId,row.retry_command_id) : null
+    }
+
+    retryInitialSetup(namespace: string, roomId: string, owner: number, commandId: string,
+        request: RoomPermanentAgentRequest, connection: PiConnection | null, verified: VerifiedRoomWorkspace) {
+        return this.db.transaction(() => {
+            const previous = this.initialSetup(namespace,roomId,owner,commandId)
+            const existing = this.setupRetry(namespace,roomId,commandId)
+            if (existing) return {reservation:existing,inserted:false}
+            if (previous.state !== 'failed' || !this.setupVisible(roomId,commandId) || request.role !== previous.agentRole || request.provider !== previous.provider)
+                throw new RoomConflictError('Check the previous startup before retrying')
+            const result = previous.lifecycle === 'task'
+                ? this.reserveOwnerTaskAgent(namespace,roomId,owner,{commandId:request.commandId,provider:request.provider,displayName:request.displayName,
+                    workspace:request.workspace,machineId:request.machineId,objective:previous.objective},verified)
+                : this.reservePermanentAgent(namespace,roomId,owner,request,verified)
+            if (!result.inserted) throw new RoomConflictError('Retry command belongs to a different setup')
+            if (connection) this.savePiConnection(namespace,roomId,owner,result.reservation.memberId,connection)
+            this.db.prepare('UPDATE room_native_launch_setups SET retry_command_id=? WHERE room_id=? AND command_id=?').run(request.commandId,roomId,commandId)
+            this.db.prepare('DELETE FROM room_pi_connections WHERE room_id=? AND member_id=?').run(roomId,previous.memberId)
+            return result
+        })()
+    }
+
+    deleteInitialSetup(namespace: string, roomId: string, owner: number, commandId: string) {
+        return this.db.transaction(() => {
+            const r = this.initialSetup(namespace,roomId,owner,commandId)
+            if (r.state !== 'failed' || this.setupRetry(namespace,roomId,commandId)) throw new RoomConflictError('Check the previous startup before deleting')
+            this.db.prepare('UPDATE room_native_launch_setups SET deleted_at=COALESCE(deleted_at,?) WHERE room_id=? AND command_id=?').run(Date.now(),roomId,commandId)
+            this.db.prepare('DELETE FROM room_pi_connections WHERE room_id=? AND member_id=?').run(roomId,r.memberId)
+            return {deleted:true}
+        })()
     }
 
     private transition(roomId: string, commandId: string, before: RoomNativeTaskState,

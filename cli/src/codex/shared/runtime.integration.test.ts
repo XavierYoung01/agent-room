@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { NATIVE_ROOM_PROTOCOL_VERSION } from '@/rooms/nativeInstructions';
 import type { AgentState, Metadata } from '@/api/types';
 import type { ApiSessionClient } from '@/api/apiSession';
 import { CodexAppServerClient } from '../codexAppServerClient';
@@ -10,9 +11,11 @@ import { initializeSharedClient } from './launch';
 import { record } from './gateway';
 import { isProcessAlive } from '@/utils/process';
 
-const state = vi.hoisted(() => ({ home: '', sessions: new Map<string, MockSession>(), beforeBootstrap: undefined as (() => Promise<void>) | undefined }));
+const state = vi.hoisted(() => ({ home: '', sessions: new Map<string, MockSession>(), room:false,beforeBootstrap: undefined as (() => Promise<void>) | undefined }));
 class MockSession {
     readonly sessionId = randomUUID();
+    get nativeRoomEnrollment(){return state.room?{}:null;}
+    roomMessageReads={confirmNativeInput:async()=>{},observeCodex:()=>{}};
     state: AgentState = { requests: { 'old-worker': { tool: 'request_user_input', arguments: {}, createdAt: 0 } } }; metadata: Metadata;
     messages: unknown[] = []; consumed: string[] = []; dead = false;
     user?: (message: { content: { text: string } }, id?: string) => void;
@@ -47,7 +50,7 @@ vi.mock('../utils/buildHapiMcpBridge', () => ({ buildHapiMcpBridge: async () => 
 
 // Explicit opt-in: installed official binary, entirely isolated CODEX_HOME, mock Responses API only.
 describe.skipIf(process.env.HAPI_RUN_SHARED_CODEX_TESTS !== '1')('installed Codex shared runtime', () => {
-    afterEach(() => { vi.unstubAllEnvs(); state.sessions.clear(); state.beforeBootstrap = undefined; });
+    afterEach(() => { vi.unstubAllEnvs(); state.sessions.clear(); state.beforeBootstrap = undefined; state.room=false; });
     it('rejects a child ID before creating a HAPI binding or calling native resume', async () => {
         const home = await mkdtemp('/tmp/hapi-shared-child-'); state.home = home;
         const ch = join(home, 'codex'); await mkdir(ch);
@@ -69,6 +72,25 @@ describe.skipIf(process.env.HAPI_RUN_SHARED_CODEX_TESTS !== '1')('installed Code
                 .rejects.toThrow('Cannot cold-resume a child agent independently');
             expect(ready).not.toHaveBeenCalled(); expect(state.sessions.size).toBe(0);
             expect(requests.mock.calls.some(([method]) => method === 'thread/resume')).toBe(false);
+        } finally { requests.mockRestore(); await rm(home, { recursive: true, force: true }); }
+    }, 30_000);
+    it('blocks a Room resume with a loaded native thread before changing the HAPI binding', async () => {
+        const home = await mkdtemp('/tmp/hapi-room-resume-'); state.home = home;
+        const ch = join(home, 'codex'); await mkdir(ch);
+        await writeFile(join(ch, 'config.toml'), 'model="mock-model"\nmodel_provider="mock"\n[model_providers.mock]\nname="No calls"\nbase_url="http://127.0.0.1:1/v1"\nwire_api="responses"\nrequires_openai_auth=false\n[analytics]\nenabled=false\n[feedback]\nenabled=false\n');
+        vi.stubEnv('CODEX_HOME', ch); vi.stubEnv('HOME', home); vi.stubEnv('HAPI_NATIVE_ROOM_BINDING', 'private-fixture');
+        const original = CodexAppServerClient.prototype.request;
+        const requests = vi.spyOn(CodexAppServerClient.prototype, 'request').mockImplementation(function<T>(this: CodexAppServerClient, method: string, params?: unknown): Promise<T> {
+            if (method === 'thread/read') return Promise.resolve({ thread: { id: 'external', parentThreadId: null } } as T);
+            if (method === 'thread/loaded/list') return Promise.resolve({ data: ['external'], nextCursor: null } as T);
+            return original.call(this, method, params) as Promise<T>;
+        });
+        const ready = vi.fn(), bootstrap = vi.fn(); state.beforeBootstrap = bootstrap;
+        try {
+            const { runSharedRuntime } = await import('./runtime');
+            await expect(runSharedRuntime({ workingDirectory: home, resumeSessionId: 'external' }, ready)).rejects.toThrow('already loaded');
+            expect(bootstrap).not.toHaveBeenCalled(); expect(ready).not.toHaveBeenCalled();
+            expect(requests.mock.calls.some(([method]) => method === 'thread/resume' || method === 'thread/inject_items')).toBe(false);
         } finally { requests.mockRestore(); await rm(home, { recursive: true, force: true }); }
     }, 30_000);
     it.each(['abort', 'failure'])('cleans up the native engine and partial roots on startup %s', async outcome => {
@@ -97,7 +119,8 @@ describe.skipIf(process.env.HAPI_RUN_SHARED_CODEX_TESTS !== '1')('installed Code
             }
         } finally { release(); abort.abort(); await running.catch(() => {}); await rm(home, { recursive: true, force: true }); }
     }, 30_000);
-    it('binds empty roots, exchanges messages, isolates /new, and archives only the selected root', async () => {
+    it.each([false,true])('binds roots and preserves Room instructions through native subscriptions (Room=%s)', async room => {
+        state.room=room;
         const home = await mkdtemp('/tmp/hapi-shared-test-'); state.home = home;
         const ch = join(home, 'codex'); const cwd = join(home, 'work'); await mkdir(ch); await mkdir(cwd);
         const modelRequests: unknown[] = [];
@@ -123,7 +146,17 @@ describe.skipIf(process.env.HAPI_RUN_SHARED_CODEX_TESTS !== '1')('installed Code
         let ready!: (value: import('./runtime').RuntimeReady) => void;
         const readiness = new Promise<import('./runtime').RuntimeReady>(resolve => { ready = resolve; });
         const abort = new AbortController();
-        const running = runSharedRuntime({ workingDirectory: cwd }, ready, abort.signal);
+        let adoptedId:string|undefined;
+        if(room){
+            const {resolveSharedCodex}=await import('./launch');
+            const seed=new CodexAppServerClient({cwd,command:resolveSharedCodex()});
+            try{await initializeSharedClient(seed);adoptedId=String(record(record(await seed.request('thread/start',{cwd,developerInstructions:'OLD_UNRELATED_SESSION_RULE'})).thread).id);
+                await seed.request('turn/start',{threadId:adoptedId,input:[{type:'text',text:'Private prior history',text_elements:[]}]});
+                await vi.waitFor(()=>expect(modelRequests).toHaveLength(1),{timeout:8000});
+                await vi.waitFor(async()=>{const t=record(record(await seed.request('thread/read',{threadId:adoptedId,includeTurns:true})).thread);expect(record((t.turns as unknown[]).at(-1)).status).toBe('completed')},{timeout:8000});
+            }finally{await seed.disconnect();}modelRequests.length=0;
+        }
+        const running = runSharedRuntime({ workingDirectory: cwd,...(adoptedId?{resumeSessionId:adoptedId}:{}) }, ready, abort.signal);
         const clients: CodexAppServerClient[] = [];
         let roots: string[] = [];
         try {
@@ -135,7 +168,7 @@ describe.skipIf(process.env.HAPI_RUN_SHARED_CODEX_TESTS !== '1')('installed Code
             expect(nativeThreadId).toBe(initial);
             const resumed = record(await first.request('thread/resume', { threadId: initial }));
             await second.request('thread/resume', { threadId: initial });
-            expect(record(resumed.thread).turns).toEqual([]); expect(modelRequests).toHaveLength(0);
+            expect((record(resumed.thread).turns as unknown[]).length).toBe(room?1:0); expect(modelRequests).toHaveLength(0);
             expect(state.sessions.size).toBe(1);
             const web = state.sessions.get(sessionId)!;
             expect(web.metadata.codexStoreFingerprint).toMatch(/^[0-9a-f]{64}$/);
@@ -144,6 +177,7 @@ describe.skipIf(process.env.HAPI_RUN_SHARED_CODEX_TESTS !== '1')('installed Code
             web.user?.({ content: { text: 'HELLO FROM WEB' } }, 'web-1');
             await vi.waitFor(() => expect(web.consumed).toContain('web-1'), { timeout: 15_000 });
             await vi.waitFor(() => expect(web.messages).toContainEqual(expect.objectContaining({ type: 'message', message: 'MOCK ANSWER' })), { timeout: 15_000 });
+            if(room){const request=JSON.stringify(modelRequests[0]);expect({protocol:request.includes('agent_room_protocol'),oldRule:request.includes('OLD_UNRELATED_SESSION_RULE')}).toEqual({protocol:true,oldRule:true});expect(request).toContain('room_post');expect(web.metadata.nativeRoomProtocolVersion).toBe(NATIVE_ROOM_PROTOCOL_VERSION);}
             const newResponse = record(await first.request('thread/start', { cwd }));
             const next = String(record(newResponse.thread).id); roots.push(next);
             expect(next).not.toBe(initial); expect(state.sessions.size).toBe(2);
@@ -159,6 +193,7 @@ describe.skipIf(process.env.HAPI_RUN_SHARED_CODEX_TESTS !== '1')('installed Code
                 expect(usageModels).toContain('mock-model');
                 expect(usageModels).toContain('second-mock');
             }, { timeout: 15_000 });
+            if(room)expect(JSON.stringify(modelRequests.at(-1)).includes('agent_room_protocol')).toBe(true);
             await first.disconnect(); expect(web.dead).toBe(false);
             await second.request('thread/archive', { threadId: initial }); roots = [];
             await running;

@@ -44,6 +44,9 @@
 }
 
 @layer components {
+    /* Match adjacent Room rows across font scaling and touch-sized controls. */
+    .ui-room-panel-header { min-height: calc(max(36px, var(--ui-control-height)) + .75rem + 1px); }
+
     /* Clip child surfaces at all four corners, including narrow screens. */
     .ui-workspace-dialog {
         position: fixed;
@@ -180,11 +183,16 @@
 .room-supervision-avatar { color: var(--app-fg); }
 .room-message-system { background: color-mix(in srgb, var(--app-hint) 6%, var(--app-bg)); }
 
-.room-working-avatar { position: relative; display: inline-flex; }
-.room-working-avatar::after { content: ''; position: absolute; inset: -3px; border: 2px solid var(--ui-success); border-radius: 50%; pointer-events: none; animation: room-working-pulse 1.6s ease-in-out infinite; }
+/* Keep the maximum pulse inside its own layout slot, including at wraps. */
+.room-working-avatar { position: relative; display: inline-flex; flex-shrink: 0; padding: 6px; }
+.room-working-avatar::after { content: ''; position: absolute; inset: 3px; border: 2px solid var(--ui-success); border-radius: 50%; pointer-events: none; animation: room-working-pulse 1.6s ease-in-out infinite; }
+/* The 6px dot peaks at 7.08px: reserve an 8px slot before text truncation. */
+.room-status-dot { display: inline-flex; width: 8px; height: 8px; flex-shrink: 0; align-items: center; justify-content: center; }
 .room-working-dot { animation: room-working-pulse 1.6s ease-in-out infinite; }
 @keyframes room-working-pulse { 0%, 100% { opacity: .55; transform: scale(1); } 50% { opacity: 1; transform: scale(1.18); } }
-@media (prefers-reduced-motion: reduce) { .room-working-avatar::after, .room-working-dot { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .room-working-avatar::after, /* The 6px dot peaks at 7.08px: reserve an 8px slot before text truncation. */
+.room-status-dot { display: inline-flex; width: 8px; height: 8px; flex-shrink: 0; align-items: center; justify-content: center; }
+.room-working-dot { animation: none; } }
 
 /* One composer appearance for Room, native Agent chat and settings previews. */
 .chat-composer-surface { position: relative; border-radius: 20px; background: var(--app-secondary-bg); }

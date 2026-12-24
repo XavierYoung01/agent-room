@@ -104,3 +104,57 @@ it('saves an explicit native session title and allows online legacy wrappers thr
     cleanup();render(<NativeAgentSettings member={member} busy={false} workspace="/private" delegation={delegation} {...callbacks} onSessionRename={onSessionRename}/>);
     expect((screen.getByRole('textbox',{name:'Session name'}) as HTMLInputElement).disabled).toBe(false);expect(screen.queryByText('Resume this Agent to rename its session.')).toBeNull();
 });
+
+it('hydrates a late native title without overwriting edits; a null native title clears stale metadata',()=>{
+    const callbacks={onConfig:vi.fn(),onContext:vi.fn(),onDelegation:vi.fn(),onRelease:vi.fn(),onStop:vi.fn(),onSessionRename:vi.fn()}
+    const props={member,busy:false,workspace:'/private',delegation,...callbacks}
+    const view=render(<NativeAgentSettings {...props} sessionName={{loading:true,error:false}}/>)
+    const field=screen.getByRole('textbox',{name:'Session name'}) as HTMLInputElement
+    view.rerender(<NativeAgentSettings {...props} sessionName={{title:'Real native title',loading:false,error:false}}/>)
+    expect(field.value).toBe('Real native title')
+    fireEvent.change(field,{target:{value:'My draft'}})
+    view.rerender(<NativeAgentSettings {...props} sessionName={{title:'Externally renamed',loading:false,error:false}}/>)
+    expect(field.value).toBe('My draft')
+    fireEvent.click(field.parentElement!.querySelector('button')!)
+    expect(callbacks.onSessionRename).toHaveBeenCalledWith('My draft')
+    view.rerender(<NativeAgentSettings {...props} sessionName={{title:'My draft',loading:false,error:false}}/>)
+    view.rerender(<NativeAgentSettings {...props} sessionName={{title:'Another native title',loading:false,error:false}}/>)
+    expect(field.value).toBe('Another native title')
+    view.rerender(<NativeAgentSettings {...props} sessionName={{title:null,loading:false,error:false}}/>)
+    expect(field.value).toBe('')
+    view.rerender(<NativeAgentSettings {...props} sessionName={{loading:false,error:true}}/>)
+    expect(screen.getByText('Session name unavailable.')).toHaveAttribute('role','status')
+})
+
+it('exposes the same independent automatic compact slider for a task Agent',()=>{
+ const task={...member,kind:'worker' as const,profile:{...member.profile!,lifecycle:'task' as const,contextPolicy:{mode:'off' as const}}}
+ const c=mount(task)
+ expect(screen.queryByRole('switch',{name:'Agent delegation'})).toBeNull()
+ const slider=screen.getByRole('slider',{name:'Compaction threshold'}) as HTMLInputElement
+ expect(slider.disabled).toBe(true)
+ fireEvent.click(screen.getByRole('switch',{name:'Automatic compact'}))
+ for(const threshold of [40,65,100]){
+  fireEvent.change(slider,{target:{value:String(threshold)}})
+  fireEvent.click(screen.getByRole('button',{name:'Save'}))
+  expect(c.onContext).toHaveBeenLastCalledWith({mode:'automatic',triggerPercent:threshold,reserveTokens:8000})
+ }
+ fireEvent.click(screen.getByRole('switch',{name:'Automatic compact'}));fireEvent.click(screen.getByRole('button',{name:'Save'}))
+ expect(c.onContext).toHaveBeenLastCalledWith({mode:'off'})
+})
+it('preserves a task Agent saved threshold and disables editing while a request is pending',()=>{
+ const task={...member,kind:'worker' as const,profile:{...member.profile!,lifecycle:'task' as const,contextPolicy:{mode:'automatic' as const,triggerPercent:68,reserveTokens:12000}}}
+ mount(task,true)
+ expect(screen.getByRole('switch',{name:'Automatic compact'})).toBeChecked()
+ expect(screen.getByRole('switch',{name:'Automatic compact'})).toBeDisabled()
+ expect(screen.getByRole('slider',{name:'Compaction threshold'})).toHaveValue('68')
+ expect(screen.getByRole('slider',{name:'Compaction threshold'})).toBeDisabled()
+ expect(screen.getByRole('button',{name:'Save'})).toBeDisabled()
+})
+
+it('distinguishes a saved Codex threshold from a matching applied native snapshot',()=>{
+ const codex={...member,provider:'codex',profile:{...member.profile!,contextPolicy:{mode:'automatic' as const,triggerPercent:80,reserveTokens:8000}},session:{...member.session!,model:'mock',metadata:{codexSessionId:'native'}}} as NativeRoomMember
+ mount(codex);expect(screen.getByText('Native threshold updates on normal resume.')).toBeInTheDocument();cleanup()
+ const applied:NativeRoomMember={...codex,session:{...codex.session!,metadata:{...codex.session!.metadata!,nativeRoomCompactConfig:{nativeSessionId:'native',model:'mock',policyRevision:3,tokenLimit:206720,source:'cold-resume' as const}}}}
+ mount(applied);expect(screen.getByText('Native threshold active')).toBeInTheDocument();cleanup()
+ mount({...applied,session:{...applied.session!,model:'different'}});expect(screen.getByText('Native threshold updates on normal resume.')).toBeInTheDocument()
+})

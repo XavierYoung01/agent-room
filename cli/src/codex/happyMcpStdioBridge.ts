@@ -16,7 +16,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { z } from 'zod';
-import { ROOM_TOOL_SCHEMAS } from '@/rooms/roomMcp';
+import { mirrorRoomMcpTools } from '@/rooms/mirrorRoomMcp';
 import { DISPLAY_IMAGE_PROMPT_CURSOR, DISPLAY_MEDIA_PROMPT_CURSOR, DISPLAY_VIDEO_PROMPT_CURSOR } from '@/modules/common/displayImagePrompt';
 import {
   INSPECT_PEER_TOOL_DESCRIPTION,
@@ -31,7 +31,8 @@ const DEFAULT_TOOL_NAMES = ['change_title', 'display_image', 'display_video', 'd
 // tools automatically. Keep the native Room contract available to Codex.
 
 
-function parseArgs(argv: string[]): { url: string | null; toolNames: Set<string> } {
+function parseArgs(argv: string[]): { url: string | null; toolNames: Set<string>; liveRoomTools:boolean } {
+  let liveRoomTools = false;
   let url: string | null = null;
   let toolNames = new Set(DEFAULT_TOOL_NAMES);
   for (let i = 0; i < argv.length; i++) {
@@ -39,18 +40,20 @@ function parseArgs(argv: string[]): { url: string | null; toolNames: Set<string>
     if (a === '--url' && i + 1 < argv.length) {
       url = argv[i + 1];
       i++;
+    } else if (a === '--room-tools-live') {
+      liveRoomTools = true;
     } else if (a === '--tools' && i + 1 < argv.length) {
       toolNames = new Set(argv[i + 1].split(',').map((name) => name.trim()).filter(Boolean));
       i++;
     }
   }
-  return { url, toolNames };
+  return { url, toolNames, liveRoomTools };
 }
 
 export async function runHappyMcpStdioBridge(argv: string[]): Promise<void> {
   try {
     // Resolve target HTTP MCP URL
-    const { url: urlFromArgs, toolNames } = parseArgs(argv);
+    const { url: urlFromArgs, toolNames, liveRoomTools } = parseArgs(argv);
     const baseUrl = urlFromArgs || process.env.HAPI_HTTP_MCP_URL || '';
 
     if (!baseUrl) {
@@ -324,24 +327,8 @@ export async function runHappyMcpStdioBridge(argv: string[]): Promise<void> {
       );
     }
 
-    for (const name of toolNames) {
-      if (!name.startsWith('room_')) continue;
-      const schema = ROOM_TOOL_SCHEMAS[name as keyof typeof ROOM_TOOL_SCHEMAS];
-      if (!schema) throw new Error(`Unsupported Room MCP tool: ${name}`);
-      server.registerTool<any, any>(name, {
-        title: name.replaceAll('_', ' '),
-        description: name === 'room_post'
-          ? 'Post a visible reply to the current Agent Room. Native-session text is not a Room reply. Use to handles and optional replyTo message number; no Room or command ID is needed. After uncertainty use room_operations and the same retry handle. End text with [需处理] or [仅通知].'
-          : `Agent Room ${name.slice(5).replaceAll('_', ' ')}. This tool is bound to the current Room member credential.`,
-        inputSchema: schema as z.ZodTypeAny,
-      }, async (args: Record<string, unknown>) => {
-        try {
-          const client = await ensureHttpClient();
-          return await client.callTool({ name, arguments: args }) as any;
-        } catch (error) {
-          return { content: [{ type: 'text' as const, text: `Room tool unavailable: ${error instanceof Error ? error.message : String(error)}` }], isError: true };
-        }
-      });
+    if ([...toolNames].some(name => name.startsWith('room_'))) {
+      await mirrorRoomMcpTools(server, await ensureHttpClient(), liveRoomTools ? undefined : toolNames);
     }
 
     // Start STDIO transport

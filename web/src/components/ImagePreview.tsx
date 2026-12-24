@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent, type ReactNode, type SyntheticEvent, type WheelEvent } from 'react'
 import { CloseIcon } from '@/components/icons'
+import * as Dialog from '@radix-ui/react-dialog'
 
 const MIN_IMAGE_SCALE = 0.25
 const MAX_IMAGE_SCALE = 8
@@ -43,6 +44,7 @@ export function ImagePreview(props: {
     onTriggerClick?: (event: MouseEvent<HTMLButtonElement>) => void
 }) {
     const [viewerOpen, setViewerOpen] = useState(false)
+    const triggerRef = useRef<HTMLButtonElement>(null)
     const [previewImages, setPreviewImages] = useState<PreviewImage[]>([])
     const [previewIndex, setPreviewIndex] = useState(0)
     const [scale, setScale] = useState(1)
@@ -238,9 +240,6 @@ export function ImagePreview(props: {
         if (!viewerOpen) return
 
         const handleKeyDown = (event: KeyboardEvent) => {
-            if (event.key === 'Escape') {
-                closeViewer()
-            }
             if (event.key === '0') {
                 resetView()
             }
@@ -272,6 +271,7 @@ export function ImagePreview(props: {
     return (
         <>
             <button
+                ref={triggerRef}
                 type="button"
                 onPointerDown={handleTriggerPointerDown}
                 onMouseDown={stopEvent}
@@ -297,14 +297,17 @@ export function ImagePreview(props: {
             </button>
 
             {viewerOpen ? (
-                <div
-                    className="fixed inset-0 z-50 flex flex-col bg-black/90 text-white"
-                    role="dialog"
-                    aria-modal="true"
+                <Dialog.Root open onOpenChange={open => { if (!open) closeViewer() }}><Dialog.Portal>
+                <Dialog.Overlay className="fixed inset-0 z-[60] bg-black/70" />
+                <Dialog.Content
+                    className="fixed inset-2 z-[70] flex min-h-0 min-w-0 flex-col overflow-hidden rounded-xl bg-black/95 text-white sm:inset-4"
+                    aria-describedby={undefined}
+                    aria-labelledby={undefined}
                     aria-label={activePreview.label}
+                    onCloseAutoFocus={event => { event.preventDefault(); triggerRef.current?.focus() }}
                 >
                     <div className="flex items-center gap-2 border-b border-white/10 bg-black/50 px-3 pb-2 pt-[calc(env(safe-area-inset-top)+0.5rem)]">
-                        <div className="min-w-0 flex-1 truncate text-sm font-medium">{activePreview.fileName}</div>
+                        <Dialog.Title className="min-w-0 flex-1 truncate text-sm font-medium">{activePreview.fileName}</Dialog.Title>
                         {hasMultiplePreviews ? (
                             <>
                                 <button
@@ -380,14 +383,14 @@ export function ImagePreview(props: {
                             src={activePreview.src}
                             alt={activePreview.label}
                             draggable={false}
-                            className="absolute left-1/2 top-1/2 max-h-[90vh] max-w-[90vw] select-none object-contain"
+                            className="absolute left-1/2 top-1/2 max-h-full max-w-full select-none object-contain"
                             style={{
                                 transform: `translate(calc(-50% + ${offset.x}px), calc(-50% + ${offset.y}px)) scale(${scale})`,
                                 transformOrigin: 'center center'
                             }}
                         />
                     </div>
-                </div>
+                </Dialog.Content></Dialog.Portal></Dialog.Root>
             ) : null}
         </>
     )

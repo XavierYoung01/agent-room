@@ -30,6 +30,8 @@ export interface SpawnSessionOptions {
     forkSession?: boolean
     /** Runner-internal post-create containment revalidation. Never serialized. */
     validateDirectory?: (path: string) => Promise<boolean>
+    /** Runner-internal OS exit notification, including exits after a launch timeout. Never serialized. */
+    onInitialProcessExit?: (pid: number) => void
     /** Runner-private launch identity; contains no Room credential. */
     nativeRoomTask?: RoomNativeTaskProcessBinding
 }
@@ -42,4 +44,7 @@ export type SpawnSessionResult =
         errorMessage: string
         code?: 'agent_unavailable' | 'outside_workspace_roots'
         agent?: AgentFlavor
+        /** Runner-private proof, emitted only from the OS child exit event. */
+        nativeInitialExit?: { pid: number }
+        nativeNotStarted?: true
     }

@@ -1,3 +1,4 @@
+import { VoiceInputErrorNotice } from '@/components/ChatInput/VoiceInputErrorNotice'
 import { ChatComposerSurface, composerEditorClass } from '@/components/ChatInput/ChatComposerSurface'
 import {
     getCodexCollaborationModeOptions,
@@ -10,6 +11,7 @@ import { flushTapSync } from '@assistant-ui/tap'
 import {
     type ChangeEvent as ReactChangeEvent,
     type ClipboardEvent as ReactClipboardEvent,
+    type CompositionEvent as ReactCompositionEvent,
     type FormEvent as ReactFormEvent,
     type KeyboardEvent as ReactKeyboardEvent,
     type MutableRefObject,
@@ -323,6 +325,8 @@ export function HappyComposer(props: {
     onServiceTierChange?: (serviceTier: string | null) => void
     onSwitchToRemote?: () => void
     onAbortRequest?: () => Promise<void>
+    /** Room owns the complete Agent settings dialog. */
+    onOpenSettings?: () => void
     onTerminal?: () => void
     terminalUnsupported?: boolean
     autocompletePrefixes?: string[]
@@ -557,6 +561,7 @@ export function HappyComposer(props: {
     }, [props.sendSettlement])
 
     const textareaRef = useRef<HTMLTextAreaElement>(null)
+    const composingRef = useRef(false)
     const richInputRef = useRef<RichComposerInputHandle>(null)
     const settingsButtonRef = useRef<HTMLButtonElement>(null)
     const modelValueButtonRef = useRef<HTMLButtonElement>(null)
@@ -783,8 +788,9 @@ export function HappyComposer(props: {
     }, [attachments])
 
     useEffect(() => {
-        if (richMentionsEnabled) {
-            // Rich input owns mirror text + selection via onMirrorChange.
+        if (richMentionsEnabled || composingRef.current) {
+            // Rich input owns its mirror. During plain-text composition the
+            // local DOM edit is authoritative over delayed runtime echoes.
             return
         }
         setInputState((prev) => {
@@ -1177,7 +1183,7 @@ export function HappyComposer(props: {
         const key = e.key
 
         // Avoid intercepting IME composition keystrokes (Enter, arrows, etc.)
-        if (e.nativeEvent.isComposing) {
+        if (e.nativeEvent.isComposing || composingRef.current || e.nativeEvent.keyCode === 229) {
             return
         }
 
@@ -1303,6 +1309,13 @@ export function HappyComposer(props: {
         setInputState({ text: e.target.value, selection })
         handleUserEdit()
     }, [handleUserEdit])
+
+    const handleCompositionStart = useCallback(() => { composingRef.current = true }, [])
+    const handleCompositionEnd = useCallback((event: ReactCompositionEvent<HTMLTextAreaElement>) => {
+        composingRef.current = false
+        const target = event.currentTarget
+        setInputState({ text: target.value, selection: { start: target.selectionStart, end: target.selectionEnd } })
+    }, [])
 
     const handleSelect = useCallback((e: ReactSyntheticEvent<HTMLTextAreaElement>) => {
         const target = e.target as HTMLTextAreaElement
@@ -1522,7 +1535,8 @@ export function HappyComposer(props: {
     const showModelAreaSettings = showModelSettings || showModelEffortSettings || showModelReasoningEffortSettings || showEffortSettings
     const showOtherSettings = showFastModeSettings || showCollaborationSettings || showCopilotAgentModeSettings
     const showSettingsButton = Boolean(
-        showCollaborationSettings
+        props.onOpenSettings
+        || showCollaborationSettings
         || showCopilotAgentModeSettings
         || showPermissionSettings
         || showModelSettings
@@ -1611,18 +1625,21 @@ export function HappyComposer(props: {
     // Wrapper for DOM onClick consumers: never leak the MouseEvent into the
     // `section` parameter (the gear must always open the full sheet).
     const handleGearToggle = useCallback(() => {
+        if (props.onOpenSettings) { props.onOpenSettings(); return }
         handleSettingsToggle(null)
-    }, [handleSettingsToggle])
+    }, [handleSettingsToggle, props.onOpenSettings])
 
     const handleModelValueToggle = useCallback(() => {
         if (modelEffortControlsDisabled) return
+        if (props.onOpenSettings) { props.onOpenSettings(); return }
         handleSettingsToggle('model')
-    }, [modelEffortControlsDisabled, handleSettingsToggle])
+    }, [modelEffortControlsDisabled, handleSettingsToggle, props.onOpenSettings])
 
     const handleEffortValueToggle = useCallback(() => {
         if (modelEffortControlsDisabled) return
+        if (props.onOpenSettings) { props.onOpenSettings(); return }
         handleSettingsToggle('effort')
-    }, [modelEffortControlsDisabled, handleSettingsToggle])
+    }, [modelEffortControlsDisabled, handleSettingsToggle, props.onOpenSettings])
 
     const overlayPositionClass = isExpanded
         ? 'absolute z-10 bottom-12 mb-2'
@@ -2087,7 +2104,7 @@ export function HappyComposer(props: {
     ])
 
     const shellClassName = isExpanded
-        ? `z-[60] flex min-h-0 flex-col bg-[var(--app-bg)] px-3 ${bottomPaddingClass} max-sm:fixed max-sm:inset-x-0 max-sm:top-0 max-sm:h-[var(--tg-viewport-stable-height,var(--app-viewport-height,100dvh))] max-sm:pt-[calc(0.5rem+env(safe-area-inset-top))] sm:absolute sm:inset-0 sm:pt-2`
+        ? `z-[60] flex min-h-0 flex-col bg-[var(--app-bg)] px-3 ${bottomPaddingClass} ui-viewport-fullscreen max-sm:fixed max-sm:inset-x-0 max-sm:top-0 max-sm:h-[var(--tg-viewport-stable-height,var(--app-viewport-height,100dvh))] max-sm:pt-[calc(0.5rem+env(safe-area-inset-top))] sm:absolute sm:inset-0 sm:pt-2`
         : `bg-[var(--app-bg)] px-3 ${bottomPaddingClass} pt-2`
     const innerClassName = isExpanded
         ? 'mx-auto flex min-h-0 w-full max-w-content flex-1 flex-col'
@@ -2136,11 +2153,7 @@ export function HappyComposer(props: {
                         </div>
                     ) : null}
 
-                    {dictationActive && dictation.error ? (
-                        <div role="alert" className="mb-2 rounded-md bg-[var(--app-subtle-bg)] px-3 py-2 text-sm text-red-600">
-                            {dictation.error}
-                        </div>
-                    ) : null}
+                    <VoiceInputErrorNotice error={dictationActive ? dictation.error : null} />
 
                     {sendError ? (
                         <div
@@ -2206,6 +2219,9 @@ export function HappyComposer(props: {
                                 <ComposerPrimitive.Input
                                     asChild
                                     ref={textareaRef}
+                                    value={inputState.text}
+                                    onCompositionStart={handleCompositionStart}
+                                    onCompositionEnd={handleCompositionEnd}
                                     autoFocus={!controlsDisabled && !isTouch}
                                     submitOnEnter={false}
                                     cancelOnEscape={false}
@@ -2226,6 +2242,9 @@ export function HappyComposer(props: {
                             ) : (
                                 <ComposerPrimitive.Input
                                     ref={textareaRef}
+                                    value={inputState.text}
+                                    onCompositionStart={handleCompositionStart}
+                                    onCompositionEnd={handleCompositionEnd}
                                     autoFocus={!controlsDisabled && !isTouch}
                                     placeholder={props.roomMode ? 'Message this Agent directly' : t(resolveComposerPlaceholderKey({
                                         richMentionsEnabled: false,
@@ -2270,6 +2289,7 @@ export function HappyComposer(props: {
                             onSwitch={handleSwitch}
                             voiceEnabled={voiceEnabled}
                             dictationEnabled={dictationActive}
+                            dictationStream={dictationActive ? dictation.recordingStream : null}
                             voiceStatus={effectiveVoiceStatus}
                             voiceMicMuted={dictationActive ? false : voiceMicMuted}
                             onVoiceToggle={effectiveVoiceToggle ?? (() => {})}

@@ -1,4 +1,5 @@
 import type { PermissionMode, CodexCollaborationMode } from '@hapi/protocol'
+import type { ModelApiPublic, ModelApiWrite } from '@hapi/protocol/piConnection'
 import type { AttachmentMetadata, AuthResponse, MachinesResponse, MessagesResponse, PushSubscriptionPayload, PushUnsubscribePayload, PushVapidPublicKeyResponse, VisibilityPayload, HubHealthResponse, SessionResponse } from '@/types/api'
 import type { AgyModelsResponse, CodexModelsResponse, CursorModelsResponse, DeleteUploadResponse, FileReadResponse, GrokModelsResponse, KimiModelsResponse, CopilotModelsResponse, GrokReasoningEffortResponse, MachineListDirectoryResponse, OpencodeModelsResponse, OpencodeReasoningEffortResponse, SqliteStorageUsageResponse, HubSettingsResponse, UpdateHubSettingsRequest, UsageSummaryResponse, UploadFileResponse } from '@hapi/protocol/apiTypes'
 import type { MessageDeliveryMode } from '@hapi/protocol'
@@ -247,9 +248,21 @@ export class ApiClient {
         return response.blob()
     }
 
-    async nativeRoom<T>(roomId:string,path:string,body?:unknown,method='POST'):Promise<T> {
+    async nativeRoom<T>(roomId:string,path:string,body?:unknown,method='POST',options?:Pick<RequestInit,'keepalive'>):Promise<T> {
         return this.request<T>(`/api/rooms/${encodeURIComponent(roomId)}/native/${path}`,
-            body===undefined?undefined:{method,body:JSON.stringify(body)})
+            body===undefined?options:{...options,method,body:JSON.stringify(body)})
+    }
+
+    async getModelApis(): Promise<{ apis: ModelApiPublic[] }> {
+        return this.request('/api/model-apis', { cache: 'no-store' })
+    }
+    async saveModelApi(id: string | null, input: ModelApiWrite): Promise<ModelApiPublic> {
+        return this.request(`/api/model-apis${id ? `/${encodeURIComponent(id)}` : ''}`, {
+            method: id ? 'PUT' : 'POST', body: JSON.stringify(input),
+        })
+    }
+    async deleteModelApi(id: string): Promise<{ deleted: boolean }> {
+        return this.request(`/api/model-apis/${encodeURIComponent(id)}`, { method: 'DELETE' })
     }
 
     async getRooms(): Promise<{ rooms: RoomRecord[]; deletedRooms: RoomRecord[] }> {
@@ -301,6 +314,10 @@ export class ApiClient {
 
     async createRoom(input: RoomCreateRequest): Promise<{ snapshot: RoomSnapshot; event: RoomEvent; inserted: boolean }> {
         return await this.request('/api/rooms', { method: 'POST', body: JSON.stringify(input) })
+    }
+    async getManagerSavedSessions(input:{machineId:string;provider:'claude'|'codex';workspace:string;offset:number}):Promise<{
+        sessions:Array<{nativeSessionId:string;providerStoreFingerprint:string;title:string;modifiedAt:number;unavailable?:boolean;usage?:'in_use'|'not_detected'|'unknown'}>;nextOffset:number|null}> {
+        return await this.request('/api/rooms/native/saved-sessions',{method:'POST',body:JSON.stringify(input)})
     }
 
     async getRoom(roomId: string): Promise<{ snapshot: RoomSnapshot; reachLimits: RoomReachLimitStatus[] }> {
@@ -435,6 +452,10 @@ export class ApiClient {
 
     async updateRoomSettings(roomId: string, input: { commandId: string; expectedRevision: number; autoSupervision: boolean }): Promise<{ settings: import('@hapi/protocol/rooms').RoomSettings }> {
         return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/settings`, { method: 'PUT', body: JSON.stringify(input) })
+    }
+
+    async transferRoomManager(roomId: string, input: import('@hapi/protocol/rooms').RoomManagerTransfer): Promise<unknown> {
+        return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/manager`, {method:'POST',body:JSON.stringify(input)})
     }
 
     async cancelRoomManagerSupervision(roomId: string, supervisionId: string, commandId: string): Promise<unknown> {

@@ -1,3 +1,5 @@
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { accessSync, existsSync, statSync } from 'node:fs'
 import { constants } from 'node:fs'
 import { delimiter, posix, win32 } from 'node:path'
@@ -24,6 +26,10 @@ export function getAgentLaunchCommand(
     flavor: AgentFlavor,
     env: LaunchEnvironment = process.env,
 ): string {
+    if (flavor === 'pi') {
+        const bundled = join(homedir(), 'Library/Application Support/AgentRoom/runtimes/pi/1.4.0/node_modules/.bin/pi')
+        return env.HAPI_PI_PATH?.trim() || (existsSync(bundled) ? bundled : DEFAULT_COMMANDS.pi)
+    }
     if (flavor === 'claude') return env.HAPI_CLAUDE_PATH?.trim() || DEFAULT_COMMANDS.claude
     if (flavor === 'copilot') return env.COPILOT_CLI_PATH?.trim() || DEFAULT_COMMANDS.copilot
     if (flavor === 'dsh') return env.HAPI_DSH_ACP_COMMAND?.trim() || DEFAULT_COMMANDS.dsh

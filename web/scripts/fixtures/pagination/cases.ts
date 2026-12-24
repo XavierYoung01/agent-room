@@ -137,7 +137,7 @@ function paddedAgentRun(fromSeq: number, toSeq: number): DecryptedMessage[] {
 export const paginationFixtureCases: PaginationFixtureCase[] = [
     {
         name: 'latest-page-then-sse-ingest',
-        description: 'Cold start: a latest page seeds the window, epoch, older cursor (page.nextBefore) and newest cursor (page.snapshotHead); a live SSE message appends and advances the newest cursor to its position.',
+        description: 'Cold start: REST seeds the window and verified cursors; SSE appends immediately without advancing REST coverage over potentially missing messages.',
         ops: [
             {
                 op: 'sync-tail',
@@ -387,7 +387,7 @@ export const paginationFixtureCases: PaginationFixtureCase[] = [
     },
     {
         name: 'sse-hidden-rows-advance-cursor-only',
-        description: 'SSE rows the chat pipeline hides (e.g. meta system output) are not retained in the window, but the newest cursor still advances past their position so a later tail sync does not refetch them.',
+        description: 'SSE can add visible messages and omit hidden rows, but neither certifies REST coverage; the next tail sync must start at the last verified snapshot cursor.',
         ops: [
             {
                 op: 'sync-tail',

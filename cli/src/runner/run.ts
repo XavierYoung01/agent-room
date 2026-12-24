@@ -121,6 +121,12 @@ export function releaseRecoveredSpawnDedupe(
   existingSessionIdByChildPid.delete(pid);
 }
 
+export function effectiveWebhookTimeoutMs(configuredMs: number, options: Pick<SpawnSessionOptions, 'nativeRoomTask' | 'resumeSessionId'>): number {
+  // Long Codex histories can take longer than a fresh session to replay.
+  // Keep the short default for other starts and honor a larger local override.
+  return options.nativeRoomTask && options.resumeSessionId ? Math.max(configuredMs, 120_000) : configuredMs;
+}
+
 export async function startRunner(options: { workspaceRoots?: string[] } = {}): Promise<void> {
   // We don't have cleanup function at the time of server construction
   // Control flow is:
@@ -798,7 +804,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
           await maybeCleanupWorktree('no-pid');
           return {
             type: 'error',
-            errorMessage
+            errorMessage,
+            ...(options.nativeRoomTask ? { nativeNotStarted: true as const } : {})
           };
         }
         happyProcess.removeListener('error', captureSpawnErrorBeforePidCheck);
@@ -818,6 +825,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
         logger.debug(`[RUNNER RUN] Spawned process with PID ${pid}`);
         let observedExitCode: number | null = null;
         let observedExitSignal: NodeJS.Signals | null = null;
+        let nativeInitialExited = false;
         const buildWebhookFailureMessage = (reason: 'timeout' | 'exit-before-webhook' | 'process-error-before-webhook'): string => {
           let message = '';
           if (reason === 'exit-before-webhook') {
@@ -870,6 +878,9 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
         }
 
         happyProcess.on('exit', (code, signal) => {
+          nativeInitialExited = true;
+          try { options.onInitialProcessExit?.(pid); }
+          catch (error) { logger.debug('[RUNNER RUN] Could not persist initial process exit', error); }
           observedExitCode = typeof code === 'number' ? code : null;
           observedExitSignal = signal ?? null;
           logger.debug(`[RUNNER RUN] Child PID ${pid} exited with code ${code}, signal ${signal}`);
@@ -943,7 +954,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
               type: 'error',
               errorMessage: buildWebhookFailureMessage('timeout')
             });
-          }, webhookTimeoutMs);
+          }, effectiveWebhookTimeoutMs(webhookTimeoutMs, options));
 
           // Register awaiter
           pidToAwaiter.set(pid, (completedSession) => {
@@ -980,7 +991,8 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
         } else {
           reportSpawnOutcomeToHub?.({ type: 'success' });
         }
-        return spawnResult;
+        return spawnResult.type === 'error' && nativeInitialExited && options.nativeRoomTask && !options.resumeSessionId
+          ? { ...spawnResult, nativeInitialExit: { pid } } : spawnResult;
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
         logger.debug('[RUNNER RUN] Failed to spawn session:', error);
@@ -1314,6 +1326,9 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
           catch { return false; }
         }, spawnSession),
       inspectNativeRoomTask: async request => {
+        const { inspectInitialRoomLaunch } = await import('./initialRoomLaunch');
+        const initial = await inspectInitialRoomLaunch(nativeRoomLedger, request);
+        if (initial) return initial;
         const record = nativeRoomLedger.inspect(request);
         if (!record) return { state: 'absent' };
         if (record.state === 'starting') return { state: 'starting' };

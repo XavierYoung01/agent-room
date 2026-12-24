@@ -1,9 +1,11 @@
 import { useRoomText } from '@/lib/room-ui'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
-import { nativeMemberStatus, compactMemberStatus } from '@/lib/nativeRoomStatus'
+import { nativeMemberStatus, compactMemberStatus, nativeMemberProvider } from '@/lib/nativeRoomStatus'
 import { stopNativeTurn } from '@/lib/nativeTurnStop'
 export { nativeMemberStatus } from '@/lib/nativeRoomStatus'
 import { NativeAgentSettings } from './NativeAgentSettings'
+import { TransferManagerSetting } from './TransferManagerSetting'
+import { NativeLaunchSetup, type UnconnectedLaunch } from './NativeLaunchSetup'
 import { NativeAgentSkills } from './NativeAgentSkills'
 import { NativeAgentRuntimeSettings } from './NativeAgentRuntimeSettings'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -17,6 +19,9 @@ import { queryKeys } from '@/lib/query-keys'
 import { useSession } from '@/hooks/queries/useSession'
 import { useMessages } from '@/hooks/queries/useMessages'
 import { SessionChat } from '@/components/SessionChat'
+import { ApiError } from '@/api/client'
+import { NativeChatControl } from '@/lib/nativeChatControl'
+import type { ComposerSendError } from '@/components/AssistantChat/HappyComposer'
 import { NativeConversationDetails } from '@/components/NativeConversationDetails'
 import { AddRoomAgentDialog } from './AddRoomAgentDialog'
 import { RoomReturnButton } from '@/components/RoomReturnButton'
@@ -26,11 +31,12 @@ import { RoomFilePreviewProvider } from '@/lib/roomFilePreview'
 import { decodeBase64 } from '@/lib/utils'
 import { RoomMarkdown } from './RoomMarkdown'
 import { downloadBase64File } from '@/lib/file-download'
+import { canResumeRoomMember, resumeRoomMember } from '@/lib/nativeRoomRecovery'
 
 type ContextPolicy={mode:'off'}|{mode:'automatic';triggerPercent:number;reserveTokens:number}|{mode:'notify-only';triggerPercent:number}
 export type NativeRoomMember=RoomMember & {profile:{lifecycle:'permanent'|'task';revision:number;contextPolicy:ContextPolicy;archivedAt:number|null}|null;session:Session|null}
-type Launch={commandId:string;memberId:string;assignmentId:string|null;objective:string;state:string;nativeSessionKey:string|null;provider:string;workspace:string}
-export type NativeRoomState={historicalMembers?:import('@hapi/protocol/rooms').RoomMemberIdentity[];fallback?:boolean;members:Member[];launches:Launch[];operations:Array<{memberId:string;state:string;commandId:string;controlEpoch:number;action:'stop'|'archive'|'remove'}>;delegation:{revision:number;policy:{managerMayCreateTaskAgents:boolean;allowUnknownProviderResource?:boolean;allowedProviders:Array<'claude'|'codex'>;allowedWorkspaceRoots:string[];maxConcurrent:number;maxPerAssignment:number;maxTotal:number;maxTokensPerTask:number}}}
+type Launch=UnconnectedLaunch & {assignmentId:string|null;objective:string}
+export type NativeRoomState={managerMemberId?:string;rosterVersion?:number;historicalMembers?:import('@hapi/protocol/rooms').RoomMemberIdentity[];fallback?:boolean;members:Member[];launches:Launch[];operations:Array<{memberId:string;state:string;commandId:string;controlEpoch:number;action:'stop'|'archive'|'remove'}>;delegation:{revision:number;policy:{managerMayCreateTaskAgents:boolean;allowUnknownProviderResource?:boolean;allowedProviders:Array<'claude'|'codex'>;allowedWorkspaceRoots:string[];maxConcurrent:number|null;maxPerAssignment:number|null;maxTotal:number|null;maxTokensPerTask:number}}}
 type Member=NativeRoomMember
 type State=NativeRoomState
 const button='ui-button'
@@ -46,7 +52,7 @@ export function NativeRoomWorkingAgents({room}:{room:RoomRecord}) {
     const members=state.data?.members??[]
     const working=members.filter(member=>member.executionBackend==='native-hapi'&&member.state!=='removed'&&!member.profile?.archivedAt&&member.session?.active&&member.session.thinking&&!Object.keys(member.session.agentState?.requests??{}).length)
     if(!owner||!working.length)return null
-    return <div aria-label={rt("Working Agents")} className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--app-border)] px-4 py-1.5">
+    return <div aria-label={rt("Working Agents")} className="ui-room-panel-header flex shrink-0 flex-wrap items-center gap-1 border-b border-[var(--app-border)] px-4 py-1.5">
         {working.map(member=><span key={member.id} className="room-working-avatar" title={`${member.displayName}: working`} aria-label={`${member.displayName}: working`}><RoomAvatar member={member} members={members} size={24}/></span>)}
     </div>
 }
@@ -88,23 +94,78 @@ export function NativeConversation({roomId,member,onClose,restoreFocus,onSetting
     const readApi=useMemo(()=>api.forRoomAgent(roomId,member.id,member.sessionId!,member.controlEpoch),
         [api,roomId,member.id,member.sessionId,member.controlEpoch])
     const detail=useSession(readApi,member.sessionId),messages=useMessages(readApi,member.sessionId)
+    const sessionSnapshot=useRef(detail.session)
+    sessionSnapshot.current=detail.session
     const [error,setError]=useState<string|null>(null),[sending,setSending]=useState(false),sendInFlight=useRef(false)
-    const [controlRequired,setControlRequired]=useState(false)
+    const [sendError,setSendError]=useState<ComposerSendError|null>(null)
+    const sendErrorSequence=useRef(0)
+    const identity=`${roomId}:${member.id}:${member.sessionId}:${member.controlEpoch}`
+    const openingIdentity=useRef(identity),openingStarted=useRef(false)
+    const lifetime=useRef<NativeChatControl|null>(null)
+    if(!lifetime.current)lifetime.current=new NativeChatControl(identity,member.automationHeld,(held,keepalive,expectedControlUpdatedAt)=>
+        keepalive?api.nativeRoom(roomId,`agents/${member.id}/control`,{held,expectedControlEpoch:member.controlEpoch,expectedControlUpdatedAt},'POST',{keepalive:true}):
+            api.nativeRoom(roomId,`agents/${member.id}/control`,{held,expectedControlEpoch:member.controlEpoch}),
+        reason=>reason instanceof ApiError&&reason.status>=400&&reason.status<500)
+    const mountVersion=useRef(0)
+    const currentIdentity=useRef(identity)
+    currentIdentity.current=identity
+    const [controlReady,setControlReady]=useState(false)
+    const [roomHeld,setRoomHeld]=useState(member.automationHeld)
     const [closing,setClosing]=useState(false),closeInFlight=useRef(false)
-    const knownControl=useRef({epoch:member.controlEpoch,held:member.automationHeld})
-    useEffect(()=>{knownControl.current={epoch:member.controlEpoch,held:member.automationHeld}},[member.controlEpoch,member.automationHeld])
+    useEffect(()=>{setRoomHeld(lifetime.current!.visibleHeld(member.automationHeld,member.updatedAt))},[member.controlEpoch,member.automationHeld,member.updatedAt])
     const [stopping,setStopping]=useState(false),stopInFlight=useRef(false)
     const [settlement,setSettlement]=useState<{attemptId:string;status:'success'|'error'}|null>(null)
     const [filePath,setFilePath]=useState<string|null>(null)
-    useEffect(()=>{const id=setInterval(()=>{void messages.refetch();void detail.refetch()},2000);return ()=>clearInterval(id)},[member.sessionId])
-    const control=useMutation({mutationFn:(held:boolean)=>api.nativeRoom(roomId,`agents/${member.id}/control`,{held,expectedControlEpoch:member.controlEpoch}),onSuccess:(_result,held)=>{if(knownControl.current.epoch===member.controlEpoch)knownControl.current={epoch:member.controlEpoch,held};return cache.invalidateQueries({queryKey:['native-room',roomId]})}})
+    useEffect(()=>{const id=setInterval(()=>{void messages.refetch();void detail.refetch()},2000);return ()=>clearInterval(id)},[member.sessionId,messages.refetch,detail.refetch])
+    const [controlPending,setControlPending]=useState(false),[controlError,setControlError]=useState<Error|null>(null)
+    const pendingControls=useRef(0)
+    const changeControl=async(held:boolean)=>{
+        if(identity!==openingIdentity.current)throw new Error('Agent changed. Close and reopen this chat.')
+        // Register the operation synchronously, before a close/unmount can
+        // overtake an opening hold deferred by a mutation observer.
+        const request=lifetime.current!.setHeld(held)
+        pendingControls.current++;setControlPending(true);setControlError(null)
+        try {
+            const result=await request
+            if(currentIdentity.current===openingIdentity.current)setRoomHeld(held)
+            void cache.invalidateQueries({queryKey:['native-room',roomId]}).catch(()=>{})
+            return result
+        } catch(reason) {setControlError(reason instanceof Error?reason:new Error(String(reason)));throw reason}
+        finally {pendingControls.current--;setControlPending(pendingControls.current>0)}
+    }
+    const control={isPending:controlPending,error:controlError,mutateAsync:changeControl,
+        mutate:(held:boolean)=>{void changeControl(held).catch(()=>{})}}
+    const prepareChat=async()=>{
+        try {await control.mutateAsync(true);setControlReady(true);setError(null)}
+        catch {setError('Could not open chat controls. Try again.')}
+    }
+    useEffect(()=>{
+        if(identity!==openingIdentity.current){setControlReady(false);setError('Agent changed. Close and reopen this chat.');return}
+        if(openingStarted.current||!detail.session?.active)return
+        openingStarted.current=true
+        void prepareChat()
+    },[identity,detail.session?.active])
+    useEffect(()=>{
+        const version=++mountVersion.current
+        const release=()=>{void lifetime.current!.release(true).then(()=>cache.invalidateQueries({queryKey:['native-room',roomId]})).catch(()=>{})}
+        const restore=(event:PageTransitionEvent)=>{if(event.persisted&&currentIdentity.current===openingIdentity.current&&sessionSnapshot.current?.active) {setControlReady(false);void prepareChat()}}
+        window.addEventListener('pagehide',release)
+        window.addEventListener('pageshow',restore)
+        return ()=>{
+            window.removeEventListener('pagehide',release)
+            window.removeEventListener('pageshow',restore)
+            // StrictMode's synthetic cleanup is cancelled by its next setup.
+            queueMicrotask(()=>{if(mountVersion.current===version)release()})
+        }
+    },[])
     const closeConversation=async()=>{
         if(closeInFlight.current)return
         if(sendInFlight.current||stopInFlight.current||control.isPending){setError('Wait for the current request to finish before closing.');return}
         closeInFlight.current=true;setClosing(true);setError(null)
         try {
-            if(knownControl.current.epoch===member.controlEpoch&&knownControl.current.held)
-                await control.mutateAsync(false)
+            if(identity===openingIdentity.current)
+                await lifetime.current!.release()
+            void cache.invalidateQueries({queryKey:['native-room',roomId]}).catch(()=>{})
             // Composer unmount persists its draft under the immutable HAPI ID.
             // Closing never submits input or answers a pending question.
             onClose()
@@ -113,18 +174,14 @@ export function NativeConversation({roomId,member,onClose,restoreFocus,onSetting
         } finally {closeInFlight.current=false;setClosing(false)}
     }
     const session=detail.session
-    useEffect(()=>{if(member.automationHeld)setControlRequired(false)},[member.automationHeld])
     const roomApi=useMemo(()=>{
         const scoped=Object.create(readApi) as typeof api
         const answer=async(requestId:string,choice:Record<string,unknown>)=>{
             if(closeInFlight.current)throw new Error('Chat is closing; wait for control to be released.')
-            if(!member.automationHeld){setControlRequired(true);throw new Error('Take control to answer this request.')}
-            try { await api.nativeRoom(roomId,`agents/${member.id}/requests/${encodeURIComponent(requestId)}/answer`,{
+            if(!controlReady||identity!==openingIdentity.current)throw new Error('Chat controls are not ready. Try again.')
+            await api.nativeRoom(roomId,`agents/${member.id}/requests/${encodeURIComponent(requestId)}/answer`,{
                 expectedControlEpoch:member.controlEpoch,...choice
-            }) } catch(reason) {
-                if(reason instanceof Error&&/take control before answering/i.test(reason.message))setControlRequired(true)
-                throw reason
-            }
+            })
         }
         scoped.approvePermission=async(sessionId,requestId,options)=>{
             if(sessionId!==member.sessionId)throw new Error('Native session changed')
@@ -139,10 +196,11 @@ export function NativeConversation({roomId,member,onClose,restoreFocus,onSetting
         }
         scoped.abortSession=async sessionId=>{
             if(closeInFlight.current)throw new Error('Chat is closing; wait for control to be released.')
-            if(sessionId!==member.sessionId||!detail.session?.thinking)throw new Error('No active native turn to stop')
-            if(!member.automationHeld)throw new Error('Take control before stopping output.')
+            const currentSession=sessionSnapshot.current
+            if(sessionId!==member.sessionId||!currentSession?.thinking)throw new Error('No active native turn to stop')
+            if(!controlReady||identity!==openingIdentity.current)throw new Error('Chat controls are not ready. Try again.')
             if(stopInFlight.current)throw new Error('A stop request is already being checked.')
-            const observedAt=detail.session.activeTurnStartedAt??detail.session.thinkingAt
+            const observedAt=currentSession.activeTurnStartedAt??currentSession.thinkingAt
             stopInFlight.current=true;setStopping(true);setError(null)
             try { await stopNativeTurn({sessionId,thinkingAt:observedAt,
                 request:()=>api.nativeRoom(roomId,`agents/${member.id}/turn/abort`,{
@@ -154,20 +212,40 @@ export function NativeConversation({roomId,member,onClose,restoreFocus,onSetting
             } finally { stopInFlight.current=false;setStopping(false) }
         }
         return scoped
-    },[api,readApi,roomId,member.id,member.sessionId,member.controlEpoch,member.automationHeld,detail.session?.thinking,detail.session?.thinkingAt,detail.session?.activeTurnStartedAt])
+    },[api,readApi,roomId,member.id,member.sessionId,member.controlEpoch,controlReady,identity])
     return <Dialog.Root open onOpenChange={open=>{if(!open)void closeConversation()}}><Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-40 bg-black/50"/><Dialog.Content aria-describedby={undefined} onCloseAutoFocus={event=>{event.preventDefault();restoreFocus()}} className="ui-workspace-dialog"><Dialog.Title className="sr-only">{member.displayName} {rt("native conversation")}</Dialog.Title>
-        {controlRequired?<div role="alert" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-border)] bg-[var(--app-subtle-bg)] px-4 py-3 text-sm"><p>{rt("Take control to answer this request. Then choose Allow or Deny again.")}</p><button type="button" className={button} disabled={closing||control.isPending||!session?.active} onClick={()=>control.mutate(true)}>{control.isPending?rt("Taking control…"):rt("Take control")}</button></div>:null}
-        {error||control.error?<p role="alert" className="p-2 text-sm text-amber-700">{error??control.error?.message}</p>:null}
-        {session?<RoomFilePreviewProvider open={setFilePath}><SessionChat roomMode api={roomApi} session={session} messages={messages.messages} messagesWarning={messages.warning} hasMoreMessages={messages.hasMore} isSyncingTail={messages.isSyncingTail} hasLoadedMessages={messages.hasLoadedMessages} isLoadingMoreMessages={messages.isLoadingMore} isSending={sending||closing} sendSettlement={settlement} viewMode={messages.viewMode} messagesVersion={messages.messagesVersion} historyVersion={messages.historyVersion} tailRevision={messages.tailRevision} onBack={()=>void closeConversation()} onRefresh={messages.refetch} onLoadMore={messages.loadMore} onCancelLoadMore={messages.cancelLoadMore} onViewModeChange={messages.setViewMode}
-            roomHeader={<div className="shrink-0 border-b border-[var(--app-border)]"><header className="flex flex-wrap items-center justify-between gap-2 p-3"><div><strong>{member.displayName}</strong><p className="text-xs">{rt(nativeMemberStatus({...member,session}))}{member.automationHeld?rt(" · Your control"):''}</p></div><div className="flex gap-2">{onSettings?<button type="button" className={button} onClick={onSettings}>{rt("Settings")}</button>:null}<button className={button} disabled={closing||control.isPending||!session.active} onClick={()=>control.mutate(!member.automationHeld)}>{member.automationHeld?rt("Release control"):rt("Take control")}</button><button className={button} disabled={closing||stopping||!member.automationHeld||!session.thinking} onClick={()=>void roomApi.abortSession(session.id).catch(reason=>setError(reason instanceof Error?reason.message:String(reason)))}>{stopping?rt("Stopping…"):rt("Stop output")}</button><RoomReturnButton disabled={closing||sending||stopping||control.isPending} onClick={()=>void closeConversation()} label={closing?rt("Releasing…"):undefined}/></div></header><NativeConversationDetails session={session}/></div>}
+        {error||control.error?<p role="alert" className="p-2 text-sm text-amber-700">{rt(error??control.error?.message??'')}</p>:null}
+        {session?<RoomFilePreviewProvider open={setFilePath}><SessionChat roomMode onOpenSettings={onSettings} api={roomApi} session={session} messages={messages.messages} messagesWarning={messages.warning} hasMoreMessages={messages.hasMore} isSyncingTail={messages.isSyncingTail} hasLoadedMessages={messages.hasLoadedMessages} isLoadingMoreMessages={messages.isLoadingMore} isSending={sending||closing||control.isPending||!controlReady} sendSettlement={settlement} sendError={sendError} onClearSendError={()=>setSendError(null)} onSuppressSendErrorRestore={id=>setSendError(current=>current?.id===id?{...current,restoreSuppressed:true}:current)} viewMode={messages.viewMode} messagesVersion={messages.messagesVersion} historyVersion={messages.historyVersion} tailRevision={messages.tailRevision} onBack={()=>void closeConversation()} onRefresh={messages.refetch} onLoadMore={messages.loadMore} onCancelLoadMore={messages.cancelLoadMore} onViewModeChange={messages.setViewMode}
+            roomHeader={<div className="shrink-0 border-b border-[var(--app-border)]">
+                <header className="flex flex-wrap items-center justify-between gap-2 p-3">
+                    <div className="min-w-0"><strong className="block truncate">{member.displayName}</strong><p className="text-xs">{rt(nativeMemberStatus({...member,session}))}</p></div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                        {!controlReady&&!control.isPending&&session.active&&identity===openingIdentity.current?<button type="button" className={button} onClick={()=>void prepareChat()}>{rt("Retry")}</button>:null}
+                        <button type="button" role="switch" aria-label={rt("Room")} aria-checked={controlReady&&!roomHeld}
+                            disabled={closing||sending||stopping||control.isPending||!controlReady} onClick={()=>control.mutate(!roomHeld)}
+                            className="group flex min-h-9 shrink-0 items-center gap-2 rounded-lg px-2 text-xs font-medium text-[var(--app-hint)] outline-none hover:text-[var(--app-fg)] focus-visible:ring-2 focus-visible:ring-[var(--app-link)] disabled:opacity-40">
+                            <span>{rt("Room")}</span>
+                            <span aria-hidden="true" className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${controlReady&&!roomHeld?'border-[var(--app-link)] bg-[var(--app-link)]':'border-[var(--app-border)] bg-[var(--app-subtle-bg)]'}`}>
+                                <span className={`absolute left-0.5 h-4 w-4 rounded-full bg-[var(--app-bg)] shadow-sm transition-transform ${controlReady&&!roomHeld?'translate-x-4':''}`}/>
+                            </span>
+                        </button>
+                        <RoomReturnButton disabled={closing||sending||stopping||control.isPending} onClick={()=>void closeConversation()} label={closing?rt("Releasing…"):undefined}/>
+                    </div>
+                </header>
+                <NativeConversationDetails session={session}/>
+            </div>}
             onSend={async(text,attachments,scheduledAt)=>{
-                if(closeInFlight.current){setError('Chat is closing; wait for control to be released.');return false}
-                if(!member.automationHeld){setError('Take control before sending directly. Room automation remains paused until you release it.');return false}
-                if(attachments?.length||scheduledAt){setError('Send images or scheduled messages through the Room. Direct native input is text only.');return false}
-                if(sendInFlight.current){setError('The current message is still being checked.');return false}
+                const reject=(message:string,mutationStarted=false)=>{
+                    setSendError({id:++sendErrorSequence.current,text,message:rt(message),scheduledAt:scheduledAt??null,mutationStarted,restoreSuppressed:false})
+                    return false as const
+                }
+                if(closeInFlight.current)return reject('Chat is closing; wait for control to be released.')
+                if(!controlReady||control.isPending||identity!==openingIdentity.current)return reject('Chat controls are not ready. Try again.')
+                if(attachments?.length||scheduledAt)return reject('Send images or scheduled messages through the Room. Direct native input is text only.')
+                if(sendInFlight.current)return reject('The current message is still being checked.')
                 const id=uuid();sendInFlight.current=true;setSending(true);setError(null)
-                try{const result=await api.nativeRoom<{state:string}>(roomId,`agents/${member.id}/input`,{commandId:id,expectedControlEpoch:member.controlEpoch,text});if(result.state!=='accepted')throw new Error('Input is uncertain. Inspect the conversation; do not resend automatically.');setSettlement({attemptId:id,status:'success'});await messages.refetch();return {attemptId:id}}
-                catch(e){setError(e instanceof Error?e.message:String(e));setSettlement({attemptId:id,status:'error'});return false}finally{sendInFlight.current=false;setSending(false)}
+                try{const result=await api.nativeRoom<{state:string}>(roomId,`agents/${member.id}/input`,{commandId:id,expectedControlEpoch:member.controlEpoch,text});if(result.state!=='accepted')throw new Error('Input is uncertain. Inspect the conversation; do not resend automatically.');setSettlement({attemptId:id,status:'success'});setSendError(null);await messages.refetch();return {attemptId:id}}
+                catch(e){setSettlement({attemptId:id,status:'error'});return reject(e instanceof Error?e.message:String(e),true)}finally{sendInFlight.current=false;setSending(false)}
             }}/></RoomFilePreviewProvider>:<p role="status" className="p-4">{detail.error??'Loading native conversation…'} <RoomReturnButton disabled={closing||control.isPending} onClick={()=>void closeConversation()} label={closing?rt("Releasing…"):undefined}/></p>}
         <NativeRoomFilePreview roomId={roomId} memberId={member.id} path={filePath} onClose={()=>setFilePath(null)}/>
     </Dialog.Content></Dialog.Portal></Dialog.Root>
@@ -191,11 +269,13 @@ export function NativeRoomAgents({room, sidebar = false, withTitle = true}:{room
     useEffect(()=>{setSelected(null);setSettingsMemberId(null);setOpen(false);setConfirmation(null)},[room.id])
     const selectedMember=state.data?.members.find(m=>m.id===selected)
     const settingsMember=state.data?.members.find(m=>m.id===settingsMemberId)
+    const sessionName=useQuery({queryKey:['native-session-name',room.id,settingsMember?.id,settingsMember?.sessionId,settingsMember?.controlEpoch],
+        queryFn:()=>api.nativeRoom<{title:string|null}>(room.id,`agents/${settingsMember!.id}/session-name`),
+        enabled:owner&&Boolean(settingsMember?.sessionId),staleTime:0,refetchOnMount:'always',retry:false})
     if(!owner)return <p className="p-3 text-sm">{rt("Member controls are available to the Room owner.")}</p>
-    const list=state.data?.members??[],permanent=list.filter(m=>!m.profile?.archivedAt&&(m.profile?.lifecycle==='permanent'||m.kind==='manager')),tasks=list.filter(m=>m.profile?.lifecycle==='task'&&!m.profile.archivedAt),archived=list.filter(m=>Boolean(m.profile?.archivedAt)),legacy=list.filter(m=>!m.profile&&m.kind!=='manager')
+    const list=state.data?.members??[],permanent=list.filter(m=>!m.profile?.archivedAt&&(m.profile?.lifecycle==='permanent'||m.kind==='manager')).sort((a,b)=>Number(b.kind==='manager')-Number(a.kind==='manager')),tasks=list.filter(m=>m.profile?.lifecycle==='task'&&!m.profile.archivedAt),archived=list.filter(m=>Boolean(m.profile?.archivedAt)),legacy=list.filter(m=>!m.profile&&m.kind!=='manager')
     const stopMember=async(m:Member, action:'stop'|'archive'|'remove')=>{
         setError(null)
-        if(action==='archive'&&m.profile?.lifecycle==='task'){await api.nativeRoom(room.id,`agents/${m.id}/archive`,{commandId:uuid(),expectedControlEpoch:m.controlEpoch});return true}
         if(m.state==='offline') {
             if(action==='stop')return true
             await api.nativeRoom(room.id,`agents/${m.id}/${action==='archive'?'archive-stopped':'remove-stopped'}`,
@@ -221,9 +301,9 @@ export function NativeRoomAgents({room, sidebar = false, withTitle = true}:{room
         return true
     }
     const addButton=()=><button type="button" className="ui-button ui-button-ghost" aria-label={rt("Add Agent")} onClick={()=>{setLifecycle('task');setOpen(true);setError(null)}}><span aria-hidden="true" className="text-base leading-none">+</span>{rt("Add")}</button>
-    const card=(m:Member)=>{const launch=state.data?.launches.find(l=>l.memberId===m.id);const connecting=m.state==='enrollment-needed'&&launch&&['reserved','starting'].includes(launch.state);return <article key={m.id} className="ui-agent-card"><div className="flex min-w-0 items-center gap-1.5"><RoomAvatar member={m} members={[...list,...(state.data?.historicalMembers??[])]} size={24}/><div className="min-w-0 flex-1"><strong className="ui-agent-name block truncate">{m.displayName}</strong><p className="ui-agent-state flex items-center gap-1.5 truncate" role="status" title={rt(nativeMemberStatus(m))}><span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${compactMemberStatus(m).dot} ${m.session?.active&&m.session.thinking&&!Object.keys(m.session.agentState?.requests??{}).length?'room-working-dot':''}`}/>{connecting?rt("Connecting…"):m.state==='enrollment-needed'?rt("Not connected"):rt(compactMemberStatus(m).label)}{m.automationHeld?<span className="text-[var(--app-hint)]"> {rt("· Your control")}</span>:null}</p></div>{m.sessionId&&m.executionBackend==='native-hapi'?<button type="button" aria-label={`Open chat with ${m.displayName}`} title={rt("Open chat")} className="ui-icon-button" onClick={event=>{conversationTrigger.current=event.currentTarget;setSelected(m.id)}}><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4"><path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5H4l-1 2v-10A8.5 8.5 0 0 1 11.5 3H13a8 8 0 0 1 8 8.5Z"/><path d="M8 9h8M8 13h5"/></svg></button>:null}<Popover.Root><Popover.Trigger asChild><button type="button" aria-label={`Actions for ${m.displayName}`} className="ui-icon-button"><MoreVerticalIcon className="h-[18px] w-[18px]"/></button></Popover.Trigger><Popover.Portal><Popover.Content align="end" sideOffset={6} className="ui-action-menu z-50">{m.executionBackend==='native-hapi'?<Popover.Close asChild><button type="button" onClick={()=>setSettingsMemberId(m.id)} className="ui-menu-item">{rt("Settings")}</button></Popover.Close>:null}<Popover.Close asChild><button type="button" disabled={m.kind==='manager'} onClick={()=>{setRenaming(m);setRenameName(m.displayName)}} className="ui-menu-item">{rt("Rename")}</button></Popover.Close>{m.kind!=='manager'&&m.executionBackend==='native-hapi'&&m.state==='offline'&&m.profile?.lifecycle!=='task'&&m.profile&&!m.profile.archivedAt?<Popover.Close asChild><button type="button" onClick={()=>change.mutate(()=>api.nativeRoom(room.id,`agents/${m.id}/archive-stopped`,{commandId:uuid(),expectedControlEpoch:m.controlEpoch}))} className="ui-menu-item">{rt("Archive")}</button></Popover.Close>:null}{m.kind!=='manager'&&m.executionBackend==='native-hapi'&&(m.profile?.lifecycle==='task'||m.session?.active)&&!m.profile?.archivedAt?<Popover.Close asChild><button type="button" onClick={()=>setConfirmation({member:m,action:'archive'})} className="ui-menu-item">{rt("Archive")}</button></Popover.Close>:null}{m.kind!=='manager'&&m.executionBackend==='native-hapi'?<Popover.Close asChild><button type="button" onClick={()=>setConfirmation({member:m,action:'remove'})} className="ui-menu-item ui-button-danger">{rt("Remove")}</button></Popover.Close>:null}</Popover.Content></Popover.Portal></Popover.Root></div>
+    const card=(m:Member)=>{const launch=state.data?.launches.find(l=>l.memberId===m.id);const connecting=m.state==='enrollment-needed'&&launch&&['reserved','starting'].includes(launch.state);return <article key={m.id} className="ui-agent-card"><div className="flex min-w-0 items-center gap-1.5"><RoomAvatar member={m} members={[...list,...(state.data?.historicalMembers??[])]} size={24}/><div className="min-w-0 flex-1"><div className="flex min-w-0 items-center gap-1.5"><strong className="ui-agent-name block truncate">{m.displayName}</strong>{m.kind==='manager'&&m.displayName!=='Manager'?<span className="shrink-0 text-[10px] font-medium text-[var(--app-hint)]">Manager</span>:null}</div><p className="ui-agent-state flex items-center gap-1.5 truncate" role="status" title={rt(nativeMemberStatus(m))}><span aria-hidden="true" className="room-status-dot"><span className={`h-1.5 w-1.5 shrink-0 rounded-full ${compactMemberStatus(m).dot} ${m.session?.active&&m.session.thinking&&!Object.keys(m.session.agentState?.requests??{}).length?'room-working-dot':''}`}/></span><span className="min-w-0 truncate">{connecting?rt("Connecting…"):m.state==='enrollment-needed'?rt("Not connected"):rt(compactMemberStatus(m).label)}{m.automationHeld?<span className="text-[var(--app-hint)]"> {rt("· Your control")}</span>:null}</span></p></div>{m.sessionId&&m.executionBackend==='native-hapi'?<button type="button" aria-label={`Open chat with ${m.displayName}`} title={rt("Open chat")} className="ui-icon-button" onClick={event=>{conversationTrigger.current=event.currentTarget;setSelected(m.id)}}><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4"><path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5H4l-1 2v-10A8.5 8.5 0 0 1 11.5 3H13a8 8 0 0 1 8 8.5Z"/><path d="M8 9h8M8 13h5"/></svg></button>:null}<Popover.Root><Popover.Trigger asChild><button type="button" aria-label={`Actions for ${m.displayName}`} className="ui-icon-button"><MoreVerticalIcon className="h-[18px] w-[18px]"/></button></Popover.Trigger><Popover.Portal><Popover.Content align="end" sideOffset={6} className="ui-action-menu z-50">{m.executionBackend==='native-hapi'?<Popover.Close asChild><button type="button" onClick={()=>setSettingsMemberId(m.id)} className="ui-menu-item">{rt("Settings")}</button></Popover.Close>:null}<Popover.Close asChild><button type="button" disabled={m.kind==='manager'} onClick={()=>{setRenaming(m);setRenameName(m.displayName)}} className="ui-menu-item">{rt("Rename")}</button></Popover.Close>{m.kind!=='manager'&&m.executionBackend==='native-hapi'&&m.state==='offline'&&m.profile?.lifecycle!=='task'&&m.profile&&!m.profile.archivedAt?<Popover.Close asChild><button type="button" onClick={()=>change.mutate(()=>api.nativeRoom(room.id,`agents/${m.id}/archive-stopped`,{commandId:uuid(),expectedControlEpoch:m.controlEpoch}))} className="ui-menu-item">{rt("Archive")}</button></Popover.Close>:null}{m.kind!=='manager'&&m.executionBackend==='native-hapi'&&(m.profile?.lifecycle==='task'||m.session?.active)&&!m.profile?.archivedAt?<Popover.Close asChild><button type="button" onClick={()=>setConfirmation({member:m,action:'archive'})} className="ui-menu-item">{rt("Archive")}</button></Popover.Close>:null}{m.kind!=='manager'&&m.executionBackend==='native-hapi'?<Popover.Close asChild><button type="button" onClick={()=>setConfirmation({member:m,action:'remove'})} className="ui-menu-item ui-button-danger">{rt("Remove")}</button></Popover.Close>:null}</Popover.Content></Popover.Portal></Popover.Root></div>
         {m.profile?.archivedAt?<button className={button} disabled={change.isPending} onClick={()=>change.mutate(()=>api.nativeRoom(room.id,`agents/${m.id}/restore`,{commandId:uuid(),expectedControlEpoch:m.controlEpoch,expectedArchivedAt:m.profile!.archivedAt}))}>{rt("Restore")}</button>:null}
-        {m.profile&&m.state==='offline'?<button className={button} disabled={change.isPending} onClick={()=>change.mutate(async()=>{if(m.profile?.archivedAt)await api.nativeRoom(room.id,`agents/${m.id}/restore`,{commandId:uuid(),expectedControlEpoch:m.controlEpoch,expectedArchivedAt:m.profile.archivedAt});return api.nativeRoom(room.id,`agents/${m.id}/resume`,{commandId:uuid(),expectedControlEpoch:m.controlEpoch})})}>{rt("Resume same session")}</button>:null}
+        {canResumeRoomMember(m)?<button className={button} disabled={change.isPending} onClick={()=>change.mutate(async()=>{const result=await resumeRoomMember(m,(path,body)=>api.nativeRoom(room.id,path,body),()=>api.nativeRoom<State>(room.id,'state',undefined,'GET'),uuid);if(result.state==='pending')setError(result.reason??'Stop is not confirmed. Check the pending operation before resuming.')})}>{rt("Resume same session")}</button>:null}
         {m.state==='enrollment-needed'&&launch?.state==='active'?<div className="mt-2 flex items-center justify-between gap-2 border-t border-[var(--app-border)] pt-2"><span className="text-xs text-[var(--app-hint)]">Finish connecting this session</span><button type="button" className="ui-button ui-button-ghost" disabled={change.isPending} onClick={()=>change.mutate(()=>api.nativeRoom(room.id,`launches/${launch.commandId}/enroll`,{}))}>{rt("Connect")}</button></div>:null}
     </article>}
     return <section className={sidebar ? "ui-sidebar flex h-full w-full min-h-0 min-w-0 flex-col" : "flex max-h-[40vh] min-h-0 flex-col border-b border-[var(--app-border)] p-3 lg:max-h-none lg:w-80 lg:shrink-0 lg:border-b-0 lg:border-r"} aria-label={rt("Room agents")}>{withTitle?<div className="ui-panel-header shrink-0"><h2 className="text-sm font-semibold">{rt("Agents")}</h2></div>:null}
@@ -236,15 +316,25 @@ export function NativeRoomAgents({room, sidebar = false, withTitle = true}:{room
             {archived.length?<details className="group"><summary className="ui-button ui-button-ghost ui-section-title w-full cursor-pointer list-none justify-start px-1 [&::-webkit-details-marker]:hidden"><svg aria-hidden="true" viewBox="0 0 16 16" fill="none" className="h-4 w-4 shrink-0 group-open:rotate-90"><path d="m6 4 4 4-4 4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" /></svg><span>{rt("Archived Agents")}</span><span className="ml-auto text-xs font-normal tabular-nums">{archived.length}</span></summary><div className="mt-2 space-y-2">{archived.map(card)}</div></details>:null}
             {legacy.length?<details><summary className="cursor-pointer text-xs">{rt("Retained legacy members (")}{legacy.length})</summary><p className="text-xs">{rt("Their existing processes are unchanged. They are not automatically migrated or controlled.")}</p>{legacy.map(card)}</details>:null}
             {state.data?.operations.filter(o=>o.state!=='stopped').map(o=><div key={o.commandId} role="status" className="rounded-lg border border-[var(--app-border)] bg-[var(--app-subtle-bg)] p-3 text-xs"><p className="font-medium">{list.find(m=>m.id===o.memberId)?.displayName??'Agent'}: {o.state==='waiting'?rt("Waiting to stop"):rt("Stop not confirmed")}</p><p className="mt-1 text-[var(--app-hint)]">{o.state==='waiting'?rt("A message is still being delivered. Continue when it has settled."):'We cannot confirm the original process has exited. Resume is paused to avoid opening the same conversation twice.'}</p><button type="button" className={`${button} mt-2`} disabled={change.isPending} onClick={()=>change.mutate(async()=>{const result=await api.nativeRoom<{state:string;reason?:string}>(room.id,`agents/${o.memberId}/${o.state==='waiting'?'stop':'stop/inspect'}`,{commandId:o.commandId,expectedControlEpoch:o.controlEpoch,...(o.state==='waiting'?{action:o.action}:{})});if(result.state!=='stopped')setError(result.reason??'Stop is still unconfirmed. No second Stop or Resume was sent.');else setError(null)})}>{o.state==='waiting'?rt("Continue stop"):rt("Check stop")}</button></div>)}
-            {state.data?.launches.filter(l=>['unknown_attempt','blocked'].includes(l.state)).map(l=><div key={l.commandId} role="status" className="rounded-lg border border-[var(--app-border)] p-3 text-xs"><p className="font-medium">{rt("Agent connection needs checking")}</p><p className="mt-1 text-[var(--app-hint)]">{rt("The original session was not confirmed. Check it before continuing.")}</p><button className={`${button} mt-2`} disabled={change.isPending} onClick={()=>change.mutate(()=>api.nativeRoom(room.id,`launches/${l.commandId}/inspect`,{}))}>{rt("Check connection")}</button></div>)}
+            {state.data?.launches.filter(l=>['unknown_attempt','blocked'].includes(l.state)||l.state==='failed'&&!l.resume&&!l.nativeSessionKey&&!l.hapiSessionId).map(l=><NativeLaunchSetup key={l.commandId} room={room} launch={l} machineId={machine} home={machines.data?.machines.find(item=>item.id===machine)?.metadata?.homeDir} onRefresh={refresh} onCreated={async id=>{await refresh();setSelected(id)}}/>)}
         </div>
         {selectedMember?.sessionId?<NativeConversation roomId={room.id} member={selectedMember} onSettings={()=>setSettingsMemberId(selectedMember.id)} onClose={()=>setSelected(null)} restoreFocus={()=>{if(conversationTrigger.current?.isConnected)conversationTrigger.current.focus()}}/>:null}
-        <Dialog.Root open={Boolean(settingsMember)} onOpenChange={value=>{if(!value)setSettingsMemberId(null)}}><Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-[55] bg-black/50"/><Dialog.Content aria-describedby={undefined} className="fixed left-1/2 top-1/2 z-[60] max-h-[calc(100dvh-2rem)] w-[min(92vw,28rem)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto ui-dialog ui-form p-5"><div className="flex items-start justify-between gap-3"><div><Dialog.Title className="ui-dialog-title">{settingsMember?.displayName} · {rt('Settings')}</Dialog.Title><p className="mt-1 text-xs text-[var(--app-hint)]">{settingsMember?`${rt(nativeMemberStatus(settingsMember))} · ${settingsMember.provider==='claude'?'Claude':'Codex'}`:null}</p></div><RoomReturnButton onClick={()=>setSettingsMemberId(null)} label={rt("Close Agent settings")}/></div>
+        <Dialog.Root open={Boolean(settingsMember)} onOpenChange={value=>{if(!value)setSettingsMemberId(null)}}><Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-[55] bg-black/50"/><Dialog.Content aria-describedby={undefined} className="ui-centered-dialog fixed left-1/2 top-1/2 z-[60] max-h-[calc(100dvh-2rem)] w-[min(92vw,28rem)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto ui-dialog ui-form p-5"><div className="flex items-start justify-between gap-3"><div><Dialog.Title className="ui-dialog-title">{settingsMember?.displayName} · {rt('Settings')}</Dialog.Title><p className="mt-1 text-xs text-[var(--app-hint)]">{settingsMember?`${rt(nativeMemberStatus(settingsMember))} · ${nativeMemberProvider(settingsMember)==='claude'?'Claude':'Codex'}`:null}</p></div><RoomReturnButton onClick={()=>setSettingsMemberId(null)} label={rt("Close Agent settings")}/></div>
             {change.error?<p role="alert" className="mt-3 text-xs text-red-600">{change.error.message}</p>:null}
             {settingsMember?<NativeAgentSettings key={settingsMember.id} member={settingsMember} delegation={state.data?.delegation} busy={change.isPending} workspace={room.directory}
+                managerTransfer={<TransferManagerSetting members={list} busy={change.isPending} onTransfer={async target=>{
+                    await change.mutateAsync(()=>api.transferRoomManager(room.id,{commandId:uuid(),expectedManagerId:settingsMember.id,
+                        expectedRosterVersion:state.data?.rosterVersion??room.rosterVersion,memberId:target.id,expectedControlEpoch:target.controlEpoch}))
+                    setSettingsMemberId(null)
+                    await cache.invalidateQueries({queryKey:['room-message-recipients',room.id]})
+                }}/>}
                 skills={<NativeAgentSkills api={api} roomId={room.id} member={settingsMember} busy={change.isPending}/>}
                 runtime={<NativeAgentRuntimeSettings api={api} roomId={room.id} member={settingsMember} busy={change.isPending} onConfig={config=>change.mutate(()=>api.nativeRoom(room.id,`agents/${settingsMember.id}/config`,{expectedControlEpoch:settingsMember.controlEpoch,...config}))}/>}
-                onSessionRename={title=>change.mutate(()=>api.nativeRoom(room.id,`agents/${settingsMember.id}/session-name`,{expectedControlEpoch:settingsMember.controlEpoch,title}))}
+                sessionName={{title:sessionName.data?.title,loading:sessionName.isFetching,error:Boolean(sessionName.error)}}
+                onSessionRename={title=>change.mutate(async()=>{
+                    await api.nativeRoom(room.id,`agents/${settingsMember.id}/session-name`,{expectedControlEpoch:settingsMember.controlEpoch,title})
+                    await sessionName.refetch()
+                })}
                 onConfig={permissionMode=>change.mutate(()=>api.nativeRoom(room.id,`agents/${settingsMember.id}/config`,{expectedControlEpoch:settingsMember.controlEpoch,permissionMode}))}
                 onContext={policy=>change.mutate(()=>api.nativeRoom(room.id,`agents/${settingsMember.id}/context`,{revision:settingsMember.profile!.revision,policy},'PUT'))}
                 onDelegation={policy=>change.mutate(()=>api.nativeRoom(room.id,'delegation',{revision:state.data!.delegation.revision,policy},'PUT'))}
@@ -273,6 +363,6 @@ export function NativeRoomAgents({room, sidebar = false, withTitle = true}:{room
                 })
             }}/>:null}
 
-        <Dialog.Root open={Boolean(renaming)} onOpenChange={value=>{if(!value)setRenaming(null)}}><Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-40 bg-black/40"/><Dialog.Content className="fixed left-1/2 top-1/2 z-50 w-[min(92vw,28rem)] -translate-x-1/2 -translate-y-1/2 ui-dialog ui-form p-5"><Dialog.Title className="ui-dialog-title">{rt("Rename Agent")}</Dialog.Title><Dialog.Description className="mt-1 text-sm text-[var(--app-hint)]">{rt("This changes the member's Room display name and @ handle.")}</Dialog.Description><label className="mt-4 block text-sm">{rt("Agent name")}<input autoFocus value={renameName} maxLength={120} onChange={e=>setRenameName(e.target.value)} className={field}/></label>{change.error?<p role="alert" className="mt-2 text-xs text-red-600">{change.error.message}</p>:null}<div className="mt-4 flex justify-end gap-2"><Dialog.Close asChild><button type="button" className={button}>{rt("Cancel")}</button></Dialog.Close><button type="button" disabled={!renaming||!renameName.trim()||renameName.trim()===renaming.displayName||change.isPending} onClick={()=>{if(!renaming)return;change.mutate(async()=>{await api.renameRoomMember(room.id,renaming.id,renameName.trim());setRenaming(null)})}} className={button}>{rt("Save")}</button></div></Dialog.Content></Dialog.Portal></Dialog.Root>
+        <Dialog.Root open={Boolean(renaming)} onOpenChange={value=>{if(!value)setRenaming(null)}}><Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-40 bg-black/40"/><Dialog.Content className="ui-centered-dialog fixed left-1/2 top-1/2 z-50 w-[min(92vw,28rem)] -translate-x-1/2 -translate-y-1/2 ui-dialog ui-form p-5"><Dialog.Title className="ui-dialog-title">{rt("Rename Agent")}</Dialog.Title><Dialog.Description className="mt-1 text-sm text-[var(--app-hint)]">{rt("This changes the member's Room display name and @ handle.")}</Dialog.Description><label className="mt-4 block text-sm">{rt("Agent name")}<input autoFocus value={renameName} maxLength={120} onChange={e=>setRenameName(e.target.value)} className={field}/></label>{change.error?<p role="alert" className="mt-2 text-xs text-red-600">{change.error.message}</p>:null}<div className="mt-4 flex justify-end gap-2"><Dialog.Close asChild><button type="button" className={button}>{rt("Cancel")}</button></Dialog.Close><button type="button" disabled={!renaming||!renameName.trim()||renameName.trim()===renaming.displayName||change.isPending} onClick={()=>{if(!renaming)return;change.mutate(async()=>{await api.renameRoomMember(room.id,renaming.id,renameName.trim());setRenaming(null)})}} className={button}>{rt("Save")}</button></div></Dialog.Content></Dialog.Portal></Dialog.Root>
     </section>
 }

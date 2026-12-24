@@ -289,3 +289,17 @@ describe('cli lazy session creation', () => {
         expect(response.status).toBe(409)
     })
 })
+
+
+describe('CLI native context bootstrap', () => {
+    it('adds the read-only policy snapshot only after session namespace access succeeds', async () => {
+        const snapshot={nativeSessionId:crypto.randomUUID(),revision:3,policy:{mode:'automatic',triggerPercent:80,reserveTokens:8000},model:'mock',windowTokens:258400}
+        const context=mock(()=>snapshot)
+        const app=createApp({resolveSessionAccess:(_id:string,namespace:string)=>namespace==='default'?{ok:true,sessionId:'private',session:{id:'private'}}:{ok:false,reason:'access-denied'},nativeRoomContextSetup:context} as never)
+        const allowed=await app.request('/cli/sessions/private',{headers:authHeaders()})
+        expect(allowed.status).toBe(200);expect((await allowed.json() as {roomContextSetup:unknown}).roomContextSetup).toEqual(snapshot)
+        expect(context).toHaveBeenCalledWith('private','default')
+        const denied=await app.request('/cli/sessions/private',{headers:{authorization:'Bearer wrong'}})
+        expect(denied.status).toBe(401);expect(context).toHaveBeenCalledTimes(1)
+    })
+})

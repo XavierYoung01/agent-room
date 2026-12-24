@@ -14,6 +14,7 @@ import { codexHome, saveRuntime, runtimeDirectory, runtimeAuthHash, findColdBind
 import { startCodexGateway, record, string, type Envelope } from './gateway';
 import { resolveSharedCodex, sharedLaunchConfig, initializeSharedClient, checkSharedCapabilities, type SharedLaunchOptions } from './launch';
 import { SharedCodexRoot } from './root';
+import { assertRoomProtocolResumeIsCold } from './roomProtocol';
 
 /** Ready only after the HAPI row and exact native thread are durably bound. */
 export type RuntimeReady = { sessionId: string; nativeThreadId: string; runtime: CodexRuntimeRecord };
@@ -107,7 +108,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
                 try {
                     await initializeSharedClient(control);
                     // Roots remain loaded by their independent side-clients.
-                    for (const threadId of roots.keys()) await control.request('thread/resume', { threadId });
+                    for (const [threadId, root] of roots) await control.request('thread/resume', root.config({ threadId }));
                     return;
                 } catch (error) {
                     logger.debug('[Codex shared] control reconnect', error);
@@ -208,7 +209,9 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
         assertRunning();
         // Cold-resumed threads predate the control connection's automatic
         // new-thread subscription. Subscribe once without changing settings.
-        await control.request('thread/resume', { threadId });
+        // Native resume reloads persisted instructions when overrides are absent.
+        // A second subscription must preserve the Room rules and MCP bridge too.
+        await control.request('thread/resume', root.config({ threadId }));
         await root.activate(initialOptions);
         await root.session.flush();
         await persist();
@@ -278,6 +281,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
         const cwd = string(params.cwd) ?? existing?.bootstrap.workingDirectory ?? launch.cwd;
         const root = request.method === 'thread/resume' && threadId
             ? await withThreadOwnership(home, threadId, id, async () => {
+                if (process.env.HAPI_NATIVE_ROOM_BINDING) await assertRoomProtocolResumeIsCold(control, threadId);
                 const root = await prepare(cwd, await findColdBinding(home, threadId));
                 await reserveRecord(root, threadId); return root;
             }) : await prepare(cwd, undefined, request.method === 'thread/fork' ? existing : undefined);
@@ -371,6 +375,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
             // Prove ownership before bootstrap can alter an existing HAPI
             // row's hostPid/metadata. Hold the lock until the reservation is durable.
             root = await withThreadOwnership(home, threadId, id, async () => {
+                if (process.env.HAPI_NATIVE_ROOM_BINDING) await assertRoomProtocolResumeIsCold(control, threadId);
                 const existing = options.existingSessionId ?? await findColdBinding(home, threadId);
                 const root = await prepare(launch.cwd, existing);
                 await reserveRecord(root, threadId); return root;

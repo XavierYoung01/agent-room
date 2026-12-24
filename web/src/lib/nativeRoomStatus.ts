@@ -1,5 +1,12 @@
 import type { NativeRoomMember } from '@/routes/NativeRoomAgents'
 
+/** Old Manager placeholders retain provider=system after binding a native session. */
+export function nativeMemberProvider(m: NativeRoomMember): string {
+    if (m.provider === 'codex' || m.provider === 'claude' || m.provider === 'pi') return m.provider
+    const flavor = m.session?.metadata?.flavor
+    return flavor === 'codex' || flavor === 'claude' ? flavor : m.provider
+}
+
 export function nativeMemberStatus(m:NativeRoomMember):string {
     if(m.executionBackend!=='native-hapi')return 'Legacy · not managed'
     if(m.profile?.archivedAt){
@@ -26,4 +33,3 @@ export function compactMemberStatus(m: NativeRoomMember): { label: string; dot: 
     if (m.session.thinking) return { label: 'Working', dot: 'bg-[var(--ui-success)]' }
     return { label: 'Online', dot: 'bg-[var(--ui-success)]' }
 }
-

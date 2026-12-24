@@ -1,4 +1,3 @@
-import { passiveNoticesEnabled } from '../rooms/passiveNoticePolicy'
 import {
     HAPI_SESSION_EXPORT_SCHEMA_VERSION,
     SESSION_EXPORT_MAX_BYTES,
@@ -9,6 +8,7 @@ import {
 import type { AttachmentMetadata, DecryptedMessage, Metadata, Session } from '@hapi/protocol/types'
 import {
     isClaudeChatVisibleMessage,
+    isCompactionCommandContent,
     isRedundantGoalStatusEventContent,
     unwrapRoleWrappedRecordEnvelope
 } from '@hapi/protocol/messages'
@@ -319,6 +319,7 @@ export class MessageService {
         // pagination of older pages.
         let queuedRows = requestedBefore === null
             ? this.store.messages.getUninvokedLocalMessages(sessionId)
+                .filter(message => !isCompactionCommandContent(message.content))
             : []
 
         let byId = new Map<string, typeof pageRows[number]>()
@@ -864,15 +865,10 @@ export class MessageService {
             throw new Error('sendMessage: scheduled messages with attachments are not supported')
         }
 
-        // Capability negotiation is mandatory: old wrappers see only ordinary
-        // input, and passive notices ride an independently triggered prompt.
-        const localId = payload.localId ?? crypto.randomUUID();
-        const metadata = this.store.sessions.getSession(sessionId)?.metadata as { nativeRoomNoticeProtocolVersion?: number; supersededBySessionId?: string; opencodeClearOperation?: unknown } | null;
-        const legacy = passiveNoticesEnabled() && !metadata?.supersededBySessionId && !metadata?.opencodeClearOperation && !payload.nativeRoomNotice && metadata?.nativeRoomNoticeProtocolVersion !== 1
-            && this.store.messages.lookupQueuedMessage(sessionId, localId).status === 'absent'
-            && (payload.scheduledAt == null || payload.scheduledAt <= Date.now());
-        const notices = legacy ? this.store.rooms.reserveLegacyNotices(sessionId, localId) : { ids: [], text: '' };
-        const text = notices.ids.length ? notices.text + '\n\n' + payload.text : payload.text;
+        // Room intent labels never select a passive delivery lane. Pending Room
+        // messages are dispatched individually with their original delivery IDs.
+        // Keep nativeRoomNotice only to replay already stored legacy inputs.
+        const text = payload.text;
         const sentFrom = payload.sentFrom ?? 'webapp'
         const deliveryMode = getNormalizedDeliveryMode(
             this.store.sessions.getSession(sessionId)?.metadata,
@@ -895,14 +891,7 @@ export class MessageService {
             }
         }
 
-        let inserted: ReturnType<Store['addMessageForCurrentSession']>;
-        try {
-            inserted = this.store.addMessageForCurrentSession(sessionId, content, payload.localId ?? (notices.ids.length ? localId : undefined), payload.scheduledAt ?? null);
-            this.store.rooms.settleLegacyNotices(localId, true);
-        } catch (error) {
-            this.store.rooms.settleLegacyNotices(localId, false);
-            throw error;
-        }
+        const inserted = this.store.addMessageForCurrentSession(sessionId, content, payload.localId ?? undefined, payload.scheduledAt ?? null);
         const actualSessionId = inserted.sessionId
         const msg = inserted.message
         // A duplicate localId is an idempotent retry, not proof that the

@@ -1,3 +1,5 @@
+import { RoomNativeLaunchEnvelopeSchema, type RoomNativeLaunchEnvelope } from '@hapi/protocol/roomAgentPolicy'
+import { RoomClaudeModelsResultSchema } from '@hapi/protocol/roomAgentPolicy'
 import { RoomNativeStopRequestSchema, RoomNativeStopResultSchema, type RoomNativeStopRequest } from '@hapi/protocol/roomAgentPolicy'
 import { RoomNativeSessionRenameRequestSchema, type RoomNativeSessionRenameRequest } from '@hapi/protocol/roomAgentPolicy'
 import { z } from 'zod'
@@ -47,12 +49,32 @@ import type {
 } from '@hapi/protocol/apiTypes'
 import type { Server } from 'socket.io'
 import type { RpcRegistry } from '../socket/rpcRegistry'
-import { RoomNativeTaskDispatchSchema, RoomNativeTaskLaunchResultSchema,
+import { RoomNativeTaskDispatchSchema, RoomNativeTaskInspectionRequestSchema, type RoomNativeTaskInspectionRequest, RoomNativeTaskLaunchResultSchema,
     RoomNativeTaskInspectionResultSchema, type RoomNativeTaskDispatch } from '@hapi/protocol/roomAgentPolicy'
 import { RoomNativeEnrollmentRequestSchema, RoomNativeEnrollmentAckSchema,
     type RoomNativeEnrollmentRequest } from '@hapi/protocol/roomAgentPolicy'
 import { RoomNativeEnrollmentInspectionRequestSchema,
     type RoomNativeEnrollmentInspectionRequest } from '@hapi/protocol/roomAgentPolicy'
+
+/** Exact session handler rejected the current credential: unlike a timeout,
+ * this is an explicit negative acknowledgement, usable only by owner recovery. */
+export class NativeRoomCredentialMissingError extends Error {
+    constructor() {
+        super('This session has not received its Room credential. Reconnect the existing Agent.')
+        this.name = 'NativeRoomCredentialMissingError'
+    }
+}
+
+function nativeEnrollmentAck(response: unknown) {
+    if (response && typeof response === 'object' && 'error' in response && typeof response.error === 'string') {
+        if (response.error === 'Native Room credential is not live in this HAPI process')
+            throw new NativeRoomCredentialMissingError()
+        throw new Error('Native Room enrollment failed: ' + response.error)
+    }
+    const parsed = RoomNativeEnrollmentAckSchema.safeParse(response)
+    if (!parsed.success) throw new Error('Native Room enrollment acknowledgement is invalid; inspect the existing Agent before retrying')
+    return parsed.data
+}
 
 const DEFAULT_RPC_TIMEOUT_MS = 30_000
 const MODEL_LIST_RPC_TIMEOUT_MS = 120_000
@@ -161,16 +183,16 @@ export class RpcGateway {
         return RoomNativeSavedResultSchema.parse(await this.machineRpc(request.machineId, RPC_METHODS.ListNativeRoomSessions, request))
     }
 
-    async launchNativeRoomTask(request: RoomNativeTaskDispatch) {
-        const command = RoomNativeTaskDispatchSchema.parse(request)
+    async launchNativeRoomTask(request: RoomNativeLaunchEnvelope) {
+        const command = RoomNativeLaunchEnvelopeSchema.parse(request)
         const result = await this.machineRpc(command.machineId, RPC_METHODS.LaunchNativeRoomTask,
             command, NATIVE_ROOM_LAUNCH_RPC_TIMEOUT_MS)
         return RoomNativeTaskLaunchResultSchema.parse(result)
     }
 
     /** Exact, read-only recovery probe. It never issues another spawn. */
-    async inspectNativeRoomTask(request: RoomNativeTaskDispatch) {
-        const command = RoomNativeTaskDispatchSchema.parse(request)
+    async inspectNativeRoomTask(request: RoomNativeTaskInspectionRequest) {
+        const command = RoomNativeTaskInspectionRequestSchema.parse(request)
         const result = await this.machineRpc(command.machineId, RPC_METHODS.InspectNativeRoomTask, command)
         return RoomNativeTaskInspectionResultSchema.parse(result)
     }
@@ -181,14 +203,14 @@ export class RpcGateway {
         const request = RoomNativeEnrollmentRequestSchema.parse(rawRequest)
         const response = await this.sessionRpc(request.hapiSessionId,
             RPC_METHODS.EnrollNativeRoomTask, request)
-        return RoomNativeEnrollmentAckSchema.parse(response)
+        return nativeEnrollmentAck(response)
     }
 
     async inspectNativeRoomEnrollment(rawRequest: RoomNativeEnrollmentInspectionRequest) {
         const request = RoomNativeEnrollmentInspectionRequestSchema.parse(rawRequest)
         const response = await this.sessionRpc(request.hapiSessionId,
             RPC_METHODS.InspectNativeRoomEnrollment, request, 2_000)
-        return RoomNativeEnrollmentAckSchema.parse(response)
+        return nativeEnrollmentAck(response)
     }
 
     async approvePermission(
@@ -484,6 +506,10 @@ export class RpcGateway {
             skills?: Array<{ name: string; description?: string }>
             error?: string
         }
+    }
+
+    async listClaudeModelsForSession(sessionId: string) {
+        return RoomClaudeModelsResultSchema.parse(await this.sessionRpc(sessionId, RPC_METHODS.ListClaudeModels, {}, 10_000))
     }
 
     async listCodexModelsForMachine(machineId: string): Promise<RpcListCodexModelsResponse> {

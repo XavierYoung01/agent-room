@@ -27,6 +27,7 @@ export class Session extends AgentSessionBase<EnhancedMode> {
     readonly startedBy: 'runner' | 'terminal';
     readonly startingMode: 'local' | 'remote';
     localLaunchFailure: LocalLaunchFailure | null = null;
+    nativeLaunchFailure: string | null = null;
     private nativeSkillNames = new Set<string>();
 
     constructor(opts: {
@@ -57,6 +58,9 @@ export class Session extends AgentSessionBase<EnhancedMode> {
             logPath: opts.logPath,
             sessionId: opts.sessionId,
             messageQueue: opts.messageQueue,
+            // Dequeue is not native acceptance. A premature consumed ACK makes
+            // the following durable dispatch fence fail before Claude sees input.
+            acknowledgeMessagesOnDequeue: !opts.client.nativeRoomEnrollment,
             onModeChange: opts.onModeChange,
             mode: opts.mode,
             sessionLabel: 'Session',

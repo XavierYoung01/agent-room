@@ -1,4 +1,4 @@
-import { getReasoningStreamId } from '@hapi/protocol/messages'
+import { getReasoningStreamId, isCompactionCommandContent } from '@hapi/protocol/messages'
 import type { ApiClient } from '@/api/client'
 import { normalizeDecryptedMessage } from '@/chat/normalize'
 import type { DecryptedMessage, MessageStatus, MessagesResponse } from '@/types/api'
@@ -496,7 +496,7 @@ function trimPreservingQueued(
     mode: 'append' | 'prepend'
 ): { kept: DecryptedMessage[]; dropped: DecryptedMessage[] } {
     const messages = dropSupersededReasoningSnapshots(incoming)
-    const queued = messages.filter(isQueuedForInvocation)
+    const queued = messages.filter(isPinnedQueuedMessage)
     const queuedIds = new Set(queued.map((message) => message.id))
     const nonQueued = messages.filter((message) => !queuedIds.has(message.id))
     const agentRuns = nonQueued.filter(isCodexAgentRunMessage)
@@ -507,6 +507,16 @@ function trimPreservingQueued(
         kept: mergeMessages([...regularTrim.kept, ...agentRunTrim.kept], queued),
         dropped: [...regularTrim.dropped, ...agentRunTrim.dropped]
     }
+}
+
+function isPinnedQueuedMessage(message: DecryptedMessage): boolean {
+    return isQueuedForInvocation(message) && !isCompactionCommandContent(message.content)
+}
+
+function oldestTimelinePosition(messages: DecryptedMessage[]): MessagePosition | null {
+    // Pending input can be attached from outside the fetched range. Its old
+    // timestamp must not pull the history cursor across unloaded messages.
+    return derivePosition(messages.filter(message => !isPinnedQueuedMessage(message)), 'oldest')
 }
 
 function optimisticMessage(message: DecryptedMessage): boolean {
@@ -565,7 +575,7 @@ function mergeIntoWindow(
         return next
     }
     if (mode === 'append') {
-        const oldest = derivePosition(kept, 'oldest')
+        const oldest = oldestTimelinePosition(kept)
         return buildState(next, {
             hasMore: true,
             oldestPositionAt: oldest?.at ?? next.oldestPositionAt,
@@ -622,14 +632,13 @@ function applyLatestResponse(
     const { kept, dropped } = trimPreservingQueued(incoming, VISIBLE_WINDOW_SIZE, 'append')
     const snapshotHead = pagePosition(response.page.snapshotHeadAt, response.page.snapshotHeadSeq)
         ?? derivePosition(response.messages, 'newest')
-    const newestKept = derivePosition(kept, 'newest')
-    const newest = snapshotHead && newestKept
-        ? (comparePosition(snapshotHead, newestKept) >= 0 ? snapshotHead : newestKept)
-        : snapshotHead ?? newestKept
+    // Only a REST snapshot certifies coverage. A concurrent live row may be
+    // beyond a missing interval and must not advance the catch-up cursor.
+    const newest = snapshotHead
     const responseOldest = pagePosition(response.page.nextBeforeAt, response.page.nextBeforeSeq)
     const previousOldest = readPosition(previous.oldestPositionAt, previous.oldestPositionSeq)
     const oldest = dropped.length > 0
-        ? derivePosition(kept, 'oldest')
+        ? oldestTimelinePosition(kept)
         : options.replaceServerRows
             ? responseOldest
             : responseOldest ?? previousOldest
@@ -673,6 +682,67 @@ function isCurrentTailSync(sessionId: string, generation: number): boolean {
     return getState(sessionId).syncGeneration === generation
 }
 
+async function fillSparseLatestWindow(
+    api: ApiClient,
+    sessionId: string,
+    generation: number,
+    latest: MessagesResponse,
+    initialLimit: number
+): Promise<void> {
+    let page = latest.page
+    let remaining = VISIBLE_WINDOW_SIZE - initialLimit
+    // Raw tools/usage rows can fill a page but render as one activity card.
+    // Complete a small recent context automatically, without walking the log.
+    while (page.hasMore && remaining > 0 && isCurrentTailSync(sessionId, generation)) {
+        const state = getState(sessionId)
+        if (state.viewMode !== 'tail' || state.requiresLatestReset || state.messages.some(message => {
+            const normalized = normalizeDecryptedMessage(message)
+            return normalized?.role === 'agent' && normalized.content.some(part => part.type === 'text' && part.text.trim())
+        })) return
+        const before = pagePosition(page.nextBeforeAt, page.nextBeforeSeq)
+        if (!before) return
+        const limit = Math.min(PAGE_SIZE, remaining)
+        let older: MessagesResponse
+        try {
+            older = await api.getMessages(sessionId, { beforeAt: before.at, beforeSeq: before.seq, limit })
+        } catch (error) {
+            // The next ordinary poll/refresh retries the latest snapshot;
+            // it must not get stuck only asking for rows after its tail.
+            if (isCurrentTailSync(sessionId, generation) && getState(sessionId).viewMode === 'tail') {
+                updateState(sessionId, previous => buildState(previous, { preferLatestOnActivation: true }))
+            }
+            throw error
+        }
+        if (!isCurrentTailSync(sessionId, generation) || getState(sessionId).viewMode !== 'tail') return
+        if (older.page.epoch !== state.epoch || older.page.reset) {
+            updateState(sessionId, previous => buildState(previous, {
+                epoch: null, newestPositionAt: null, newestPositionSeq: null, requiresLatestReset: true
+            }))
+            return
+        }
+        const nextBefore = pagePosition(older.page.nextBeforeAt, older.page.nextBeforeSeq)
+        if (older.page.hasMore && (!nextBefore || comparePosition(nextBefore, before) >= 0)) {
+            throw new Error('Message context cursor did not advance')
+        }
+        updateState(sessionId, previous => {
+            const combined = mergeMessages(previous.messages, older.messages.filter(shouldRetainWindowMessage))
+            const { kept, dropped } = trimPreservingQueued(combined, VISIBLE_WINDOW_SIZE, 'append')
+            const oldest = dropped.length > 0
+                ? oldestTimelinePosition(kept)
+                : nextBefore
+            return buildState(previous, {
+                messages: kept,
+                hasMore: older.page.hasMore || dropped.length > 0,
+                oldestPositionAt: oldest?.at ?? null,
+                oldestPositionSeq: oldest?.seq ?? null,
+                tailRevision: previous.tailRevision + 1
+            })
+        })
+        remaining -= limit
+        page = older.page
+    }
+}
+
 function finishTailSync(sessionId: string, generation: number, warning: string | null): void {
     updateState(sessionId, (previous) => {
         if (previous.syncGeneration !== generation) {
@@ -683,6 +753,7 @@ function finishTailSync(sessionId: string, generation: number, warning: string |
 }
 
 async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
+    if (shouldDeferTailSync(getState(sessionId))) return
     const generation = beginTailSync(sessionId)
     try {
         const initial = getState(sessionId)
@@ -718,6 +789,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                 })
                 return buildState(next, { preferLatestOnActivation: false })
             })
+            await fillSparseLatestWindow(api, sessionId, generation, response, latestPageSize)
             finishTailSync(sessionId, generation, null)
             return
         }
@@ -744,6 +816,7 @@ async function runTailSync(api: ApiClient, sessionId: string): Promise<void> {
                         requestBaseline
                     })
                 })
+                await fillSparseLatestWindow(api, sessionId, generation, response, PAGE_SIZE)
                 break
             }
 
@@ -842,7 +915,7 @@ function enterTailMode(previous: InternalState): InternalState {
     const { kept, dropped } = trimPreservingQueued(previous.messages, VISIBLE_WINDOW_SIZE, 'append')
     const forceLatest = previous.requiresLatestReset
     const oldest = dropped.length > 0
-        ? derivePosition(kept, 'oldest')
+        ? oldestTimelinePosition(kept)
         : readPosition(previous.oldestPositionAt, previous.oldestPositionSeq)
     return buildState(previous, {
         messages: kept,
@@ -904,11 +977,20 @@ export function activateMessageWindow(sessionId: string): void {
     }
 }
 
+function shouldDeferTailSync(state: InternalState): boolean {
+    // A heartbeat must not invalidate an in-flight prepend or replace the
+    // bounded history the reader is inspecting with the latest page. The
+    // missing tail is reconciled when they explicitly return to tail mode.
+    return !state.preferLatestOnActivation && state.epoch !== null && state.viewMode === 'history'
+        && (state.isLoadingMore || state.requiresLatestReset)
+}
+
 export function syncTailMessages(
     api: ApiClient,
     sessionId: string,
     options: { ensureAfterCurrent?: boolean } = {}
 ): Promise<void> {
+    if (shouldDeferTailSync(getState(sessionId))) return Promise.resolve()
     let controller = tailSyncControllers.get(sessionId)
     if (!controller) {
         controller = {
@@ -1076,22 +1158,9 @@ export function setMessageViewMode(sessionId: string, mode: MessageViewMode): vo
 export function ingestIncomingMessages(sessionId: string, incoming: DecryptedMessage[]): void {
     if (incoming.length === 0) return
     updateState(sessionId, (previous) => {
-        let merged = mergeIntoWindow(previous, incoming, {
+        return mergeIntoWindow(previous, incoming, {
             advanceTailRevision: true
         })
-        if (merged.epoch === null || merged.requiresLatestReset) {
-            return merged
-        }
-        const incomingNewest = derivePosition(incoming, 'newest')
-        const currentNewest = getNewestCursor(merged)
-        const newest = incomingNewest && (!currentNewest || comparePosition(incomingNewest, currentNewest) > 0)
-            ? incomingNewest
-            : currentNewest
-        merged = buildState(merged, {
-            newestPositionAt: newest?.at ?? null,
-            newestPositionSeq: newest?.seq ?? null
-        })
-        return merged
     })
 }
 

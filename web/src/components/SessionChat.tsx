@@ -54,7 +54,6 @@ import {
     resolveMessageDeliveryMode,
     type ComposerSendIntent,
 } from '@/lib/messageDelivery'
-import { isQueuedForInvocation, isPassiveRoomNotice } from '@/lib/messages'
 import { queryKeys } from '@/lib/query-keys'
 import {
     SESSION_CURSOR_CATALOG_SKU_TIMEOUT_MS,
@@ -334,6 +333,7 @@ function hasAbortableAgentRun(blocks: readonly ChatBlock[]): boolean {
 
 type SessionChatProps = {
     roomHeader: React.ReactNode
+    onOpenSettings?: () => void
     /** Room owns lifecycle and mutations for this native session. */
     roomMode: true
     api: ApiClient
@@ -849,14 +849,9 @@ function SessionChatInner(props: SessionChatProps) {
         setOutlineOpen(false)
     }, [props.session.id])
 
-    // Exclude user messages that haven't been invoked yet — those appear in the
-    // QueuedMessagesBar above the composer, not in the thread timeline. The
-    // `isQueuedForInvocation` predicate is shared with the window store and the
-    // floating bar so the three views never disagree about queued state.
-    const visibleMessages = useMemo(
-        () => props.messages.filter((m) => !isQueuedForInvocation(m) || isPassiveRoomNotice(m)),
-        [props.messages]
-    )
+    // Queued input belongs in the timeline too. Its status remains queued until
+    // the native invocation receipt arrives; persistence alone is not consumption.
+    const visibleMessages = props.messages
 
     const normalizedMessages: NormalizedMessage[] = useMemo(() => {
         // Clear caches immediately when session changes (before useEffect runs)
@@ -1278,6 +1273,7 @@ function SessionChatInner(props: SessionChatProps) {
                         onServiceTierChange={agentFlavor==='codex'&&codexModelAdvertisesFastTier(props.session.model,codexModelsState.models)?serviceTier=>configure({serviceTier}):undefined}
                         onSwitchToRemote={undefined}
                         onAbortRequest={handleAbort}
+                        onOpenSettings={props.onOpenSettings}
                         onTerminal={undefined}
                         terminalUnsupported={false}
                         autocompleteSuggestions={props.autocompleteSuggestions}

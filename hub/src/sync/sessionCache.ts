@@ -23,6 +23,7 @@ export class SessionCache {
     private readonly deduplicateInProgress: Set<string> = new Set()
     private readonly deduplicatePending: Set<string> = new Set()
     private readonly pendingThinkingUntilBySessionId: Map<string, number> = new Map()
+    private readonly reportedCodexServiceTier = new Map<string, { tier: string | null; time: number; identity: string }>()
     private readonly runtimeConfigUpdatedAtBySessionId: Map<string, Partial<Record<RuntimeConfigKey, number>>> = new Map()
     /**
      * Last time the hub saw real agent progress per session (tiann/hapi#1820).
@@ -37,6 +38,17 @@ export class SessionCache {
         private readonly store: Store,
         private readonly publisher: EventPublisher
     ) {
+    }
+
+    codexRuntimeIdentity(sessionId: string): string | undefined {
+        const session = this.sessions.get(sessionId), metadata = session?.metadata
+        if (!session || metadata?.flavor !== 'codex' || !metadata.capabilities?.concurrentClients
+            || !metadata.codexSessionId || !metadata.nativeBootId || !metadata.hostPid) return undefined
+        return JSON.stringify([session.namespace, metadata.codexSessionId, metadata.nativeBootId, metadata.hostPid])
+    }
+
+    getCodexServiceTierReport(sessionId: string) {
+        return this.reportedCodexServiceTier.get(sessionId)
     }
 
     getSessions(): Session[] {
@@ -138,6 +150,7 @@ export class SessionCache {
         if (!stored) {
             const existed = this.sessions.delete(sessionId)
             this.pendingThinkingUntilBySessionId.delete(sessionId)
+            this.reportedCodexServiceTier.delete(sessionId)
             this.runtimeConfigUpdatedAtBySessionId.delete(sessionId)
             this.agentProgressAtBySessionId.delete(sessionId)
             if (existed) {
@@ -446,6 +459,8 @@ export class SessionCache {
                 })
             }
             session.serviceTier = payload.serviceTier
+            const identity = this.codexRuntimeIdentity(session.id)
+            if (identity) this.reportedCodexServiceTier.set(session.id, { tier: payload.serviceTier, time: t, identity })
         }
         if (payload.collaborationMode !== undefined && !this.isStaleRuntimeKeepAlive(session.id, 'collaborationMode', t)) {
             session.collaborationMode = payload.collaborationMode
@@ -1199,6 +1214,7 @@ export class SessionCache {
         }
 
         this.sessions.delete(sessionId)
+        this.reportedCodexServiceTier.delete(sessionId)
         this.lastBroadcastAtBySessionId.delete(sessionId)
         this.todoBackfillAttemptedSessionIds.delete(sessionId)
         this.pendingThinkingUntilBySessionId.delete(sessionId)

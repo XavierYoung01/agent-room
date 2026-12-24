@@ -1,28 +1,12 @@
-import { useEffect } from 'react'
 import { useVoiceOptional } from '@/lib/voice-context'
+import { VoiceInputErrorNotice } from '@/components/ChatInput/VoiceInputErrorNotice'
 
 export function VoiceErrorBanner() {
     const voice = useVoiceOptional()
-
-    const shouldShow = voice && voice.status === 'error' && voice.errorMessage
-
-    useEffect(() => {
-        if (!shouldShow || !voice) return
-
-        const timer = setTimeout(() => {
-            voice.setStatus('disconnected')
-        }, 3000)
-
-        return () => clearTimeout(timer)
-    }, [shouldShow, voice])
-
-    if (!shouldShow) {
-        return null
-    }
-
-    return (
-        <div className="fixed top-0 left-0 right-0 bg-red-500 text-white text-center pb-2 pt-[calc(env(safe-area-inset-top)+0.5rem)] text-sm font-medium z-50 flex items-center justify-center border-b border-red-600">
-            {voice.errorMessage}
-        </div>
-    )
+    if (!voice) return null
+    return <div className="pointer-events-none fixed inset-x-0 top-[calc(env(safe-area-inset-top)+0.75rem)] z-[80] mx-auto w-full max-w-sm px-3">
+        <div className="pointer-events-auto"><VoiceInputErrorNotice
+            error={voice.status === 'error' ? voice.errorMessage : null}
+            onDismiss={() => voice.setStatus('disconnected')} /></div>
+    </div>
 }

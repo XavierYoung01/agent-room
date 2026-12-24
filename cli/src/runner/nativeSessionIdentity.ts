@@ -7,6 +7,12 @@ import type { Metadata } from '@/api/types'
  */
 export function nativeCodexBindingFromRunnerWebhook(agent: string, metadata: Metadata | undefined,
     childPid: number): { nativeSessionId: string; providerStoreFingerprint: string } | undefined {
+    if (agent === 'pi') {
+        if (metadata?.startedBy !== 'runner' || metadata.hostPid !== childPid || metadata.piNativeIdentitySource !== 'rpc-get-state') return undefined
+        const id = metadata.piSessionId, fingerprint = metadata.piStoreFingerprint
+        return id && /^[0-9a-f-]{36}$/i.test(id) && fingerprint && /^[0-9a-f]{64}$/.test(fingerprint)
+            ? {nativeSessionId:id,providerStoreFingerprint:fingerprint} : undefined
+    }
     if (agent === 'claude') {
         if (metadata?.startedBy !== 'runner' || metadata.hostPid !== childPid ||
             metadata.claudeNativeIdentitySource !== 'sdk-session-start') return undefined

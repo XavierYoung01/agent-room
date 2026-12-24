@@ -34,7 +34,7 @@ function hapiSessionChildTables(db: Database): string[] {
 }
 
 export type RoomNativeCopy = {
-    provider: 'claude' | 'codex'
+    provider: 'claude' | 'codex' | 'pi'
     hapiSessionId: string
     nativeSessionId: string
     providerStoreFingerprint: string
@@ -52,7 +52,7 @@ export function collectRoomNativeCopies(db: Database, roomId: string): RoomNativ
     const copies = new Map<string, RoomNativeCopy>()
     for (const row of rows) {
         if (!row.nativeKey || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(row.nativeKey) ||
-            !['claude','codex'].includes(row.provider) || !row.storeFingerprint ||
+            !['claude','codex','pi'].includes(row.provider) || !row.storeFingerprint ||
             !/^[\da-f]{64}$/.test(row.storeFingerprint))
             throw new RoomConflictError('Native session ownership is incomplete')
         if (db.prepare('SELECT 1 FROM room_members WHERE room_id<>? AND session_id=? LIMIT 1')
@@ -66,15 +66,15 @@ export function collectRoomNativeCopies(db: Database, roomId: string): RoomNativ
         let metadata: Record<string, unknown>
         try { metadata = JSON.parse(session.metadata ?? '{}') as Record<string, unknown> }
         catch { throw new RoomConflictError('Native HAPI session metadata is invalid') }
-        const nativeField = row.provider === 'codex' ? 'codexSessionId' : 'claudeSessionId'
-        const storeField = row.provider === 'codex' ? 'codexStoreFingerprint' : 'claudeStoreFingerprint'
+        const nativeField = row.provider + 'SessionId'
+        const storeField = row.provider + 'StoreFingerprint'
         if (metadata.startedBy !== 'runner' || metadata[nativeField] !== row.nativeKey ||
             metadata[storeField] !== row.storeFingerprint)
             throw new RoomConflictError('Native HAPI session identity is not attested')
         const duplicate = db.prepare(`SELECT 1 FROM sessions WHERE id<>? AND json_valid(metadata)
             AND json_extract(metadata,?)=? LIMIT 1`).get(row.sessionId, `$.${nativeField}`, row.nativeKey)
         if (duplicate) throw new RoomConflictError('Native provider session is shared by another HAPI session')
-        const copy: RoomNativeCopy = { provider: row.provider as 'claude' | 'codex',
+        const copy: RoomNativeCopy = { provider: row.provider as 'claude' | 'codex' | 'pi',
             hapiSessionId: row.sessionId, nativeSessionId: row.nativeKey,
             providerStoreFingerprint: row.storeFingerprint }
         const prior = copies.get(row.sessionId)

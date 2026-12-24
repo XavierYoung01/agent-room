@@ -1,5 +1,5 @@
 import type { RoomNativeStopRequest, RoomNativeLedgerPurge } from '@hapi/protocol/roomAgentPolicy'
-import type { RoomNativeTaskDispatch, RoomNativeEnrollmentRequest, RoomNativeSavedQuery } from '@hapi/protocol/roomAgentPolicy'
+import type { RoomNativeTaskDispatch, RoomNativeTaskInspectionRequest, RoomNativeEnrollmentRequest, RoomNativeSavedQuery } from '@hapi/protocol/roomAgentPolicy'
 /**
  * Sync Engine for HAPI Telegram Bot (Direct Connect)
  *
@@ -9,7 +9,7 @@ import type { RoomNativeTaskDispatch, RoomNativeEnrollmentRequest, RoomNativeSav
  * - No E2E encryption; data is stored as JSON in SQLite
  */
 
-import { isKnownFlavor, isLiveLifecycleState, isSteeringSupportedForSession, type LocalResumeTarget, type ResumableSession, type SessionEndReason } from '@hapi/protocol'
+import { isObject, isKnownFlavor, isLiveLifecycleState, isSteeringSupportedForSession, type LocalResumeTarget, type ResumableSession, type SessionEndReason } from '@hapi/protocol'
 import {
     cliBinaryUpdatedOnDisk,
     isMachineCapabilitySkewed,
@@ -372,6 +372,18 @@ export class SyncEngine {
 
     nativeSessionRoomOwner(sessionId:string,namespace:string):number|null {
         return this.store.rooms.nativeSessionRoomOwner(namespace,sessionId)
+    }
+
+    nativeRoomContextSetup(sessionId: string, namespace: string) {
+        const session = this.getSessionByNamespace(sessionId, namespace)
+        const policy = session && this.store.rooms.native.getSessionContextPolicy(namespace, sessionId)
+        if (!session || !policy || session.metadata?.codexSessionId !== policy.nativeSessionId) return null
+        const usage = session.metadata.nativeRoomContext
+        const fresh = usage?.nativeSessionId === policy.nativeSessionId && usage.source === 'codex-app-server'
+            && Boolean(usage.model) && usage.model === session.model
+            && Date.now() - usage.observedAt <= 120_000 && usage.observedAt <= Date.now() + 5_000
+        return { ...policy, model: session.model ?? null,
+            windowTokens: fresh && Number.isSafeInteger(usage.windowTokens) ? usage.windowTokens : null }
     }
 
     resolveSessionAccess(
@@ -1059,10 +1071,21 @@ export class SyncEngine {
         this.sessionCache.recordSessionActivity(actualSessionId, Date.now())
     }
 
+    hasUninvokedMessages(sessionId:string,onlyCompaction=false):boolean {
+        const messages=this.store.messages.getUninvokedLocalMessages(sessionId).filter(message=>
+            message.scheduledAt==null||message.scheduledAt<=Date.now()||message.deliveryState==='indeterminate')
+        return !onlyCompaction?messages.length>0:messages.some(message=>{
+            const record=unwrapRoleWrappedRecordEnvelope(message.content)
+            if(record?.role!=='user')return false
+            const text=typeof record.content==='string'?record.content:isObject(record.content)?record.content.text:null
+            return typeof text==='string'&&text.trim()==='/compact'
+        })
+    }
+
     async stopNativeRoomSession(request:RoomNativeStopRequest) { return this.rpcGateway.stopNativeRoomSession(request) }
     async purgeNativeRoomLedger(request: RoomNativeLedgerPurge) { return this.rpcGateway.purgeNativeRoomLedger(request) }
     async launchNativeRoomTask(request: RoomNativeTaskDispatch) { return this.rpcGateway.launchNativeRoomTask(request) }
-    async inspectNativeRoomTask(request: RoomNativeTaskDispatch) { return this.rpcGateway.inspectNativeRoomTask(request) }
+    async inspectNativeRoomTask(request: RoomNativeTaskInspectionRequest) { return this.rpcGateway.inspectNativeRoomTask(request) }
     async enrollNativeRoomTask(request: RoomNativeEnrollmentRequest) { return this.rpcGateway.enrollNativeRoomTask(request) }
     async listNativeRoomSessions(request: RoomNativeSavedQuery) { return this.rpcGateway.listNativeRoomSessions(request) }
 
@@ -2009,6 +2032,9 @@ export class SyncEngine {
             return
         }
 
+        const requestedAt = Date.now()
+        const runtimeIdentity = this.sessionCache.codexRuntimeIdentity(sessionId)
+        const previousTierReport = this.sessionCache.getCodexServiceTierReport(sessionId)
         const result = await this.rpcGateway.requestSessionConfig(sessionId, config) as Record<string, unknown>
         if (!result || typeof result !== 'object') {
             throw new Error('Invalid response from session config RPC')
@@ -2026,6 +2052,18 @@ export class SyncEngine {
             }
         }
         if (typeof obj.error === 'string' && obj.error.trim().length > 0) {
+            // Older live workers compare the native "default" echo to null and
+            // time out despite reporting Standard through session-alive. Accept
+            // only a fresh report for this exact runtime and this one setting;
+            // never mask other errors, reuse cached state, or resend the RPC.
+            const report = this.sessionCache.getCodexServiceTierReport(sessionId)
+            const current = this.sessionCache.getSession(sessionId)
+            if (obj.error === 'Native settings update is not confirmed; reconnect before retrying'
+                && Object.keys(config).length === 1 && config.serviceTier === 'standard'
+                && runtimeIdentity && runtimeIdentity === this.sessionCache.codexRuntimeIdentity(sessionId)
+                && report && report !== previousTierReport && report.identity === runtimeIdentity
+                && report.time >= requestedAt && report.tier === 'standard'
+                && current?.active && current.serviceTier === 'standard') return
             throw new Error(obj.error)
         }
         const applied = obj.applied
@@ -2042,6 +2080,9 @@ export class SyncEngine {
 
         if (config.permissionMode !== undefined && applied.permissionMode !== config.permissionMode) {
             throw new Error('Native session did not confirm the requested permission mode')
+        }
+        if ((config.serviceTier === 'standard' || config.serviceTier === 'fast') && applied.serviceTier !== config.serviceTier) {
+            throw new Error('Native session did not confirm the requested service tier')
         }
         this.sessionCache.applySessionConfig(sessionId, applied)
     }
@@ -4038,6 +4079,10 @@ export class SyncEngine {
 
     async listPiModelsForMachine(machineId: string): Promise<RpcListPiModelsResponse> {
         return await this.rpcGateway.listPiModelsForMachine(machineId)
+    }
+
+    async listClaudeModelsForSession(sessionId: string) {
+        return this.rpcGateway.listClaudeModelsForSession(sessionId)
     }
 
     async listCodexModelsForMachine(machineId: string): Promise<RpcListCodexModelsResponse> {

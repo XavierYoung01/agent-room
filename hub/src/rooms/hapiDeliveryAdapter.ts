@@ -1,4 +1,3 @@
-import { passiveNoticesEnabled } from './passiveNoticePolicy'
 import type { SyncEngine } from '../sync/syncEngine'
 import type { RoomStore } from './store'
 import { RoomDeliveryDispatcher, type NativeDeliveryResult, type RoomDeliveryAdapter } from './dispatcher'
@@ -25,12 +24,8 @@ export class HapiRoomDeliveryAdapter implements RoomDeliveryAdapter {
         if (!engine) return { status: 'deferred', reason: 'Runner is not connected', retryAfterMs: 5_000 }
         const session = engine.getSessionByNamespace(delivery.sessionId, envelope.namespace)
         if (!session) return { status: 'deferred', reason: 'Target HAPI session is unavailable in this namespace', retryAfterMs: 5_000 }
-        if (envelope.notice && !passiveNoticesEnabled())
-            return { status: 'deferred', reason: 'Passive context delivery is disabled; notice retained without replay', retryAfterMs: 60_000 }
-        if (envelope.notice && session.metadata?.nativeRoomNoticeProtocolVersion !== 1)
-            return { status: 'deferred', reason: 'Notice waits for a notice-capable session; legacy input must not wake the Agent', retryAfterMs: 60_000 }
         const nativeImageReferences = envelope.images.length ? '\nRoom images: ' + envelope.images.map(image => JSON.stringify({
-            ...((session.metadata?.nativeRoomProtocolVersion === 2 || session.metadata?.nativeRoomProtocolVersion === 3) ? {} : {roomId:delivery.roomId}), imageId:image.id, sha256:image.sha256
+            ...((session.metadata?.nativeRoomProtocolVersion === 2 || session.metadata?.nativeRoomProtocolVersion === 3 || session.metadata?.nativeRoomProtocolVersion === 4 || session.metadata?.nativeRoomProtocolVersion === 5) ? {} : {roomId:delivery.roomId}), imageId:image.id, sha256:image.sha256
         })).join(' ') : ''
         const inspection = this.store.nativeDeliveryInspection(delivery)
         if (!inspection && this.store.nativeDeliveryRequiresInspection(delivery))
@@ -51,7 +46,19 @@ export class HapiRoomDeliveryAdapter implements RoomDeliveryAdapter {
                     retryAfterMs: 5_000 }
         }
         await engine.sendMessage(session.id, { text: envelope.text+nativeImageReferences, localId: delivery.id, sentFrom: 'webapp',
-            deliveryMode: 'queue', ...(envelope.notice ? { nativeRoomNotice: true } : {}), ...(inspection ? { nativeRoomCredentialId: inspection.credentialId } : {}) })
+            deliveryMode: 'queue', ...(inspection ? { nativeRoomCredentialId: inspection.credentialId } : {}) })
+        // The Hub write above is accepted independently of native consumption.
+        // Try the existing exact-ID queue-to-steer operation only for this new
+        // delivery; never scan or re-submit old accepted/uncertain input.
+        const current = engine.getSessionByNamespace(delivery.sessionId, envelope.namespace)
+        const provider = current?.metadata?.flavor ?? inspection?.binding.provider
+        if (provider === 'codex' && current?.active && current.thinking &&
+            !engine.hasUninvokedMessages?.(delivery.sessionId,true) &&
+            !Object.keys(current.agentState?.requests ?? {}).length && this.store.nativeDeliveryBindingValid(delivery) &&
+            this.store.getSnapshot(envelope.namespace, delivery.roomId).room.lifecycleState === 'active') {
+            try { await engine.steerQueuedMessage(delivery.sessionId, delivery.id) }
+            catch { /* Native queue owns fallback/uncertainty; never emit the body again. */ }
+        }
         return { status: 'accepted', receipt: delivery.id, rosterVersion: envelope.rosterVersion }
     }
 }
@@ -60,7 +67,8 @@ export class RoomDeliveryPump {
     private running: Promise<void> | null = null
     private dirty = false
     private timer: ReturnType<typeof setTimeout> | null = null
-    constructor(private readonly dispatcher: RoomDeliveryDispatcher, private readonly store: RoomStore, private readonly onTransition: (delivery: RoomDelivery) => void = () => {}, private readonly terminalOnly = false) {}
+    constructor(private readonly dispatcher: RoomDeliveryDispatcher, private readonly store: RoomStore, private readonly onTransition: (delivery: RoomDelivery) => void = () => {}, private readonly terminalOnly = false,
+        private readonly beforeDispatch?: () => Promise<void>) {}
     wake(): void {
         if (this.timer) { clearTimeout(this.timer); this.timer = null }
         if (this.running) { this.dirty = true; return }
@@ -72,6 +80,7 @@ export class RoomDeliveryPump {
     async waitForIdle(): Promise<void> { while (this.running) await this.running }
     private async run(): Promise<void> {
         while (true) {
+            await this.beforeDispatch?.()
             const delivery = await this.dispatcher.dispatchOne()
             if (!delivery) break
             this.onTransition(delivery)

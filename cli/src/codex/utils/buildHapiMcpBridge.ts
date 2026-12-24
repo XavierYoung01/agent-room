@@ -126,6 +126,8 @@ export async function buildHapiMcpBridge(
         if ((NATIVE_ROOM_MCP_TOOL_NAMES as readonly string[]).includes(name)) tools[name] = { approval_mode: 'approve' };
     }
 
+    if (client.nativeRoomEnrollment) bridgeCommand.args.push('--room-tools-live');
+
     return {
         server: {
             url: happyServer.url,

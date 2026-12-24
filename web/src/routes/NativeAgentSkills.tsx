@@ -10,7 +10,7 @@ export function NativeAgentSkills({ api, roomId, member, busy }: { api: ApiClien
     const rt = useRoomText(), [search, setSearch] = useState('')
     const catalog = useQuery({
         queryKey: ['room-agent-skills', roomId, member.id, member.sessionId, member.controlEpoch],
-        queryFn: () => api.nativeRoom<Catalog>(roomId, `agents/${member.id}/skills`), retry: false, staleTime: 30_000
+        queryFn: () => api.nativeRoom<Catalog>(roomId, `agents/${member.id}/skills`), retry: false, staleTime: 0, refetchOnMount: 'always'
     })
     const skills = catalog.data?.success && catalog.data.source === 'provider-api' ? catalog.data.skills ?? [] : []
     const filtered = skills.filter(skill => `${skill.name} ${skill.description ?? ''}`.toLocaleLowerCase().includes(search.toLocaleLowerCase()))

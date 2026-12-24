@@ -1,7 +1,9 @@
+import { verifyRoomWorkspace } from '../../rooms/workspace'
 import { archiveRoomWithPausedAgents } from '../../rooms/archiveRoom'
 import { localRoomRunner } from '../../rooms/localRunner'
 import { createNativeRoomsRoutes } from './nativeRooms'
 import { Hono } from 'hono'
+import { RoomManagerTransferSchema } from '@hapi/protocol/rooms'
 import { bodyLimit } from 'hono/body-limit'
 import {
     RoomArrangementPatchSchema,
@@ -34,8 +36,9 @@ import { RoomAuthorizationError, RoomConflictError, RoomNotFoundError, RoomValid
 import type { SSEManager } from '../../sse/sseManager'
 import type { WebAppEnv } from '../middleware/auth'
 import { resolve, sep, relative, isAbsolute } from 'node:path'
-import { readFileSync, realpathSync, statSync } from 'node:fs'
-import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { RoomNativeSavedQuerySchema } from '@hapi/protocol/roomAgentPolicy'
+import { nativeSessionInUse, assertNativeSessionUnused } from '../../rooms/nativeSessionUse'
 import { z } from 'zod'
 import { launchReservedNativeTaskThroughRpc, enrollReservedNativeTaskThroughRpc } from '../../rooms/nativeTaskLaunch'
 import type { SyncEngine } from '../../sync/syncEngine'
@@ -175,7 +178,30 @@ export function createRoomsRoutes(store: Store, getSseManager: () => SSEManager 
         } catch (error) { return roomError(c, error) }
     })
 
+    app.post('/rooms/native/saved-sessions', roomBodyLimit, async c => {
+        if (!sameOrigin(c)) return c.json({error:'Cross-origin request denied'},403)
+        const parsed=RoomNativeSavedQuerySchema.safeParse({...await c.req.json().catch(()=>null),namespace:c.get('namespace')})
+        if (!parsed.success) return c.json({error:'Invalid session query'},422)
+        try {
+            const engine=getSyncEngine?.(),request=parsed.data
+            if (!engine) return c.json({error:'Native Runner unavailable'},503)
+            const machine=localRoomRunner(engine.getOnlineMachinesByNamespace(request.namespace))
+            if (!machine || machine.id!==request.machineId || !machine.active ||
+                !machine.metadata?.capabilities?.includes('launch-native-room-task'))
+                throw new RoomConflictError('The unique online local Agent service is required')
+            let workspace:string
+            try { workspace=(await verifyRoomWorkspace(request.workspace)).canonical }
+            catch { throw new RoomValidationError('Manager folder does not exist or cannot be accessed') }
+            const result=await engine.listNativeRoomSessions({...request,workspace})
+            return c.json({...result,sessions:result.sessions.map(session=>({...session,
+                unavailable:session.usage==='in_use'||store.rooms.native.savedSessionUnavailable(machine.id,request.provider,session.nativeSessionId,session.providerStoreFingerprint)||
+                    nativeSessionInUse(engine,machine.id,request.provider,session.nativeSessionId,session.providerStoreFingerprint)}))})
+        } catch(error) { return roomError(c,error) }
+    })
+
     app.post('/rooms', roomBodyLimit, async (c) => {
+        if (!sameOrigin(c)) return c.json({error:'Cross-origin request denied'},403)
+        if (process.env.AGENT_ROOM_NATIVE_FALLBACK==='1') return c.json({error:'Native lifecycle is paused in data-preserving fallback mode'},503)
         const parsed = RoomCreateRequestSchema.safeParse(await c.req.json().catch(() => null))
         if (!parsed.success) return c.json({ error: 'Invalid body', issues: parsed.error.flatten() }, 400)
         try {
@@ -188,28 +214,35 @@ export function createRoomsRoutes(store: Store, getSseManager: () => SSEManager 
             if (parsed.data.managerMachineId && parsed.data.managerMachineId !== machine.id)
                 return c.json({ error: 'Rooms are created on this computer' }, 409)
             if (!parsed.data.directory.trim()) return c.json({ error: 'Choose a Room workspace before creating a Room' }, 422)
-            let directory:string
-            try { directory=realpathSync(parsed.data.directory.trim()) }
-            catch { throw new RoomValidationError('Room workspace does not exist') }
-            if (!statSync(directory).isDirectory()) return c.json({ error: 'Room workspace must be a directory' }, 422)
-            const insideRunnerRoot=(machine.metadata?.workspaceRoots??[]).some(root=>{
-                try {const suffix=relative(realpathSync(root),directory);return suffix!==".."&&!suffix.startsWith('../')&&!isAbsolute(suffix)}
-                catch{return false}
+            const verifiedWorkspace=await verifyRoomWorkspace(parsed.data.directory.trim())
+            const directory=verifiedWorkspace.canonical
+            const roots=await Promise.all((machine.metadata?.workspaceRoots??[]).map(async root=>{
+                try { return (await verifyRoomWorkspace(root)).canonical }
+                catch { return null }
+            }))
+            const insideRunnerRoot=roots.some(root=>{
+                if(root===null)return false
+                const suffix=relative(root,directory)
+                return suffix!==".."&&!suffix.startsWith('../')&&!isAbsolute(suffix)
             })
             if(!insideRunnerRoot)throw new RoomValidationError('Room workspace must be inside a native Runner workspace root')
             const input = { ...parsed.data, directory }
-            const result = store.rooms.createRoom(c.get('namespace'), c.get('userId'), {...input,native:true})
+            if(input.managerResume&&!store.rooms.hasRoomCreationCommand(c.get('namespace'),c.get('userId'),input.commandId)) {
+                if(nativeSessionInUse(engine,machine.id,input.managerProvider??'codex',input.managerResume.nativeSessionId,input.managerResume.providerStoreFingerprint))
+                    throw new RoomConflictError('This conversation is already running; open its existing Agent instead')
+                await assertNativeSessionUnused(engine,c.get('namespace'),machine.id,input.managerProvider??'codex',directory,input.managerResume)
+            }
+            const {result,manager:reservation}=store.rooms.createNativeRoomWithManager(c.get('namespace'),c.get('userId'),input,machine.id,()=>{
+                if (input.managerResume && nativeSessionInUse(engine,machine.id,input.managerProvider??'codex',
+                    input.managerResume.nativeSessionId,input.managerResume.providerStoreFingerprint))
+                    throw new RoomConflictError('This conversation is already running; end its original process before adopting it')
+            },verifiedWorkspace)
             if (result.inserted) broadcast(c.get('namespace'), result.event)
             // Derive a stable second command from the Room creation command. A lost
             // HTTP reply may re-enter here, but it cannot create a second Manager.
-            const digest = createHash('sha256').update('native-manager:'+input.commandId).digest('hex')
-            const managerCommandId = `${digest.slice(0,8)}-${digest.slice(8,12)}-4${digest.slice(13,16)}-a${digest.slice(17,20)}-${digest.slice(20,32)}`
+            const managerCommandId=reservation.reservation.commandId
             let managerLaunch: { state:string; error?:string } = { state:'starting' }
             try {
-                const reservation=store.rooms.native.reservePermanentAgent(c.get('namespace'),result.snapshot.room.id,c.get('userId'),{
-                    commandId:managerCommandId,role:'manager',displayName:'Manager',provider:input.managerProvider??'codex',
-                    workspace:directory,machineId:machine.id,contextPolicy:{mode:'off'}
-                })
                 if (reservation.inserted) {
                     await launchReservedNativeTaskThroughRpc(store.rooms.native,c.get('namespace'),result.snapshot.room.id,managerCommandId,machine.id,engine)
                 }
@@ -413,6 +446,18 @@ export function createRoomsRoutes(store: Store, getSseManager: () => SSEManager 
         try {
             const result = store.rooms.amendArrangement(c.get('namespace'), c.req.param('id'), c.get('userId'), parsed.data)
             if (result.inserted) broadcast(c.get('namespace'), result.event)
+            return c.json(result)
+        } catch (error) { return roomError(c, error) }
+    })
+
+    app.post('/rooms/:id/manager', roomBodyLimit, async c => {
+        if (!sameOrigin(c)) return c.json({error:'Cross-origin request denied'}, 403)
+        if (process.env.AGENT_ROOM_NATIVE_FALLBACK==='1') return c.json({error:'Native lifecycle is paused in data-preserving fallback mode'},503)
+        const parsed = RoomManagerTransferSchema.safeParse(await c.req.json().catch(() => null))
+        if (!parsed.success) return c.json({error:'Invalid Manager transfer'}, 400)
+        try {
+            const result = store.rooms.transferManager(c.get('namespace'), c.req.param('id'), c.get('userId'), parsed.data)
+            if (result.inserted) { broadcast(c.get('namespace'), result.event); wakeDeliveries?.() }
             return c.json(result)
         } catch (error) { return roomError(c, error) }
     })

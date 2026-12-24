@@ -3,6 +3,7 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs'
 import { dirname } from 'node:path'
 
 import { MachineStore } from './machineStore'
+import { ModelApiStore, MODEL_APIS_SCHEMA } from './modelApiStore'
 import { MessageStore } from './messageStore'
 import { addMessage } from './messages'
 import type { StoredMessage } from './types'
@@ -42,7 +43,7 @@ export {
     WorkGraphValidationError
 } from './workGraph'
 
-const SCHEMA_VERSION: number = 26
+const SCHEMA_VERSION: number = 27
 const REQUIRED_TABLES = [
     'sessions',
     'machines',
@@ -55,7 +56,8 @@ const REQUIRED_TABLES = [
     'usage_events',
     'usage_scan_state',
     'events',
-    'event_links'
+    'event_links',
+    'model_apis'
 ] as const
 
 export class Store {
@@ -72,6 +74,7 @@ export class Store {
     readonly usage: UsageStore
     readonly workGraph: WorkGraphStore
     readonly rooms: RoomStore
+    readonly modelApis: ModelApiStore
 
     /**
      * Filesystem path of the underlying SQLite database, or ':memory:' for
@@ -127,6 +130,7 @@ export class Store {
         this.usage = new UsageStore(this.db)
         this.workGraph = new WorkGraphStore(this.db)
         this.rooms = new RoomStore(this.db)
+        this.modelApis = new ModelApiStore(this.db)
     }
 
     /**
@@ -349,6 +353,7 @@ export class Store {
             23: () => this.migrateFromV23ToV24(),
             24: () => this.migrateFromV24ToV25(),
             25: () => this.migrateFromV25ToV26(),
+            26: () => this.db.exec(MODEL_APIS_SCHEMA),
         })
 
         if (currentVersion === 0) {
@@ -395,6 +400,7 @@ export class Store {
     }
 
     private createSchema(): void {
+        this.db.exec(MODEL_APIS_SCHEMA)
         this.db.exec(`
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,

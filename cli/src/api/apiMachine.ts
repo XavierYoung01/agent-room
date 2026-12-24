@@ -1,3 +1,4 @@
+import { RoomNativeLaunchEnvelopeSchema, RoomNativeTaskInspectionRequestSchema, type RoomNativeTaskInspectionRequest, type RoomNativeInitialFailureProof, type RoomNativeLaunchEnvelope } from '@hapi/protocol/roomAgentPolicy'
 import { RoomNativeStopRequestSchema, RoomNativeLedgerPurgeSchema, RoomNativeSessionRenameRequestSchema,
     type RoomNativeSessionRenameRequest, type RoomNativeLaunchFailureProof,
     type RoomNativeStopRequest, type RoomNativeLedgerPurge } from '@hapi/protocol/roomAgentPolicy'
@@ -78,9 +79,10 @@ export { normalizeWindowsDriveRoot } from './machinePathPolicy'
 type MachineRpcHandlers = {
     spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>
     /** Only the Runner process registers this; no public spawn route calls it yet. */
-    launchNativeRoomTask?: (request: RoomNativeTaskDispatch) => Promise<
+    launchNativeRoomTask?: (request: RoomNativeLaunchEnvelope) => Promise<
         { state: 'bound'; receipt: RoomNativeTaskLaunchReceipt } | { state: 'unknown_attempt' }>
-    inspectNativeRoomTask?: (request: RoomNativeTaskDispatch) => Promise<
+    inspectNativeRoomTask?: (request: RoomNativeTaskInspectionRequest) => Promise<
+        { state: 'initial_failed'; proof: RoomNativeInitialFailureProof } |
         { state: 'absent' | 'starting' | 'unknown_attempt' } |
         { state: 'failed'; proof: RoomNativeLaunchFailureProof } |
         { state: 'bound'; receipt: RoomNativeTaskLaunchReceipt }>
@@ -445,7 +447,7 @@ export class ApiMachineClient {
             const path = await this.pathPolicy.resolveForCheck(request.workspace)
             if (path !== request.workspace || !this.pathPolicy.isWithinSpawnRoots(path))
                 throw new Error('Native saved session workspace outside Runner roots')
-            return listNativeSavedSessions(request.provider, path, request.offset)
+            return listNativeSavedSessions(request.provider, path, request.offset, request.nativeSessionId)
         })
         if (stopNativeRoomSession) this.rpcHandlerManager.registerHandler(RPC_METHODS.StopNativeRoomSession, async(params:unknown)=> {
             const request=RoomNativeStopRequestSchema.parse(params)
@@ -460,7 +462,9 @@ export class ApiMachineClient {
         })
         if (launchNativeRoomTask) {
             this.rpcHandlerManager.registerHandler(RPC_METHODS.LaunchNativeRoomTask, async (params: unknown) => {
-                const request = validateNativeIdentity(params)
+                const request = RoomNativeLaunchEnvelopeSchema.parse(params)
+                const { piConnection: _secret, ...identity } = request
+                validateNativeIdentity(identity)
                 const resolved = await this.pathPolicy.resolveForCheck(request.workspace)
                 if (resolved !== request.workspace || !this.pathPolicy.isWithinSpawnRoots(resolved))
                     throw new Error('Native Room workspace is outside canonical Runner roots')
@@ -469,7 +473,10 @@ export class ApiMachineClient {
         }
         if (inspectNativeRoomTask) {
             this.rpcHandlerManager.registerHandler(RPC_METHODS.InspectNativeRoomTask,
-                async (params: unknown) => await inspectNativeRoomTask(validateNativeIdentity(params)))
+                async (params: unknown) => {
+                    const { discardSetup, ...identity } = RoomNativeTaskInspectionRequestSchema.parse(params)
+                    return inspectNativeRoomTask({ ...validateNativeIdentity(identity), ...(discardSetup ? { discardSetup } : {}) })
+                })
         }
         if (renameNativeRoomSession) this.rpcHandlerManager.registerHandler(RPC_METHODS.RenameNativeRoomSession,
             async (params: unknown) => {

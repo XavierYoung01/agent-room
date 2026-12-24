@@ -23,6 +23,17 @@ describe('ApiClient error mapping', () => {
         expect(fetchMock).toHaveBeenCalledTimes(1)
     })
 
+    it('keeps automatic chat cleanup authenticated and fenced during page departure', async () => {
+        fetchMock.mockResolvedValueOnce(new Response('{}',{status:200}))
+        await new ApiClient('token').nativeRoom('room','agents/member/control',
+            {held:false,expectedControlEpoch:7,expectedControlUpdatedAt:10},'POST',{keepalive:true})
+        const [url,init]=fetchMock.mock.calls[0]
+        expect(url).toBe('/api/rooms/room/native/agents/member/control')
+        expect(init.keepalive).toBe(true)
+        expect(init.headers.get('authorization')).toBe('Bearer token')
+        expect(JSON.parse(init.body)).toEqual({held:false,expectedControlEpoch:7,expectedControlUpdatedAt:10})
+    })
+
     it('does not expose a proxy HTML page as an error message', async () => {
         fetchMock.mockResolvedValueOnce(new Response('<html>proxy error</html>',{status:502}))
         await expect(new ApiClient('token').nativeRoom('room','state')).rejects.toMatchObject({

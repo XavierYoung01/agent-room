@@ -46,6 +46,10 @@ export function runtimeMayBeAlive(owner: CodexRuntimeRecord): boolean {
 export async function readRuntimes(): Promise<CodexRuntimeRecord[]> {
     return readRecords(runtimeDirectory());
 }
+/** Store-wide, strict inspection includes runtimes using a different Hub/home. */
+export async function readStoreRuntimes(): Promise<CodexRuntimeRecord[]> {
+    return readRecords(join(codexHome(), 'hapi-runtime-owners'), true);
+}
 async function readRecords(directory: string, strict = false): Promise<CodexRuntimeRecord[]> {
     const names = await readdir(directory).catch((error: NodeJS.ErrnoException) => {
         if (strict && error.code !== 'ENOENT') throw error;

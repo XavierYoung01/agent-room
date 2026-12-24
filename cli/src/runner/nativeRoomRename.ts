@@ -15,6 +15,7 @@ export async function renameNativeRoomSession(ledger: RoomLaunchLedger, raw: Roo
     if (record?.state !== 'bound' || !receipt || receipt.hapiSessionId !== request.hapiSessionId ||
         receipt.nativeSessionId !== request.nativeSessionKey || receipt.providerStoreFingerprint !== request.providerStoreFingerprint)
         throw new Error('Native naming target differs from the attested launch')
+    if (record.provider === 'pi') throw new Error('Use the connected Pi session to rename it')
     if (await nativeStoreFingerprint(record.provider) !== request.providerStoreFingerprint ||
         await realpath(record.workspace) !== record.workspace)
         throw new Error('Native naming provider store or workspace changed')

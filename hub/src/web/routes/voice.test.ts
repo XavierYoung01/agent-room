@@ -905,3 +905,24 @@ describe('transcription credentials onboarding', () => {
         expect(saved.providerCredentials?.OPENAI_API_KEY).toBeUndefined()
     })
 })
+
+describe('transcription credential failures', () => {
+    test.each([401, 403])('keeps upstream %i separate from website authentication', async (status) => {
+        const previous=process.env.OPENAI_API_KEY,originalFetch=global.fetch
+        process.env.OPENAI_API_KEY='private-voice-fixture'
+        // @ts-expect-error focused upstream mock
+        global.fetch=async()=>Response.json({error:'private upstream detail'},{status})
+        try {
+            const form=new FormData()
+            form.set('provider','openai');form.set('mode','standard')
+            form.set('file',new File(['private fake audio'],'speech.m4a',{type:'audio/mp4'}))
+            const res=await createApp().request('/api/voice/transcription',{method:'POST',headers:await authHeaders(),body:form})
+            expect(res.status).toBe(502)
+            expect(await res.json()).toEqual({error:'The voice API key was rejected. Update it in Settings > Voice.',code:'voice_provider_auth'})
+        } finally {
+            global.fetch=originalFetch
+            if(previous===undefined)delete process.env.OPENAI_API_KEY
+            else process.env.OPENAI_API_KEY=previous
+        }
+    })
+})

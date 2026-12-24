@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'bun:test'
 import { realpathSync } from 'node:fs'
+import { Hono } from 'hono'
+import { createRoomToolRoutes } from '../web/routes/roomTools'
+import { NativeRoomCredentialMissingError } from '../sync/rpcGateway'
 import { Database } from 'bun:sqlite'
 import { RoomStore } from './store'
 import { NATIVE_LIFECYCLE_SCHEMA_SQL } from './nativeLifecycle'
@@ -91,6 +94,13 @@ describe('native Room lifecycle v11 admission ledger', () => {
             seedHapiSession(f,childReceipt)
             expect(f.store.native.bindTaskSession('test',childReceipt).state).toBe('active')
             expect(f.store.native.assertActiveTaskAdmission('test',f.room.id,command).memberId).toBe(child.reservation.memberId)
+            const childIssue=f.store.prepareNativeTaskEnrollment('test',f.room.id,command)
+            f.store.activateNativeTaskEnrollment('test',f.room.id,command,childIssue.credentialId,childIssue.token,childIssue.hapiSessionId,'runner-1')
+            const report=f.store.postWorkerMessage(childIssue.token,{commandId:crypto.randomUUID(),text:'@manager Report while you are in private chat [仅通知]',recipientIds:[r.memberId]})
+            expect(report.deliveries[0]?.state).toBe('pending')
+            expect(f.store.nativeDeliveryBindingValid(report.deliveries[0]!)).toBe(false)
+            expect(f.store.readForWorker(issued.token,0,100).events.some(event=>event.id===report.event.id)).toBe(true)
+
             const msg=f.store.postHumanMessage('test',f.room.id,1,{commandId:crypto.randomUUID(),text:'@manager pending while under owner control',recipientIds:[r.memberId]})
             expect(msg.deliveries[0].state).toBe('pending')
             expect(f.store.nativeDeliveryBindingValid(msg.deliveries[0])).toBe(false)
@@ -127,7 +137,7 @@ describe('native Room lifecycle v11 admission ledger', () => {
 
     it('migrates without classifying legacy members or starting a process', () => {
         const f = fixture()
-        expect((f.db.prepare('SELECT version FROM room_schema_meta').get() as { version: number }).version).toBe(15)
+        expect((f.db.prepare('SELECT version FROM room_schema_meta').get() as { version: number }).version).toBe(18)
         expect((f.db.prepare('SELECT COUNT(*) count FROM room_native_task_reservations').get() as { count: number }).count).toBe(0)
         expect(f.db.prepare('SELECT * FROM room_native_agent_profiles').all()).toEqual([])
         expect(f.db.prepare('SELECT * FROM room_native_manager_leases').all()).toEqual([])
@@ -254,13 +264,13 @@ describe('native Room lifecycle v11 admission ledger', () => {
             .toMatchObject({archived:true,controlEpoch:stopped.controlEpoch})
         expect(f.store.native.archiveStoppedAgent('test',f.room.id,1,member.id,stoppedArchiveId,stopped.controlEpoch))
             .toMatchObject({archived:false})
-        expect(()=>f.store.native.archiveStoppedAgent('test',f.room.id,1,member.id,crypto.randomUUID(),stopped.controlEpoch))
-            .toThrow('not precisely stopped')
+        expect(f.store.native.archiveStoppedAgent('test',f.room.id,1,member.id,crypto.randomUUID(),stopped.controlEpoch))
+            .toMatchObject({archived:false,controlEpoch:stopped.controlEpoch})
         const removeId=crypto.randomUUID()
         expect(f.store.native.removeStoppedAgent('test',f.room.id,1,member.id,removeId,stopped.controlEpoch)).toEqual({removed:true})
         expect(f.store.native.removeStoppedAgent('test',f.room.id,1,member.id,removeId,stopped.controlEpoch)).toEqual({removed:false})
         expect(f.store.getSnapshot('test',f.room.id).members.map(m=>m.id)).toEqual([f.manager])
-        expect((f.db.prepare('SELECT COUNT(*) n FROM room_events WHERE room_id=?').get(f.room.id) as {n:number}).n).toBe(eventsBefore)
+        expect((f.db.prepare('SELECT COUNT(*) n FROM room_events WHERE room_id=?').get(f.room.id) as {n:number}).n).toBe(eventsBefore+2)
         expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
     })
 
@@ -351,15 +361,31 @@ describe('native Room lifecycle v11 admission ledger', () => {
         expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
     })
 
-    it('defaults bounded delegation on and preserves explicit owner settings and CAS revision', () => {
+    it('defaults delegation on without a count cap and preserves explicit owner settings and CAS revision', () => {
         const f = fixture()
-        expect(f.store.native.getDelegationPolicy('test', f.room.id).policy).toMatchObject({managerMayCreateTaskAgents:true,allowUnknownProviderResource:true,allowedProviders:['claude','codex'],allowedWorkspaceRoots:['/'],maxConcurrent:3,maxPerAssignment:3,maxTotal:24,maxTokensPerTask:200000})
+        expect(f.store.native.getDelegationPolicy('test', f.room.id).policy).toMatchObject({managerMayCreateTaskAgents:true,allowUnknownProviderResource:true,allowedProviders:['claude','codex'],allowedWorkspaceRoots:['/'],maxConcurrent:null,maxPerAssignment:null,maxTotal:null,maxTokensPerTask:200000})
         expect(() => f.store.native.setDelegationPolicy('test', f.room.id, 2, 0, policy)).toThrow()
         expect(f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy).revision).toBe(1)
         expect(() => f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)).toThrow()
         expect(() => f.store.native.getDelegationPolicy('other', f.room.id)).toThrow()
         f.store.native.setDelegationPolicy('test',f.room.id,1,1,{...policy,managerMayCreateTaskAgents:false})
-        expect(f.store.native.getDelegationPolicy('test',f.room.id).policy).toEqual({...policy,managerMayCreateTaskAgents:false,allowedWorkspaceRoots:policy.allowedWorkspaceRoots.map(root=>realpathSync(root))})
+        expect(f.store.native.getDelegationPolicy('test',f.room.id).policy).toEqual({...policy,maxConcurrent:null,maxPerAssignment:null,maxTotal:null,managerMayCreateTaskAgents:false,allowedWorkspaceRoots:policy.allowedWorkspaceRoots.map(root=>realpathSync(root))})
+    })
+
+    it('admits more than legacy default counts and reads a saved zero cap as unlimited without rewriting it', () => {
+        const f=fixture()
+        try {
+            f.store.native.setDelegationPolicy('test',f.room.id,1,0,policy)
+            nativeLease(f)
+            const legacy={...policy,allowedWorkspaceRoots:policy.allowedWorkspaceRoots.map(root=>realpathSync(root)),maxConcurrent:0,maxPerAssignment:0,maxTotal:0}
+            f.db.prepare('UPDATE room_native_delegation_policies SET policy_json=? WHERE room_id=?').run(JSON.stringify(legacy),f.room.id)
+            expect(f.store.native.getDelegationPolicy('test',f.room.id).policy).toMatchObject({maxConcurrent:null,maxPerAssignment:null,maxTotal:null})
+            const ids=new Set<string>()
+            for(let index=0;index<40;index++)ids.add(admit(f).reservation.memberId)
+            expect(ids.size).toBe(40)
+            expect(f.db.prepare('SELECT policy_json FROM room_native_delegation_policies WHERE room_id=?').get(f.room.id)).toEqual({policy_json:JSON.stringify(legacy)})
+            expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+        }finally{f.db.close()}
     })
 
     it('enforces owner provider selection for new tasks and preserves existing native identities',()=>{
@@ -387,7 +413,7 @@ describe('native Room lifecycle v11 admission ledger', () => {
         expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
     })
 
-    it('persists owner-only context limits per permanent native member without changing other members', () => {
+    it('persists owner-only context limits independently for permanent and task native members', () => {
         const f = fixture()
         const permanent = crypto.randomUUID(), task = crypto.randomUUID()
         for (const id of [permanent, task]) f.db.prepare(`INSERT INTO room_members
@@ -400,23 +426,34 @@ describe('native Room lifecycle v11 admission ledger', () => {
                 VALUES (?,?,?,'{"mode":"off"}',1,1,1)`).run(id, f.room.id, lifecycle)
         }
         const policy = { mode: 'automatic' as const, triggerPercent: 80, reserveTokens: 8_000 }
-        expect(() => f.store.native.setPermanentContextPolicy('test', f.room.id, 2, permanent, 1, policy))
+        expect(() => f.store.native.setAgentContextPolicy('test', f.room.id, 2, permanent, 1, policy))
             .toThrow('Only the Room owner')
-        expect(() => f.store.native.setPermanentContextPolicy('test', f.room.id, 1, task, 1, policy))
-            .toThrow('not a bound permanent')
-        expect(f.store.native.setPermanentContextPolicy('test', f.room.id, 1, permanent, 1, policy))
+        expect(f.store.native.setAgentContextPolicy('test', f.room.id, 1, permanent, 1, policy))
             .toEqual({ revision: 2, contextPolicy: policy })
         expect(f.store.native.getAgentProfile('test', f.room.id, permanent)?.contextPolicy).toEqual(policy)
         expect(f.store.native.getAgentProfile('test', f.room.id, task)?.contextPolicy).toEqual({ mode: 'off' })
-        expect(() => f.store.native.setPermanentContextPolicy('test', f.room.id, 1, permanent, 1, policy))
+        const taskPolicy={...policy,triggerPercent:65}
+        expect(f.store.native.setAgentContextPolicy('test', f.room.id, 1, task, 1, taskPolicy)).toEqual({revision:2,contextPolicy:taskPolicy})
+        expect(f.store.native.getAgentProfile('test', f.room.id, task)?.contextPolicy).toEqual(taskPolicy)
+        expect(f.store.native.getAgentProfile('test', f.room.id, permanent)?.contextPolicy).toEqual(policy)
+        expect(()=>f.store.native.setAgentContextPolicy('test', f.room.id, 2, task, 2, taskPolicy)).toThrow('Only the Room owner')
+        expect(()=>f.store.native.setAgentContextPolicy('other', f.room.id, 1, task, 2, taskPolicy)).toThrow('Room not found')
+        expect(()=>f.store.native.setAgentContextPolicy('test', f.room.id, 1, task, 1, taskPolicy)).toThrow('Context policy changed')
+        for(const triggerPercent of [39,101])expect(()=>f.store.native.setAgentContextPolicy('test', f.room.id, 1, task, 2, {...taskPolicy,triggerPercent})).toThrow()
+        f.db.prepare('UPDATE room_native_agent_profiles SET archived_at=10 WHERE member_id=?').run(task)
+        expect(f.store.native.getAgentProfile('test', f.room.id, task)?.contextPolicy).toEqual(taskPolicy)
+        f.db.prepare('UPDATE room_native_agent_profiles SET archived_at=NULL WHERE member_id=?').run(task)
+        expect(f.store.native.getAgentProfile('test', f.room.id, task)?.contextPolicy).toEqual(taskPolicy)
+
+        expect(() => f.store.native.setAgentContextPolicy('test', f.room.id, 1, permanent, 1, policy))
             .toThrow('Context policy changed')
         expect(f.store.native.getAgentProfile('other', f.room.id, permanent)).toBeNull()
         f.db.prepare("UPDATE room_members SET state='removed' WHERE id=?").run(permanent)
-        expect(() => f.store.native.setPermanentContextPolicy('test', f.room.id, 1, permanent, 2, policy))
-            .toThrow('not a bound permanent')
+        expect(() => f.store.native.setAgentContextPolicy('test', f.room.id, 1, permanent, 2, policy))
+            .toThrow('not a bound native')
     })
 
-    it('rejects legacy Manager credentials and permits one idempotent native reservation only', () => {
+    it('rejects legacy Manager credentials and keeps each native reservation idempotent', () => {
         const f = fixture()
         f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
         expect(() => admit(f)).toThrow('native Manager credential')
@@ -430,7 +467,7 @@ describe('native Room lifecycle v11 admission ledger', () => {
             commandId, assignmentId: f.assignmentId, provider: 'codex', workspace: '/tmp',
             objective: 'Different task', expectedOutput: 'One report', maxTokens: 5_000
         }, 'available')).toThrow('different content')
-        expect(() => admit(f)).toThrow('capacity')
+        expect(admit(f).inserted).toBe(true)
         expect(f.db.prepare('SELECT * FROM room_owned_tabs WHERE member_id=?').get(first.reservation.memberId)).toBeNull()
     })
 
@@ -468,7 +505,7 @@ describe('native Room lifecycle v11 admission ledger', () => {
         expect(f.store.native.markLaunchUnknown(f.room.id, created.commandId).state).toBe('unknown_attempt')
         expect(() => f.store.native.markLaunchStarted(f.room.id, created.commandId)).toThrow('not reserved')
         expect(admit(f, created.commandId).reservation.state).toBe('unknown_attempt')
-        expect(() => admit(f)).toThrow('capacity')
+        expect(admit(f).inserted).toBe(true)
     })
 
     it('binds only the exact Runner receipt after an uncertain launch', () => {
@@ -1007,7 +1044,7 @@ describe('native Room lifecycle v11 admission ledger', () => {
 
     it('migrates nonempty v11 profiles and rejects schema drift', () => {
         const f = fixture()
-        f.db.exec('DROP TABLE room_message_readers')
+        f.db.exec('DROP TABLE room_message_readers; DROP TABLE room_native_agent_actions; DROP TABLE room_native_launch_setups; DROP TABLE room_pi_connections')
         f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, policy)
         f.db.prepare(`INSERT INTO room_native_agent_profiles
             (member_id,room_id,lifecycle,context_policy_json,context_policy_revision,created_at,updated_at)
@@ -1034,7 +1071,7 @@ describe('native Room lifecycle v11 admission ledger', () => {
         const reopened = new RoomStore(f.db)
         expect(reopened.native.getDelegationPolicy('test', f.room.id).revision).toBe(1)
         expect(reopened.native.getAgentProfile('test',f.room.id,f.manager)).toMatchObject({lifecycle:'permanent',archivedAt:null})
-        expect((f.db.prepare('SELECT version FROM room_schema_meta').get() as { version: number }).version).toBe(15)
+        expect((f.db.prepare('SELECT version FROM room_schema_meta').get() as { version: number }).version).toBe(18)
         expect(f.db.prepare('SELECT action,state FROM room_native_member_operations WHERE command_id=?').get(migratedCommand)).toEqual({action:'stop',state:'stopped'})
         expect((f.db.prepare('PRAGMA foreign_key_check').all())).toEqual([])
         f.db.exec('ALTER TABLE room_native_task_reservations ADD COLUMN unexpected TEXT')
@@ -1101,25 +1138,121 @@ describe('fresh Agent permission defaults', () => {
     for (const provider of ['claude','codex'] as const) for (const owner of [false,true]) {
         it(`${provider} ${owner?'owner-created':'Manager-delegated'} configures before enrollment, never resets an enrolled task`,async()=>{
             const f=bound(provider,owner),calls:string[]=[]
+            let acknowledged: {hapiSessionId:string;credentialId:string;runnerGeneration:string}|undefined
             const transport={
+                inspectNativeRoomEnrollment:async()=>acknowledged!,
                 applySessionConfig:async(sid:string,config:{permissionMode?:string})=>{
                     expect(sid).toBe(f.receipt.hapiSessionId)
                     calls.push('mode:'+config.permissionMode)
                 },
                 enrollNativeRoomTask:async(req:RoomNativeEnrollmentRequest)=>{
                     calls.push('enroll')
-                    return {hapiSessionId:req.hapiSessionId,credentialId:req.credentialId,runnerGeneration:req.binding.runnerGeneration}
+                    return acknowledged={hapiSessionId:req.hapiSessionId,credentialId:req.credentialId,runnerGeneration:req.binding.runnerGeneration}
                 }
             }
             try {
                 const member=await enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,transport)
                 expect(member.state).toBe('ready')
                 expect(calls).toEqual(['mode:'+(provider==='claude'?'bypassPermissions':'yolo'),'enroll'])
-                await expect(enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,transport)).rejects.toThrow()
+                expect((await enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,transport)).id).toBe(member.id)
                 expect(calls).toHaveLength(2)
             } finally { f.db.close() }
         })
     }
+    it('joins concurrent enrollment and inspects lost acknowledgement after a new store instance, without replay',async()=>{
+        const f=bound('codex',true)
+        let release!:()=>void, calls=0, configs=0
+        const waiting=new Promise<void>(resolve=>{release=resolve})
+        let ack!: {hapiSessionId:string;credentialId:string;runnerGeneration:string}
+        const transport={applySessionConfig:async()=>{configs++;await waiting},
+            enrollNativeRoomTask:async(req:RoomNativeEnrollmentRequest)=>{calls++;ack={hapiSessionId:req.hapiSessionId,credentialId:req.credentialId,runnerGeneration:req.binding.runnerGeneration};throw Error('lost response')},
+            inspectNativeRoomEnrollment:async()=>ack}
+        try{
+            const first=enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,transport)
+            const second=enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,transport)
+            release()
+            expect((await Promise.allSettled([first,second])).map(r=>r.status)).toEqual(['rejected','rejected'])
+            expect(configs).toBe(1);expect(calls).toBe(1)
+            const restarted=new RoomStore(f.db)
+            const member=await enrollReservedNativeTaskThroughRpc(restarted,'test',f.room.id,f.reservation.commandId,transport)
+            expect(member.state).toBe('ready');expect(configs).toBe(1);expect(calls).toBe(1)
+            expect((await enrollReservedNativeTaskThroughRpc(restarted,'test',f.room.id,f.reservation.commandId,transport)).id).toBe(member.id)
+            expect(f.db.prepare('SELECT COUNT(*) AS n FROM room_worker_credentials WHERE member_id=?').get(member.id)).toEqual({n:1})
+        }finally{f.db.close()}
+    })
+    it('never activates from absent/mismatched inspection or a control change during the RPC',async()=>{
+        const f=bound('codex',true)
+        const issued=f.store.prepareNativeTaskEnrollment('test',f.room.id,f.reservation.commandId)
+        expect(()=>f.store.activateNativeTaskEnrollment('test',f.room.id,f.reservation.commandId,issued.credentialId,'',issued.hapiSessionId,'runner-1')).toThrow('invalid or revoked')
+        let sends=0
+        const transport={applySessionConfig:async()=>{throw Error('must not configure')},enrollNativeRoomTask:async()=>{sends++;throw Error('must not replay')},
+            inspectNativeRoomEnrollment:async()=>({hapiSessionId:issued.hapiSessionId,credentialId:String(crypto.randomUUID()),runnerGeneration:'runner-1'})}
+        try{
+            await expect(enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,transport)).rejects.toThrow('inspection changed identity')
+            transport.inspectNativeRoomEnrollment=async()=>{throw Error('vault missing')}
+            await expect(enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,transport)).rejects.toThrow('vault missing')
+            transport.inspectNativeRoomEnrollment=async()=>{
+                f.db.prepare('UPDATE room_members SET control_epoch=control_epoch+1 WHERE id=?').run(issued.memberId)
+                return {hapiSessionId:issued.hapiSessionId,credentialId:issued.credentialId,runnerGeneration:'runner-1'}
+            }
+            await expect(enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,transport)).rejects.toThrow()
+            expect(sends).toBe(0)
+            expect(f.store.getSnapshot('test',f.room.id).members.find(m=>m.id===issued.memberId)?.state).toBe('enrollment-needed')
+            expect(()=>f.store.nativeTaskEnrollmentInspection('other',f.room.id,f.reservation.commandId)).toThrow()
+        }finally{f.db.close()}
+    })
+    it('owner reconnect replaces an undelivered credential once, preserves native settings and uses the existing process',async()=>{
+        const f=bound('claude',true)
+        const issued=f.store.prepareNativeTaskEnrollment('test',f.room.id,f.reservation.commandId)
+        let sends=0, inspections=0
+        const gate=new Promise<void>(resolve=>setTimeout(resolve,1))
+        let ack!: {hapiSessionId:string;credentialId:string;runnerGeneration:string}
+        const transport={applySessionConfig:async()=>{throw Error('must preserve mode')},
+            inspectNativeRoomEnrollment:async()=>{inspections++;if(!ack)throw new NativeRoomCredentialMissingError();return ack},
+            enrollNativeRoomTask:async(req:RoomNativeEnrollmentRequest)=>{
+                sends++;await gate;expect(req.credentialId).not.toBe(issued.credentialId)
+                return ack={hapiSessionId:req.hapiSessionId,credentialId:req.credentialId,runnerGeneration:req.binding.runnerGeneration}
+            }}
+        try{
+            await expect(enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,transport)).rejects.toBeInstanceOf(NativeRoomCredentialMissingError)
+            const owner=()=>enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,transport,{recoverMissingCredential:true})
+            const [a,b]=await Promise.all([owner(),owner()]);expect(a.id).toBe(b.id);expect(a.state).toBe('ready');expect(sends).toBe(1)
+            expect(a.sessionId).toBe(issued.hapiSessionId)
+            expect((await owner()).id).toBe(a.id);expect(sends).toBe(1)
+            expect(f.db.prepare('SELECT revoked_at FROM room_worker_credentials WHERE id=?').get(issued.credentialId)).not.toEqual({revoked_at:null})
+            expect(f.db.prepare('SELECT COUNT(*) n FROM room_native_task_reservations WHERE member_id=?').get(a.id)).toEqual({n:1})
+            expect(inspections).toBe(3)
+        }finally{f.db.close()}
+    })
+    it('owner reconnect never rotates on timeout, malformed acknowledgement, identity error or a revoked credential',async()=>{
+        for(const reason of ['timeout','malformed response','Native Room provider binding is not exact']){
+            const f=bound('codex',true),issued=f.store.prepareNativeTaskEnrollment('test',f.room.id,f.reservation.commandId)
+            try{
+                await expect(enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,{
+                    applySessionConfig:async()=>{throw Error('no mode change')},enrollNativeRoomTask:async()=>{throw Error('no replay')},
+                    inspectNativeRoomEnrollment:async()=>{throw Error(reason)}
+                },{recoverMissingCredential:true})).rejects.toThrow(reason)
+                expect(f.db.prepare('SELECT COUNT(*) n FROM room_worker_credentials WHERE member_id=?').get(issued.memberId)).toEqual({n:1})
+                f.db.prepare('UPDATE room_worker_credentials SET revoked_at=1 WHERE id=?').run(issued.credentialId)
+                await expect(enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,{
+                    applySessionConfig:async()=>{},enrollNativeRoomTask:async()=>{throw Error('no replay')},
+                    inspectNativeRoomEnrollment:async()=>{throw new NativeRoomCredentialMissingError()}
+                },{recoverMissingCredential:true})).rejects.toThrow('credential changed')
+            }finally{f.db.close()}
+        }
+    })
+    it('fresh Claude naming failure cannot prevent credential enrollment or addressability',async()=>{
+        const f=bound('claude',true);const calls:string[]=[]
+        try{
+            const member=await enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,{
+                getSession:()=>({metadata:{nativeSessionRenameVersion:1}}) as any,
+                applySessionConfig:async()=>{calls.push('mode')},
+                enrollNativeRoomTask:async req=>{calls.push('enroll');return {hapiSessionId:req.hapiSessionId,credentialId:req.credentialId,runnerGeneration:req.binding.runnerGeneration}},
+                renameNativeSession:async()=>{calls.push('name');expect(f.store.getSnapshot('test',f.room.id).members.find(m=>m.id===f.reservation.memberId)?.state).toBe('ready');throw Error('Session not found before first transcript')}
+            })
+            expect(member.state).toBe('ready');expect(calls).toEqual(['mode','enroll','name'])
+        }finally{f.db.close()}
+    })
     for (const provider of ['claude','codex'] as const) it(`${provider} standing Agent receives its default before enrollment`,async()=>{
         const f=bound(provider,true,true),calls:string[]=[]
         try {
@@ -1359,7 +1492,7 @@ describe('document-first delegation',()=>{
             const initial=f.db.prepare('SELECT COUNT(*) n FROM room_assignments').get()
             const manager=enroll(f,f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'manager',displayName:'Manager',provider:'codex',workspace:'/tmp',machineId:'machine-1',contextPolicy:{mode:'off'}}).reservation)
             f.store.native.setDelegationPolicy('test',f.room.id,1,0,{...policy,maxConcurrent:4,maxTotal:10})
-            const request={commandId:crypto.randomUUID(),provider:'codex' as const,workspace:'/tmp'}
+            const request={commandId:crypto.randomUUID(),provider:'codex' as const,workspace:'/tmp',displayName:'乔远'}
             const r=f.store.native.reserveTaskAgent('test',f.room.id,manager.issue.credentialId,request,'available').reservation
             expect(r).toMatchObject({assignmentId:null,displayName:'Alex',maxTokens:10000})
             expect(f.store.native.reserveTaskAgent('test',f.room.id,manager.issue.credentialId,request,'available').inserted).toBe(false)
@@ -1380,5 +1513,128 @@ describe('document-first delegation',()=>{
             expect(f.db.prepare("SELECT COUNT(*) n FROM room_events WHERE kind IN ('assignment_created','artifact_submitted','completion_reported')").get()).toEqual({n:0})
             expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
         }finally{f.db.close()}
+    })
+    function managed() {
+        const f=fixture(true)
+        const manager=enroll(f,f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'manager',displayName:'Manager',provider:'codex',workspace:'/tmp',machineId:'machine-1',contextPolicy:{mode:'off'}}).reservation)
+        f.store.native.setDelegationPolicy('test',f.room.id,1,0,{...policy,maxConcurrent:2,maxTotal:10})
+        const child=enroll(f,f.store.native.reserveTaskAgent('test',f.room.id,manager.issue.credentialId,{commandId:crypto.randomUUID(),provider:'codex',workspace:'/tmp'},'available').reservation)
+        return {...f,manager,child}
+    }
+    it('assigns unique short English names through pool exhaustion without renaming older members',()=>{
+        const f=fixture(true)
+        try {
+            const manager=enroll(f,f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'manager',displayName:'Manager',provider:'codex',workspace:'/tmp',machineId:'machine-1',contextPolicy:{mode:'off'}}).reservation)
+            f.store.native.setDelegationPolicy('test',f.room.id,1,0,{...policy})
+            const names=new Set<string>()
+            for(let i=0;i<35;i++) {
+                const request={commandId:crypto.randomUUID(),provider:'codex' as const,workspace:'/tmp',displayName:'旧中文提示'}
+                const r=f.store.native.reserveTaskAgent('test',f.room.id,manager.issue.credentialId,request,'available').reservation
+                expect(r.displayName).toMatch(/^[A-Z][a-z]+(?: [0-9]+)?$/)
+                expect(names.has(r.displayName!.toLowerCase())).toBe(false)
+                names.add(r.displayName!.toLowerCase())
+                expect(f.store.native.reserveTaskAgent('test',f.room.id,manager.issue.credentialId,request,'available').reservation.displayName).toBe(r.displayName)
+            }
+            expect(f.store.getSnapshot('test',f.room.id).members.find(m=>m.id===manager.member.id)?.displayName).toBe('Manager')
+        } finally {f.db.close()}
+    })
+    it('Manager restores the same collaborator, preserves owner control, never replays old input, and fences repeated archive generations',()=>{
+        const f=managed()
+        try{
+            const {manager,child}=f,cmd={commandId:crypto.randomUUID(),agent:'alex'}
+            const old=f.store.postWorkerMessage(manager.issue.token,{commandId:crypto.randomUUID(),recipientIds:[child.member.id],text:'@alex Original work [需处理]'}).deliveries[0]!
+            f.store.archiveTaskAgentForManager(manager.issue.token,{commandId:crypto.randomUUID(),agent:'alex'})
+            const archived=f.store.native.getAgentProfile('test',f.room.id,child.member.id)!.archivedAt!
+            expect(f.store.readForWorker(manager.issue.token,0,1).agentLifecycle?.actions).toContain('restore')
+            expect(f.store.readForWorker(manager.issue.token,0,1).snapshot.members.find(m=>m.id===child.member.id)?.archivedAt).toBe(archived)
+            f.store.setNativeOwnerControl('test',f.room.id,1,child.member.id,0,true)
+            expect(()=>f.store.restoreTaskAgentForManager(child.issue.token,cmd)).toThrow()
+            expect(()=>f.store.restoreTaskAgentForManager(manager.issue.token,{...cmd,agent:'manager'})).toThrow('only delegated')
+            expect(()=>f.store.restoreTaskAgentForManager(manager.issue.token,{...cmd,expectedControlEpoch:99})).toThrow()
+            const restored=f.store.restoreTaskAgentForManager(manager.issue.token,cmd)
+            expect(restored).toMatchObject({restored:true,memberId:child.member.id,handle:'alex'})
+            expect(f.store.restoreTaskAgentForManager(manager.issue.token,cmd).inserted).toBe(false)
+            expect(f.db.prepare('SELECT state,session_id FROM room_deliveries WHERE id=?').get(old.id)).toEqual({state:'canceled',session_id:child.member.sessionId})
+            expect(f.store.getSnapshot('test',f.room.id).members.find(m=>m.id===child.member.id)).toMatchObject({sessionId:child.member.sessionId,automationHeld:true})
+            expect(f.store.native.listReservations('test',f.room.id)).toHaveLength(2)
+            f.store.setNativeOwnerControl('test',f.room.id,1,child.member.id,0,false)
+            expect(f.store.postWorkerMessage(manager.issue.token,{commandId:crypto.randomUUID(),recipientIds:[child.member.id],text:'@alex Finish the missing section using the original worklog. [需处理]'}).deliveries).toHaveLength(1)
+            f.store.archiveTaskAgentForManager(manager.issue.token,{commandId:crypto.randomUUID(),agent:'alex'})
+            expect(()=>f.store.restoreTaskAgentForManager(manager.issue.token,cmd)).toThrow()
+            expect(()=>f.store.restoreTaskAgentForManager(manager.issue.token,{commandId:crypto.randomUUID(),agent:'alex',expectedArchivedAt:archived})).toThrow()
+            expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
+        }finally{f.db.close()}
+    })
+    it('uses identical Manager-only restore semantics via new MCP API and old room_post, with no hidden message or process launch',async()=>{
+        const f=managed();const app=new Hono();app.route('/api',createRoomToolRoutes({rooms:f.store} as any,()=>null,'/tmp/unused'))
+        const request=(path:string,body:unknown,credential=f.manager.issue.token)=>app.request('/api/room-tools/'+path,{method:'POST',headers:{authorization:'Bearer '+credential,'content-type':'application/json'},body:JSON.stringify(body)})
+        try{
+            f.store.archiveTaskAgentForManager(f.manager.issue.token,{commandId:crypto.randomUUID(),agent:'alex'})
+            const before=f.db.prepare("SELECT COUNT(*) n FROM room_events WHERE kind='message'").get()
+            const body={commandId:crypto.randomUUID(),agent:'alex',action:'restore'}
+            const result=await request('agent',body);expect(result.status).toBe(200);expect(await result.json()).toMatchObject({restored:true,memberId:f.child.member.id})
+            expect((await request('agent',body)).status).toBe(200)
+            f.store.archiveTaskAgentForManager(f.manager.issue.token,{commandId:crypto.randomUUID(),agent:'alex'})
+            const legacy={commandId:crypto.randomUUID(),text:'ROOM_AGENT_V1 {"agent":"alex","action":"restore"} [仅通知]'}
+            const fallback=process.env.AGENT_ROOM_NATIVE_FALLBACK
+            try{process.env.AGENT_ROOM_NATIVE_FALLBACK='1';expect((await request('post',legacy)).status).toBe(503);expect((await request('agent',{...body,commandId:crypto.randomUUID()})).status).toBe(503)}finally{if(fallback===undefined)delete process.env.AGENT_ROOM_NATIVE_FALLBACK;else process.env.AGENT_ROOM_NATIVE_FALLBACK=fallback}
+            expect((await request('post',legacy,f.child.issue.token)).status).toBe(401)
+            expect((await request('post',{...legacy,recipientIds:[f.manager.member.id]})).status).toBe(422)
+            expect((await request('post',{...legacy,text:'ROOM_AGENT_V1 {"agent":"alex","action":"remove"}'})).status).toBe(422)
+            const restored=await request('post',legacy);expect(restored.status).toBe(200);expect(await restored.json()).toMatchObject({restored:true,deliveries:[]})
+            expect((await request('post',legacy)).status).toBe(200)
+            expect(f.db.prepare("SELECT COUNT(*) n FROM room_events WHERE kind='message'").get()).toEqual(before)
+            const members=await app.request('/api/room-tools/members',{headers:{authorization:'Bearer '+f.manager.issue.token}})
+            expect(await members.json()).toMatchObject({agentLifecycle:{actions:['archive','restore','delete'],compatibility:{tool:'room_post'}}})
+            expect(f.store.native.listReservations('test',f.room.id)).toHaveLength(2)
+        }finally{f.db.close()}
+    })
+    it('Manager restores without count limits while preserving namespace and unsettled stop guards',()=>{
+        const f=managed()
+        try{
+            const {manager,child}=f
+            f.store.archiveTaskAgentForManager(manager.issue.token,{commandId:crypto.randomUUID(),agent:'alex'})
+            f.store.native.setDelegationPolicy('test',f.room.id,1,1,{...policy,maxConcurrent:0,maxTotal:10})
+            expect(f.store.restoreTaskAgentForManager(manager.issue.token,{commandId:crypto.randomUUID(),agent:'alex'}).restored).toBe(true)
+            f.store.archiveTaskAgentForManager(manager.issue.token,{commandId:crypto.randomUUID(),agent:'alex'})
+            f.store.native.setDelegationPolicy('test',f.room.id,1,2,{...policy,maxConcurrent:2,maxTotal:10})
+            const other=f.store.createRoom('other',2,{commandId:crypto.randomUUID(),name:'Other',directory:'/tmp',arrangement:''}).snapshot.room
+            expect(()=>f.store.native.restoreArchivedAgent('other',other.id,2,child.member.id,crypto.randomUUID(),0)).toThrow()
+            const op=crypto.randomUUID()
+            // Native stop starts only in this private DB; no process transport exists.
+            f.store.native.reserveMemberStop('test',f.room.id,1,child.member.id,{commandId:op,expectedControlEpoch:0,action:'stop'})
+            expect(()=>f.store.restoreTaskAgentForManager(manager.issue.token,{commandId:crypto.randomUUID(),agent:'alex'})).toThrow('stop')
+            const standing=enroll({...f,manager:f.room.managerMemberId},f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'decision',displayName:'Standing',provider:'codex',workspace:'/tmp',machineId:'machine-1',contextPolicy:{mode:'off'}}).reservation).member
+            expect(()=>f.store.restoreTaskAgentForManager(manager.issue.token,{commandId:crypto.randomUUID(),agent:standing.displayName})).toThrow('only delegated')
+            expect(()=>f.store.restoreTaskAgentForManager(manager.issue.token,{commandId:crypto.randomUUID(),agent:'missing-from-this-room'})).toThrow('not found in this Room')
+        }finally{f.db.close()}
+    })
+
+})
+
+
+describe('native context bootstrap binding', () => {
+    it('reads independent policies only for the exact namespace/session and excludes archives', () => {
+        const f=fixture(true)
+        try {
+            const sessions:string[]=[]
+            for (const [i,triggerPercent] of [80,60].entries()) {
+                const r=f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),
+                    role:i===0?'manager':'worker',displayName:`Private ${i}`,provider:'codex',workspace:'/tmp',machineId:'machine-1',contextPolicy:{mode:'automatic',triggerPercent,reserveTokens:8000}}).reservation
+                f.store.native.markLaunchStarted(f.room.id,r.commandId)
+                const receipt={roomId:f.room.id,commandId:r.commandId,memberId:r.memberId,launchNonce:r.launchNonce,provider:'codex' as const,
+                    nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:STORE_FINGERPRINT,hapiSessionId:crypto.randomUUID(),machineId:'machine-1',runnerGeneration:'private'}
+                seedHapiSession(f,receipt);f.store.native.bindTaskSession('test',receipt)
+                const issued=f.store.prepareNativeTaskEnrollment('test',f.room.id,r.commandId)
+                f.store.activateNativeTaskEnrollment('test',f.room.id,r.commandId,issued.credentialId,issued.token,receipt.hapiSessionId,'private')
+                sessions.push(receipt.hapiSessionId)
+                expect(f.store.native.getSessionContextPolicy('test',receipt.hapiSessionId)).toEqual({nativeSessionId:receipt.nativeSessionKey,revision:1,policy:{mode:'automatic',triggerPercent,reserveTokens:8000}})
+                expect(f.store.native.getSessionContextPolicy('other',receipt.hapiSessionId)).toBeNull()
+            }
+            expect(f.store.native.getSessionContextPolicy('test',sessions[0])?.policy).toMatchObject({triggerPercent:80})
+            expect(f.store.native.getSessionContextPolicy('test',crypto.randomUUID())).toBeNull()
+            f.db.prepare('UPDATE room_native_agent_profiles SET archived_at=1 WHERE member_id=(SELECT id FROM room_members WHERE session_id=?)').run(sessions[1])
+            expect(f.store.native.getSessionContextPolicy('test',sessions[1])).toBeNull()
+        } finally {f.db.close()}
     })
 })

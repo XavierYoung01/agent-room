@@ -1,4 +1,5 @@
 export default {
+  'settings.modelApis.title': '模型 API',
   'chat.noConversation': '暂无对话记录',
   // Loading states
   'loading': '加载中…',
@@ -673,6 +674,9 @@ export default {
   'queuedMessages.retryFailed': '重试失败',
   'queuedMessages.retryMissing': '消息已不存在',
   'queuedMessages.retryUnavailable': '代理仍在处理这条消息的发送结果',
+  'message.roomRead': '已读',
+  'message.roomReadQueued': '已通过房间工具读取；排队输入尚未被原生回合接收。',
+  'message.queued': '排队中',
   'roomNotice.waiting': '等待安全输入时机',
   'roomNotice.unknown': '投递待确认，请先检查',
   'roomNotice.received': '正文已取得',
@@ -1100,6 +1104,7 @@ export default {
   'misc.newMessage': '{n} 条新消息',
   'misc.scrollToBottom': '跳到底部',
   'misc.loadingMessages': '加载消息中…',
+  'misc.loadingEarlierMessages': '正在加载更早的消息…',
   'misc.pullToLoadOlder': '继续下拉加载更早消息',
   'misc.releaseToLoadOlder': '松开加载',
   'misc.typeMessage': "输入 'continue' 继续...",
