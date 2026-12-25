@@ -14,6 +14,7 @@ import { PermissionResult } from "./sdk/types";
 import { getHapiBlobsDir } from "@/constants/uploadPaths";
 import { getDefaultClaudeCodePath } from "./sdk/utils";
 import { filterCatalogAffectingClaudeArgs } from "./sdk/metadataExtractor";
+import { deepEqual } from '@/utils/deterministicJson';
 
 type NativeInput = { message: string; mode: EnhancedMode; uuid?: string; isolate?: boolean };
 
@@ -36,7 +37,11 @@ export async function claudeRemote(opts: {
     // Dynamic parameters
     roomNoticeContext?: () => Promise<string | undefined>,
     continuousInput?: boolean,
-    nextMessage: (request?: { signal: AbortSignal; waitForIdle?: () => Promise<void> }) => Promise<NativeInput | null>,
+    nextMessage: (request?: {
+        signal: AbortSignal;
+        waitForIdle?: () => Promise<void>;
+        applyModelSettings?: (next: EnhancedMode) => Promise<boolean>;
+    }) => Promise<NativeInput | null>,
     onReady: (completionEvent?: string) => void | Promise<void>,
     isAborted: (toolCallId: string) => boolean,
 
@@ -105,16 +110,16 @@ export async function claudeRemote(opts: {
     let mode: EnhancedMode = bootstrapMode;
     let initial: NativeInput | null = null;
     let specialCommand: ReturnType<typeof parseSpecialCommand> = { type: null };
-    // Claude reports the /compact outcome on a `system`/`status` message that
-    // arrives before the `result` message. Hold it here so the completion event
-    // can report what actually happened. Stays null unless a failure is
-    // reported, so an unseen or successful status keeps the success path.
+    // Preserve an explicit status failure reason. Completion additionally
+    // requires a matching native compact boundary and a successful result.
     let isCompactCommand = false;
     let inputIsolated = false;
     let compactFailure: string | null = null;
+    let compactBoundaryObserved = false;
     let awaitingForkInit = forkSession;
     let awaitingNativeInit = !!nativeBinding;
     const expectedNativeId = startFrom ?? nativeBinding?.launchNonce;
+    let observedSessionId = expectedNativeId ?? null;
 
     const messages = new PushableAsyncIterable<SDKUserMessage>();
     const inputController = new AbortController();
@@ -122,19 +127,39 @@ export async function claudeRemote(opts: {
     opts.signal?.addEventListener('abort', abortInput, { once: true });
     if (opts.signal?.aborted) abortInput();
     let thinking = false;
-    const idleWaiters = new Set<() => void>();
-    const waitForIdle = (): Promise<void> => {
+    let backgroundTaskSnapshot = false;
+    let backgroundTasks = new Set<string>();
+    // Starting a command permits a later live settings update. It does not
+    // settle the command, acknowledge its text, or permit closing the stream.
+    const pendingNativeResults = new Map<string, 'queued' | 'started'>();
+    const stateWaiters = new Set<() => void>();
+    const isIdle = (includeBackground: boolean) => !thinking && pendingNativeResults.size === 0
+        && (!includeBackground || backgroundTasks.size === 0);
+    const waitUntil = (ready: () => boolean): Promise<void> => {
         if (inputController.signal.aborted) return Promise.reject(new AbortError('Input stream closed'));
-        if (!thinking) return Promise.resolve();
+        if (ready()) return Promise.resolve();
         return new Promise((resolve, reject) => {
-            const finish = () => { cleanup(); resolve(); };
+            const finish = () => { if (ready()) { cleanup(); resolve(); } };
             const abort = () => { cleanup(); reject(new AbortError('Input stream closed')); };
-            const cleanup = () => { idleWaiters.delete(finish); inputController.signal.removeEventListener('abort', abort); };
-            idleWaiters.add(finish);
+            const cleanup = () => { stateWaiters.delete(finish); inputController.signal.removeEventListener('abort', abort); };
+            stateWaiters.add(finish);
             inputController.signal.addEventListener('abort', abort, { once: true });
         });
     };
 
+    const waitForIdle = (includeBackground = false) => waitUntil(() => isIdle(includeBackground));
+
+    const sendInput = (next: NativeInput) => {
+        if (nativeBinding && next.uuid) pendingNativeResults.set(next.uuid, 'queued');
+        messages.push({ type: 'user', uuid: next.uuid, message: { role: 'user', content: next.message } });
+    };
+
+    const beginCompact = () => {
+        logger.debug('[claudeRemote] /compact command detected');
+        isCompactCommand = true;
+        inputIsolated = true;
+        opts.onCompletionEvent?.('Compaction started');
+    };
 
     const applyInitialTurn = async (): Promise<NativeInput | null> => {
         let next: NativeInput | null;
@@ -167,23 +192,10 @@ export async function claudeRemote(opts: {
             messages.end();
             return null;
         }
-        if (specialCommand.type === 'compact') {
-            logger.debug('[claudeRemote] /compact command detected - will process as normal but with compaction behavior');
-            isCompactCommand = true;
-            if (opts.onCompletionEvent) {
-                opts.onCompletionEvent('Compaction started');
-            }
-        }
+        if (specialCommand.type === 'compact') beginCompact();
 
         mode = next.mode;
-        messages.push({
-            type: 'user',
-            uuid: next.uuid,
-            message: {
-                role: 'user',
-                content: next.message,
-            },
-        });
+        sendInput(next);
         return next;
     };
 
@@ -254,9 +266,30 @@ export async function claudeRemote(opts: {
     };
 
     // Start the loop
-    const response = nativeBinding && expectedNativeId
+    const nativeResponse = nativeBinding && expectedNativeId
         ? nativeRoomQuery({ prompt: messages, options: sdkOptions }, expectedNativeId, opts.nativeIdentity, opts.onMessage)
-        : query({ prompt: messages, options: sdkOptions });
+        : null;
+    const response = nativeResponse ?? query({ prompt: messages, options: sdkOptions });
+    const applyModelSettings = nativeResponse ? async (next: EnhancedMode): Promise<boolean> => {
+        const { model: oldModel, effort: oldEffort, ...oldStartup } = mode;
+        const { model, effort, ...startup } = next;
+        if (!deepEqual(oldStartup, startup)) return false;
+        // A fresh query with no flag may resolve a saved default. The SDK's
+        // live reset has different precedence, so retain the fresh-query path.
+        if ((model !== oldModel && model === undefined) || (effort !== oldEffort && effort === undefined)) return false;
+        // Don't hold steering behind a long tool loop. Wait until every
+        // earlier input has left Claude's queue, then require the SDK ack
+        // before the launcher fences and sends the new batch. Without a
+        // matching start event the original result boundary still works.
+        await waitUntil(() => isIdle(false) || (opts.continuousInput === true
+            && pendingNativeResults.size > 0
+            && [...pendingNativeResults.values()].every(state => state === 'started')));
+        if (inputController.signal.aborted) return false;
+        return nativeResponse.applyModelSettings({
+            ...(model !== oldModel ? { model } : {}),
+            ...(effort !== oldEffort ? { effort } : {}),
+        });
+    } : undefined;
 
     let nextMessageFetchInFlight = false;
     let inputEnded = false;
@@ -279,19 +312,30 @@ export async function claudeRemote(opts: {
         logger.debug(`${debugPrefix} scheduleNextMessage start fetchId=${fetchId}`);
         void (async () => {
             try {
-                const next = await opts.nextMessage({ signal: inputController.signal, waitForIdle });
+                const next = await opts.nextMessage({ signal: inputController.signal, waitForIdle, applyModelSettings });
                 if (inputEnded || inputController.signal.aborted) return;
                 if (!next) {
+                    // EOF alone can leave the official SDK output open forever.
+                    // Retire the idle query so the launcher can use its parked input.
+                    if (nativeResponse) {
+                        while (!isIdle(true)) await waitForIdle(true);
+                        if (inputController.signal.aborted) return;
+                    }
                     inputEnded = true;
                     messages.end();
+                    if (nativeResponse) {
+                        await nativeResponse.return();
+                        logger.debug(`${debugPrefix} closed idle native query before resuming input`);
+                    }
                     logger.debug(
                         `${debugPrefix} nextMessage resolved null fetchId=${fetchId} elapsedMs=${Date.now() - startedAt}; input ended`
                     );
                     return;
                 }
+                if (next.isolate && parseSpecialCommand(next.message).type === 'compact') beginCompact();
                 mode = next.mode;
                 updateThinking(true);
-                messages.push({ type: 'user', uuid: next.uuid, message: { role: 'user', content: next.message } });
+                sendInput(next);
                 logger.debug(
                     `${debugPrefix} nextMessage resolved fetchId=${fetchId} elapsedMs=${Date.now() - startedAt} ` +
                     `messageLength=${next.message.length} permissionMode=${next.mode.permissionMode}`
@@ -314,7 +358,8 @@ export async function claudeRemote(opts: {
             } finally {
                 nextMessageFetchInFlight = false;
                 logger.debug(`${debugPrefix} scheduleNextMessage done fetchId=${fetchId}`);
-                if (opts.continuousInput && !inputEnded && !inputController.signal.aborted) queueMicrotask(scheduleNextMessage);
+                if (opts.continuousInput && !inputEnded && !inputIsolated && !inputController.signal.aborted)
+                    queueMicrotask(scheduleNextMessage);
             }
         })();
     };
@@ -348,6 +393,28 @@ export async function claudeRemote(opts: {
             // Handle messages
             opts.onMessage(message);
 
+            if (nativeResponse && message.session_id === expectedNativeId && message.type === 'command_lifecycle' &&
+                typeof message.command_uuid === 'string' && pendingNativeResults.has(message.command_uuid)) {
+                if (message.state === 'started') pendingNativeResults.set(message.command_uuid, 'started');
+                if (message.state === 'completed' || message.state === 'cancelled') pendingNativeResults.delete(message.command_uuid);
+                for (const ready of stateWaiters) ready();
+            }
+
+            if (nativeResponse && message.type === 'system' && message.session_id === expectedNativeId) {
+                if (message.subtype === 'background_tasks_changed' && Array.isArray(message.tasks)) {
+                    backgroundTaskSnapshot = true;
+                    backgroundTasks = new Set(message.tasks.flatMap(task =>
+                        typeof task?.task_id === 'string' && task.ambient !== true ? [task.task_id] : []));
+                } else if (!backgroundTaskSnapshot && typeof message.task_id === 'string') {
+                    if (message.subtype === 'task_started' && message.is_backgrounded !== false) backgroundTasks.add(message.task_id);
+                    if (message.subtype === 'task_updated' && (message.patch as { is_backgrounded?: boolean } | undefined)?.is_backgrounded) {
+                        backgroundTasks.add(message.task_id);
+                    }
+                    if (message.subtype === 'task_notification') backgroundTasks.delete(message.task_id);
+                }
+                for (const ready of stateWaiters) ready();
+            }
+
             // Handle special system messages
             if (
                 message.type === 'system'
@@ -377,6 +444,7 @@ export async function claudeRemote(opts: {
                 // Session id is still in memory, wait until session file is written to disk
                 // Start a watcher for to detect the session id
                 if (systemInit.session_id) {
+                    observedSessionId ??= systemInit.session_id;
                     logger.debug(`[claudeRemote] Waiting for session file to be written to disk: ${systemInit.session_id}`);
                     const projectDir = getProjectPath(opts.path);
                     const found = await awaitFileExist(join(projectDir, `${systemInit.session_id}.jsonl`));
@@ -399,9 +467,8 @@ export async function claudeRemote(opts: {
                 }
             }
 
-            // Capture the /compact outcome. Only a reported failure is recorded:
-            // anything else leaves the success path untouched, so a status shape
-            // we do not recognise cannot invent a failure.
+            // Preserve an explicit /compact failure; an unrecognized status
+            // cannot prove success or invent a failure reason.
             if (message.type === 'system' && message.subtype === 'status' && isCompactCommand) {
                 const systemStatus = message as SDKSystemMessage;
                 if (systemStatus.compact_result === 'failed') {
@@ -413,9 +480,22 @@ export async function claudeRemote(opts: {
                 }
             }
 
+            if (isCompactCommand && message.type === 'system' && message.subtype === 'compact_boundary'
+                && message.session_id === observedSessionId && typeof message.uuid === 'string' && !!message.uuid
+                && !(message as { parent_tool_use_id?: unknown }).parent_tool_use_id
+                && (message as { isSidechain?: boolean }).isSidechain !== true) {
+                compactBoundaryObserved = true;
+            }
+
             // Handle result messages
             if (message.type === 'result') {
                 resultSeq += 1;
+                // A result for an earlier streamed prompt does not finish the
+                // later prompts already in Claude's own queue.
+                if (nativeResponse && message.session_id === expectedNativeId) {
+                    const ids = Array.isArray(message.user_message_uuids) ? message.user_message_uuids : [message.user_message_uuid];
+                    for (const id of ids) if (typeof id === 'string') pendingNativeResults.delete(id);
+                }
                 updateThinking(false);
                 logger.debug(
                     `${debugPrefix} result #${resultSeq} received; scheduling next user message ` +
@@ -428,18 +508,23 @@ export async function claudeRemote(opts: {
 
                 let completionEvent: string | undefined;
                 if (isCompactCommand) {
+                    const resultError = (message as { is_error?: boolean }).is_error === true
+                        || (typeof message.subtype === 'string' && message.subtype !== 'success');
                     completionEvent = compactFailure
                         ? `Compaction failed: ${compactFailure}`
-                        : 'Compaction completed';
+                        : resultError ? 'Compaction failed: Claude reported an error'
+                        : compactBoundaryObserved && message.session_id === observedSessionId ? 'Compaction completed'
+                        : 'Compaction receipt unconfirmed: no native compact boundary was reported';
                     logger.debug(`[claudeRemote] ${completionEvent}`);
                     isCompactCommand = false;
                     compactFailure = null;
+                    compactBoundaryObserved = false;
                 }
 
                 inputIsolated = false;
                 // Flush the result carrier before completion, then announce ready.
                 await opts.onReady(completionEvent);
-                for (const ready of [...idleWaiters]) ready();
+                for (const ready of [...stateWaiters]) ready();
                 logger.debug(`${debugPrefix} onReady emitted for result #${resultSeq}`);
 
                 // Pull next user message without blocking response stream processing.

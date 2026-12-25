@@ -395,7 +395,7 @@ describe('claudeRemote /compact result reporting', () => {
         let nextCallCount = 0;
         try {
             await claudeRemote({
-                sessionId: 'session-1',
+                sessionId: 's-1',
                 path: process.cwd(),
                 mcpServers: {},
                 claudeEnvVars: {},
@@ -457,7 +457,7 @@ describe('claudeRemote /compact result reporting', () => {
         expect(completionEvents).not.toContain('Compaction completed');
     }, 15_000);
 
-    it('still reports success when no failure status arrives', async () => {
+    it('keeps compact unconfirmed when no authoritative boundary arrives', async () => {
         const completionEvents = await runCompact([
             {
                 type: 'system',
@@ -469,20 +469,43 @@ describe('claudeRemote /compact result reporting', () => {
             resultMessage
         ]);
 
-        expect(completionEvents).toEqual(['Compaction started', 'Compaction completed']);
+        expect(completionEvents).toEqual(['Compaction started', 'Compaction receipt unconfirmed: no native compact boundary was reported']);
     }, 15_000);
+
+    const boundary = {type:'system',subtype:'compact_boundary',session_id:'s-1',uuid:'compact-boundary',compact_metadata:{pre_tokens:850231,post_tokens:21307}} as unknown as SDKMessage;
+
+    it('reports completion only for a matching native compact boundary and a successful result',async()=>{
+        expect(await runCompact([boundary,resultMessage])).toEqual(['Compaction started','Compaction completed']);
+    });
+
+    it.each([
+        {...resultMessage,is_error:true},
+        {...resultMessage,subtype:'error_during_execution'},
+    ])('does not turn an error result into completed compact',async result=>{
+        const events=await runCompact([boundary,result as SDKMessage]);
+        expect(events).not.toContain('Compaction completed');
+        expect(events).toContain('Compaction failed: Claude reported an error');
+    });
+
+    it.each([
+        {...boundary,session_id:'foreign'},
+        {...boundary,parent_tool_use_id:'child'},
+        {...boundary,isSidechain:true},
+    ])('does not accept another native session or child boundary',async event=>{
+        expect(await runCompact([event as SDKMessage,resultMessage])).not.toContain('Compaction completed');
+    });
 
     it('hands compact completion to the ready phase so the result carrier can flush first', async () => {
         const querySpy = vi.spyOn(claudeSdk, 'query').mockImplementation(queryMock as typeof claudeSdk.query);
         const { claudeRemote } = await import('./claudeRemote');
         const wireOrder: string[] = [];
         const queued: string[] = [];
-        queryMock.mockReturnValueOnce(createAsyncStream([resultMessage]));
+        queryMock.mockReturnValueOnce(createAsyncStream([boundary,resultMessage]));
 
         let nextCallCount = 0;
         try {
             await claudeRemote({
-                sessionId: 'session-1', path: process.cwd(), mcpServers: {}, claudeEnvVars: {},
+                sessionId: 's-1', path: process.cwd(), mcpServers: {}, claudeEnvVars: {},
                 claudeArgs: [], allowedTools: [], hookSettingsPath: '/tmp/hook.json',
                 canCallTool: async () => ({ behavior: 'allow', updatedInput: {} }),
                 nextMessage: async () => nextCallCount++ === 0

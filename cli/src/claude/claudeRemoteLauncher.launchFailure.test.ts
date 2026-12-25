@@ -11,6 +11,11 @@ import type { EnhancedMode } from './loop';
 // internal collaborator.
 const claudeRemoteMock = vi.fn();
 const runner = vi.hoisted(()=>({notify:vi.fn()}));
+const nativeHistory = vi.hoisted(() => ({ read: vi.fn() }));
+vi.mock('@anthropic-ai/claude-agent-sdk', async importOriginal => ({
+    ...await importOriginal<typeof import('@anthropic-ai/claude-agent-sdk')>(),
+    getSessionMessages: nativeHistory.read
+}));
 vi.mock('@/runner/controlClient',()=>({notifyRunnerSessionStarted:runner.notify}));
 
 vi.mock('./claudeRemote', () => ({
@@ -96,6 +101,7 @@ function hasDropBanner(client: ReturnType<typeof makeClient>): boolean {
 describe('claudeRemoteLauncher launch-failure recovery', () => {
     beforeEach(() => {
         claudeRemoteMock.mockReset();
+        nativeHistory.read.mockReset().mockResolvedValue([]);
         process.stdin.isTTY = false;
         process.stdout.isTTY = false;
         process.env.CLAUDE_REMOTE_RESPAWN_BACKOFF_MS = '0';
@@ -524,6 +530,34 @@ describe('claudeRemoteLauncher launch-failure recovery', () => {
         expect(claudeRemoteMock).toHaveBeenCalledTimes(1);
     });
 
+    it('keeps an acknowledged model change on the current Room stream and fences the queued input once', async () => {
+        const queue = new MessageQueue2<EnhancedMode>(mode => JSON.stringify(mode));
+        const client = Object.assign(makeClient(), { nativeRoomEnrollment: {},
+            setSteerDeliveryState: vi.fn(async () => true), emitSteerIndeterminate: vi.fn() });
+        const session = makeSession(queue, client);
+        const mode = { permissionMode: 'bypassPermissions' } as const;
+        const updated = { ...mode, model: 'opus', effort: 'high' };
+        const applyModelSettings = vi.fn(async () => {
+            expect(client.setSteerDeliveryState).toHaveBeenCalledTimes(1);
+            return true;
+        });
+        queue.push('first', mode, 'first');
+        claudeRemoteMock.mockImplementation(async opts => {
+            await opts.nextMessage();
+            queue.push('pending', updated, 'pending');
+            const next = await opts.nextMessage({ applyModelSettings });
+            triggerSwitch(client);
+            expect(next).toMatchObject({ message: 'pending', mode: updated });
+        });
+        const { claudeRemoteLauncher } = await import('./claudeRemoteLauncher');
+        try { await claudeRemoteLauncher(session); } finally { session.stopKeepAlive(); }
+        expect(applyModelSettings).toHaveBeenCalledExactlyOnceWith(updated);
+        expect(claudeRemoteMock).toHaveBeenCalledTimes(1);
+        expect(client.setSteerDeliveryState.mock.calls).toEqual([
+            [['first'], 'dispatching'], [['pending'], 'dispatching'],
+        ]);
+    });
+
     it('tracks multiple native streamed batches by UUID and holds only unconfirmed input after a result and disconnect', async () => {
         process.env.HAPI_NATIVE_ROOM_BINDING = '{}';
         const queue = new MessageQueue2<EnhancedMode>(mode => JSON.stringify(mode));
@@ -552,30 +586,169 @@ describe('claudeRemoteLauncher launch-failure recovery', () => {
         expect(queue.size()).toBe(0);
     });
 
-    it('parks a mode-changing input until the active native turn reaches its safe boundary', async () => {
+    it.each([
+        ['completed', true],
+        ['cancelled', false]
+    ] as const)('settles a streamed command only after Claude reports %s', async (state, consumed) => {
+        process.env.HAPI_NATIVE_ROOM_BINDING = '{}';
         const queue = new MessageQueue2<EnhancedMode>(mode => JSON.stringify(mode));
-        const client = Object.assign(makeClient(), { nativeRoomEnrollment: {},
-            setSteerDeliveryState: vi.fn(async (_ids: string[], _state: string) => true), emitSteerIndeterminate: vi.fn((_ids: string[]) => {}) });
+        const client = Object.assign(makeClient(), { nativeRoomEnrollment: {}, sessionId: 'hapi-session',
+            setSteerDeliveryState: vi.fn(async () => true), emitSteerIndeterminate: vi.fn() });
         const session = makeSession(queue, client);
-        queue.push('initial', { permissionMode: 'default' }, 'a');
+        session.onSessionFound('native-session');
+        queue.push('queued Room input', { permissionMode: 'default' }, 'delivery-id');
         claudeRemoteMock.mockImplementation(async (opts: any) => {
-            await opts.nextMessage();
-            queue.push('new mode', { permissionMode: 'auto' }, 'b');
-            let release!: () => void;
-            const boundary = new Promise<void>(resolve => { release = resolve; });
-            let settled = false;
-            const next = opts.nextMessage({ signal: new AbortController().signal, waitForIdle: () => boundary })
-                .then((value: unknown) => { settled = true; return value; });
-            await new Promise(resolve => setTimeout(resolve, 10));
-            expect(settled).toBe(false);
-            release(); expect(await next).toBeNull();
+            const prompt = await opts.nextMessage();
+            expect(client.emitMessagesConsumed).not.toHaveBeenCalled();
+            opts.onMessage({ type: 'command_lifecycle', session_id: 'other-session', command_uuid: prompt.uuid, state });
+            expect(client.emitMessagesConsumed).not.toHaveBeenCalled();
+            expect(client.emitSteerIndeterminate).not.toHaveBeenCalled();
+            opts.onMessage({ type: 'command_lifecycle', session_id: 'native-session', command_uuid: prompt.uuid, state });
             triggerSwitch(client);
         });
         const { claudeRemoteLauncher } = await import('./claudeRemoteLauncher');
         try { await claudeRemoteLauncher(session); } finally { session.stopKeepAlive(); }
+        expect(client.emitMessagesConsumed).toHaveBeenCalledTimes(consumed ? 1 : 0);
+        expect(client.emitSteerIndeterminate.mock.calls).toEqual(consumed ? [] : [[['delivery-id']]]);
+    });
+
+    it('acknowledges a committed streamed input before completion and does not hold it again on disconnect', async () => {
+        process.env.HAPI_NATIVE_ROOM_BINDING = '{}';
+        const queue = new MessageQueue2<EnhancedMode>(mode => JSON.stringify(mode));
+        const client = Object.assign(makeClient(), { nativeRoomEnrollment: {}, sessionId: 'hapi-session',
+            setSteerDeliveryState: vi.fn(async () => true), emitSteerIndeterminate: vi.fn() });
+        const session = makeSession(queue, client);
+        session.onSessionFound('native-session');
+        queue.push('committed Room input', { permissionMode: 'default' }, 'delivery-id');
+        claudeRemoteMock.mockImplementation(async (opts: any) => {
+            const prompt = await opts.nextMessage();
+            nativeHistory.read.mockResolvedValue([{ type: 'user', session_id: 'native-session',
+                uuid: prompt.uuid, parent_tool_use_id: null,
+                message: { role: 'user', content: prompt.message } }]);
+            opts.onMessage({ type: 'command_lifecycle', session_id: 'native-session',
+                command_uuid: prompt.uuid, state: 'started' });
+            await vi.waitFor(() => expect(client.emitMessagesConsumed).toHaveBeenCalledWith(['delivery-id']));
+            throw new Error('later native transport disconnect');
+        });
+        const { claudeRemoteLauncher } = await import('./claudeRemoteLauncher');
+        try { await claudeRemoteLauncher(session); } finally { session.stopKeepAlive(); }
+        expect(nativeHistory.read).toHaveBeenCalledWith('native-session', { dir: '/tmp/project' });
+        expect(client.emitMessagesConsumed).toHaveBeenCalledTimes(1);
+        expect(client.emitSteerIndeterminate).not.toHaveBeenCalled();
+        expect(queue.size()).toBe(0);
         expect(claudeRemoteMock).toHaveBeenCalledTimes(1);
-        // The parked mode-changing prompt was not handed to the SDK.
-        expect(client.notePendingHubPromptEcho).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not borrow a replacement enrollment credential for an older in-flight input', async () => {
+        process.env.HAPI_NATIVE_ROOM_BINDING = '{}';
+        let token = 'original-credential';
+        const queue = new MessageQueue2<EnhancedMode>(mode => JSON.stringify(mode));
+        const client = Object.assign(makeClient(), { nativeRoomEnrollment: {
+            readIdentity: () => ({ token, nativeSessionKey: 'native-session', provider: 'claude' as const })
+        }, sessionId: 'hapi-session', setSteerDeliveryState: vi.fn(async () => true), emitSteerIndeterminate: vi.fn() });
+        const session = makeSession(queue, client);
+        session.onSessionFound('native-session');
+        queue.push('original input', { permissionMode: 'default' }, 'delivery-original');
+        claudeRemoteMock.mockImplementation(async (opts: any) => {
+            const prompt = await opts.nextMessage();
+            token = 'replacement-credential';
+            opts.onMessage({ type: 'command_lifecycle', session_id: 'native-session', command_uuid: prompt.uuid, state: 'completed' });
+            triggerSwitch(client);
+        });
+        const { claudeRemoteLauncher } = await import('./claudeRemoteLauncher');
+        try { await claudeRemoteLauncher(session); } finally { session.stopKeepAlive(); }
+        expect(client.emitMessagesConsumed).not.toHaveBeenCalled();
+        expect(client.emitSteerIndeterminate).toHaveBeenCalledExactlyOnceWith(['delivery-original']);
+        expect(queue.size()).toBe(0);
+    });
+
+    it('holds a streamed command when Claude reports an API error without a lifecycle result', async () => {
+        process.env.HAPI_NATIVE_ROOM_BINDING = '{}';
+        const queue = new MessageQueue2<EnhancedMode>(mode => JSON.stringify(mode));
+        const client = Object.assign(makeClient(), { nativeRoomEnrollment: {}, sessionId: 'hapi-session',
+            setSteerDeliveryState: vi.fn(async () => true), emitSteerIndeterminate: vi.fn() });
+        const session = makeSession(queue, client);
+        session.onSessionFound('native-session');
+        queue.push('queued Room input', { permissionMode: 'default' }, 'delivery-id');
+        claudeRemoteMock.mockImplementation(async (opts: any) => {
+            const prompt = await opts.nextMessage();
+            opts.onMessage({ type: 'result', session_id: 'native-session', is_error: true,
+                api_error_status: 429, user_message_uuids: [prompt.uuid] });
+            triggerSwitch(client);
+        });
+        const { claudeRemoteLauncher } = await import('./claudeRemoteLauncher');
+        try { await claudeRemoteLauncher(session); } finally { session.stopKeepAlive(); }
+        expect(client.emitMessagesConsumed).not.toHaveBeenCalled();
+        expect(client.emitSteerIndeterminate.mock.calls).toEqual([[['delivery-id']]]);
+    });
+
+    it('resumes the same native session with the parked settings and original input order', async () => {
+        const queue = new MessageQueue2<EnhancedMode>(mode => JSON.stringify(mode));
+        const client = Object.assign(makeClient(), { nativeRoomEnrollment: {},
+            setSteerDeliveryState: vi.fn(async (_ids: string[], _state: string) => true), emitSteerIndeterminate: vi.fn((_ids: string[]) => {}) });
+        const session = makeSession(queue, client);
+        const initial = { permissionMode: 'default', model: 'opus', effort: 'high' } as const;
+        const parked = { ...initial, effort: 'medium' } as const;
+        queue.push('initial', initial, 'a');
+        const applyModelSettings = vi.fn(async () => false);
+        let attempts = 0;
+        claudeRemoteMock.mockImplementation(async (opts: any) => {
+            if (++attempts === 2) {
+                expect(opts.bootstrapMode).toEqual(parked);
+                expect(opts.sessionId).toBe(session.sessionId);
+                expect(await opts.nextMessage()).toMatchObject({ message: 'new mode', mode: parked });
+                expect(await opts.nextMessage()).toMatchObject({ message: 'later', mode: parked });
+                triggerSwitch(client);
+                return;
+            }
+            expect(await opts.nextMessage()).toMatchObject({ message: 'initial' });
+            queue.push('new mode', parked, 'b');
+            let release!: () => void;
+            const boundary = new Promise<void>(resolve => { release = resolve; });
+            let settled = false;
+            const next = opts.nextMessage({ signal: new AbortController().signal, waitForIdle: () => boundary, applyModelSettings })
+                .then((value: unknown) => { settled = true; return value; });
+            await vi.waitFor(() => expect(applyModelSettings).toHaveBeenCalledExactlyOnceWith(parked));
+            expect(settled).toBe(false);
+            expect(client.setSteerDeliveryState.mock.calls.map(call => call[0])).toEqual([['a']]);
+            queue.push('later', parked, 'c');
+            release(); expect(await next).toBeNull();
+        });
+        const { claudeRemoteLauncher } = await import('./claudeRemoteLauncher');
+        try { await claudeRemoteLauncher(session); } finally { session.stopKeepAlive(); }
+        expect(claudeRemoteMock).toHaveBeenCalledTimes(2);
+        expect(client.setSteerDeliveryState.mock.calls.map(call => call[0])).toEqual([['a'], ['b'], ['c']]);
+    });
+
+    it.each([false, true])('keeps compact and its settings behind the idle boundary (model change: %s)', async change => {
+        const queue = new MessageQueue2<EnhancedMode>(mode => JSON.stringify(mode));
+        const mode = { permissionMode: 'default' as const };
+        const client = Object.assign(makeClient(), { nativeRoomEnrollment: {},
+            setSteerDeliveryState: vi.fn(async () => true), emitSteerIndeterminate: vi.fn() });
+        const session = makeSession(queue, client);
+        queue.push('initial', mode, 'a');
+        claudeRemoteMock.mockImplementation(async (opts: any) => {
+            await opts.nextMessage();
+            queue.push('follow-up', mode, 'b');
+            queue.unshiftIsolated('/compact keep decisions', change ? { ...mode, model: 'opus' } : mode, 'compact');
+            let release!: () => void;
+            const boundary = new Promise<void>(resolve => { release = resolve; });
+            const waitForIdle = vi.fn(() => boundary);
+            const applyModelSettings = vi.fn(async () => true);
+            const compact = opts.nextMessage({ signal: new AbortController().signal, waitForIdle, applyModelSettings });
+            await vi.waitFor(() => expect(waitForIdle).toHaveBeenCalledOnce());
+            expect(client.setSteerDeliveryState).toHaveBeenCalledTimes(1);
+            expect(applyModelSettings).not.toHaveBeenCalled();
+            release();
+            expect(await compact).toMatchObject({ message: '/compact keep decisions', isolate: true });
+            expect(applyModelSettings).toHaveBeenCalledTimes(change ? 1 : 0);
+            expect(await opts.nextMessage({ applyModelSettings })).toMatchObject({ message: 'follow-up' });
+            triggerSwitch(client);
+        });
+        const { claudeRemoteLauncher } = await import('./claudeRemoteLauncher');
+        try { await claudeRemoteLauncher(session); } finally { session.stopKeepAlive(); }
+        expect(claudeRemoteMock).toHaveBeenCalledOnce();
+        expect(client.notePendingHubPromptEcho.mock.calls.map(call => call[1])).toEqual([['a'], ['compact'], ['b']]);
     });
 
 });

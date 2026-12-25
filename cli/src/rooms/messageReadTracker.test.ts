@@ -42,6 +42,14 @@ describe('provider-confirmed Room readers', () => {
         f.tracker.notePrompt('hello',[id]);f.setIdentity({token:'new',nativeSessionKey:'session',provider:'claude'})
         f.tracker.observeClaude(claude('user','hello')); await f.tracker.flush();expect(f.send).not.toHaveBeenCalled()
     })
+    it('discards a cancelled Claude streamed command by its native UUID', async () => {
+        const f = fixture('claude')
+        f.tracker.notePrompt('queued input', [id], 'native-command')
+        f.tracker.discardPrompt('native-command')
+        f.tracker.observeClaude({ ...claude('assistant', []), user_message_uuids: ['native-command'] })
+        await f.tracker.flush()
+        expect(f.send).not.toHaveBeenCalled()
+    })
     it('uses Codex actual userMessage clientId and completed parent tool result, never turn/start acceptance', async () => {
         const f=fixture('codex');f.tracker.cacheMcpResponse('body','proof')
         f.tracker.observeCodex('turn/started',{threadId:'session',turn:{id:'turn'}})

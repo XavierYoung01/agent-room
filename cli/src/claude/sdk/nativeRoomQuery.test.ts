@@ -82,3 +82,47 @@ it('uses a bound synchronous PostToolUse context hook, rejecting foreign session
         expect(context).toHaveBeenCalledOnce();
     }finally{await stream.return?.()}
 });
+
+it('expires a hung context request and prevents its late completion from clearing a newer request',async()=>{
+    vi.useFakeTimers()
+    const incoming=new PushableAsyncIterable<SDKMessage>()
+    let finishOld!:(value:unknown)=>void,finishNew!:(value:unknown)=>void
+    const old=new Promise(resolve=>{finishOld=resolve}),fresh=new Promise(resolve=>{finishNew=resolve})
+    const getContextUsage=vi.fn().mockReturnValueOnce(old).mockReturnValueOnce(fresh).mockResolvedValue({totalTokens:30000,rawMaxTokens:1000000})
+    control.query.mockReturnValue(Object.assign(incoming,{getContextUsage,close:()=>incoming.end()}))
+    const onContext=vi.fn(),stream=nativeRoomQuery({prompt:new PushableAsyncIterable<SDKMessage>(),options:{cwd:'/tmp'}},'native',Promise.resolve('native'),onContext)
+    try {
+        await stream.next()
+        await vi.waitFor(()=>expect(getContextUsage).toHaveBeenCalledTimes(1))
+        await vi.advanceTimersByTimeAsync(4001)
+        incoming.push({type:'result',subtype:'success',session_id:'native'} as SDKMessage)
+        await vi.waitFor(()=>expect(getContextUsage).toHaveBeenCalledTimes(2))
+        finishOld({totalTokens:0,rawMaxTokens:1000000})
+        for(let i=0;i<8;i++)await Promise.resolve()
+        expect(onContext).not.toHaveBeenCalled()
+        incoming.push({type:'result',subtype:'success',session_id:'native'} as SDKMessage)
+        for(let i=0;i<8;i++)await Promise.resolve()
+        expect(getContextUsage).toHaveBeenCalledTimes(2)
+        finishNew({totalTokens:21307,rawMaxTokens:1000000})
+        await vi.waitFor(()=>expect(onContext).toHaveBeenCalledTimes(1))
+        expect(onContext.mock.calls[0][0].context_usage.totalTokens).toBe(21307)
+        incoming.push({type:'result',subtype:'success',session_id:'native'} as SDKMessage)
+        await vi.waitFor(()=>expect(getContextUsage).toHaveBeenCalledTimes(3))
+    } finally {await stream.return?.();vi.useRealTimers()}
+})
+
+it('rejects pre-compact context responses after the native boundary advances',async()=>{
+    const incoming=new PushableAsyncIterable<SDKMessage>()
+    let resolveSummary!:(value:unknown)=>void
+    const getContextUsage=vi.fn(()=>new Promise(resolve=>{resolveSummary=resolve}))
+    control.query.mockReturnValue(Object.assign(incoming,{getContextUsage,close:()=>incoming.end()}))
+    const onContext=vi.fn(),stream=nativeRoomQuery({prompt:new PushableAsyncIterable<SDKMessage>(),options:{cwd:'/tmp'}},'native',Promise.resolve('native'),onContext)
+    try {
+        await stream.next();await vi.waitFor(()=>expect(getContextUsage).toHaveBeenCalled())
+        incoming.push({type:'system',subtype:'compact_boundary',session_id:'native',uuid:'boundary'} as SDKMessage)
+        await stream.next()
+        resolveSummary({totalTokens:850231,rawMaxTokens:1000000})
+        for(let i=0;i<8;i++)await Promise.resolve()
+        expect(onContext).not.toHaveBeenCalled()
+    } finally {await stream.return?.()}
+})

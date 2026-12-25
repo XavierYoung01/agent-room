@@ -18,6 +18,7 @@
         "./runnerCapabilities": "./src/runnerCapabilities.ts",
         "./rooms": "./src/rooms.ts",
         "./roomMessageReads": "./src/roomMessageReads.ts",
+        "./claudeInputReceipts": "./src/claudeInputReceipts.ts",
         "./roomAgentPolicy": "./src/roomAgentPolicy.ts",
         "./schemas": "./src/schemas.ts",
         "./sessionCitation": "./src/sessionCitation.ts",

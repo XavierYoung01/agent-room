@@ -31,7 +31,7 @@ export class RoomMessageReadTracker {
         this.prompts = this.prompts.slice(-32)
     }
     discardPrompt(idOrText: string): void {
-        this.prompts = this.prompts.filter(p => !p.ids.includes(idOrText) && p.text !== idOrText.trim())
+        this.prompts = this.prompts.filter(p => !p.ids.includes(idOrText) && p.text !== idOrText.trim() && p.uuid !== idOrText)
     }
     private report(evidence: Omit<Evidence, 'nativeSessionKey'>): void {
         const identity = this.identity()

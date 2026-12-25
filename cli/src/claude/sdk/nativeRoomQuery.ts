@@ -1,15 +1,19 @@
 import { bindNativeModelCatalog } from './nativeModelCatalog'
 import { withNativeRoomInstructions } from '@/rooms/nativeInstructions'
-import { query, type Options, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
+import { query, type EffortLevel, type Options, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { PushableAsyncIterable } from '@/utils/PushableAsyncIterable'
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import type { QueryOptions, QueryPrompt, SDKMessage } from './types'
 import { AbortError } from './types'
 
+const MODEL_SETTINGS_TIMEOUT_MS = 10_000
+const CHILD_EXIT_TIMEOUT_MS = 5_000
+
 /** Native Room uses the official SDK. SessionStart is an execution-side
  * identity proof before accepting a prompt; an allocated UUID is not proof. */
 export function nativeRoomQuery(config: { prompt: QueryPrompt; options: QueryOptions },
-    expectedSessionId: string, identity?: Promise<string>, onContext?: (message: SDKMessage) => void): AsyncIterableIterator<SDKMessage> {
+    expectedSessionId: string, identity?: Promise<string>, onContext?: (message: SDKMessage) => void) {
     const input = config.options
     const output = new PushableAsyncIterable<SDKMessage>()
     const abortController = new AbortController()
@@ -19,6 +23,8 @@ export function nativeRoomQuery(config: { prompt: QueryPrompt; options: QueryOpt
     if (input.abort?.aborted) abort()
     let observed = false
     let refreshContext = () => {}
+    let childExited: Promise<void> | undefined
+    let stderrTail = ''
     const options: Options = {
         abortController, cwd: input.cwd, resume: input.resume,
         sessionId: input.resume ? undefined : expectedSessionId,
@@ -34,7 +40,17 @@ export function nativeRoomQuery(config: { prompt: QueryPrompt; options: QueryOpt
         strictMcpConfig: input.strictMcpConfig,
         systemPrompt: input.customSystemPrompt ? {type:'custom',prompt:withNativeRoomInstructions(input.customSystemPrompt),snapshot:false} : { type: 'preset', preset: 'claude_code', append: withNativeRoomInstructions(input.appendSystemPrompt ?? ''), snapshot:false },
         canUseTool: input.canCallTool,
-
+        spawnClaudeCodeProcess: ({ command, args, cwd, env, signal }) => {
+            const child = spawn(command, args, { cwd, env, signal, windowsHide: true, stdio: 'pipe' })
+            child.stderr.setEncoding('utf8')
+            child.stderr.on('data', (text: string) => { stderrTail = (stderrTail + text).slice(-2_048) })
+            child.stderr.on('error', () => {})
+            childExited = new Promise(resolve => {
+                child.once('exit', () => resolve())
+                child.once('close', () => resolve())
+            })
+            return child
+        },
     }
     if (input.settingsPath) options.settings = input.settingsPath
     if (input.effort) options.effort = input.effort as Options['effort']
@@ -68,19 +84,26 @@ export function nativeRoomQuery(config: { prompt: QueryPrompt; options: QueryOpt
         return { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext } };
     }] }] };
     const stream = query({ prompt: config.prompt as AsyncIterable<SDKUserMessage>, options })
-    let contextInFlight = false
+    let contextInFlight: number | null = null
+    let contextRequestGeneration = 0
     let revision = 0
     let finished = false
+    let closing: Promise<IteratorResult<SDKMessage>> | undefined
     // summary is a control request using local estimates/last usage, not a prompt
     // or a full token-count API call. Failure must never hold up the native stream.
     refreshContext = () => {
-        if (!observed || contextInFlight || finished) return
-        contextInFlight = true
+        if (!observed || contextInFlight !== null || finished) return
+        const requestGeneration = ++contextRequestGeneration
+        contextInFlight = requestGeneration
         const requestedRevision = revision
         let expired = false
-        const timer = setTimeout(() => { expired = true }, 4_000)
+        const timer = setTimeout(() => {
+            expired = true
+            if (contextInFlight === requestGeneration) contextInFlight = null
+        }, 4_000)
         void Promise.resolve().then(() => stream.getContextUsage({ detail: 'summary' })).then(context => {
-            if (!expired && !finished && !abortController.signal.aborted && requestedRevision === revision) {
+            if (!expired && !finished && !abortController.signal.aborted && requestedRevision === revision
+                && contextRequestGeneration === requestGeneration) {
                 const message = { type: 'system', subtype: 'room_context_usage', session_id: expectedSessionId,
                     uuid: randomUUID(), context_usage: context }
                 // The launcher may be awaiting its first prompt after SessionStart.
@@ -89,34 +112,79 @@ export function nativeRoomQuery(config: { prompt: QueryPrompt; options: QueryOpt
                 else output.push(message)
             }
         }).catch(() => { /* Older provider versions can leave context unreported. */ })
-            .finally(() => { clearTimeout(timer); contextInFlight = false })
+            .finally(() => {
+                clearTimeout(timer)
+                if (contextInFlight === requestGeneration) contextInFlight = null
+            })
     }
     void (async () => {
         try {
             for await (const message of stream) {
+                if (closing) break
                 if (message.type === 'assistant' || message.type === 'user' ||
                     (message.type === 'system' && message.subtype === 'compact_boundary')) revision++
                 output.push(message as unknown as SDKMessage)
                 if (message.type === 'result' || (message.type === 'system' && message.subtype === 'init')) refreshContext()
             }
             if (!observed) throw new Error('Claude exited without proving its native session identity')
-            output.end()
+            if (!closing) output.end()
         } catch (error) {
             // The official SDK has its own AbortError class. Only a proven owner
             // interrupt maps to the launcher's cancellation path (same native ID,
             // no replay); an unrelated provider/transport failure remains fatal.
-            output.setError(input.abort?.aborted ? new AbortError('Native turn stopped by user')
-                : error instanceof Error ? error : new Error(String(error)))
+            if (!closing) {
+                const failure = error instanceof Error ? error : new Error(String(error))
+                if (input.abort?.aborted) output.setError(new AbortError('Native turn stopped by user'))
+                else if (stderrTail.trim()) output.setError(new Error(`${failure.message}. Claude stderr: ${stderrTail.trim()}`, { cause: failure }))
+                else output.setError(failure)
+            }
         }
         finally { finished = true; releaseCatalog(); input.abort?.removeEventListener('abort', abort) }
     })()
     const finish = output.return.bind(output)
-    output.return = async value => {
+    output.return = value => closing ??= (async () => {
         finished = true
-        releaseCatalog()
-        abort()
-        stream.close()
+        try {
+            abort()
+            stream.close()
+            // The SDK awaits subprocess cleanup on iterator return. Finish it
+            // before allowing the launcher to resume the same session again.
+            await stream.return(undefined)
+            // SDK teardown is bounded and can return before the OS exit event.
+            if (childExited) {
+                let timer: ReturnType<typeof setTimeout> | undefined
+                try {
+                    await Promise.race([childExited, new Promise<never>((_, reject) => {
+                        timer = setTimeout(() => reject(new Error('Claude did not exit after closing the query; queued input preserved')), CHILD_EXIT_TIMEOUT_MS)
+                    })])
+                } finally {
+                    clearTimeout(timer)
+                }
+            }
+        } catch (error) {
+            output.setError(error instanceof Error ? error : new Error(String(error)))
+        }
         return await finish(value)
-    }
-    return output
+    })()
+    return Object.assign(output, {
+        async applyModelSettings(settings: { model?: string; effort?: string }): Promise<boolean> {
+            const { model, effort } = settings
+            if (finished || !observed || abortController.signal.aborted) return false
+            if (effort !== undefined && !['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) return false
+            let timer: ReturnType<typeof setTimeout> | undefined
+            try {
+                const applied = await Promise.race([stream.applyFlagSettings({
+                    ...(model !== undefined ? { model } : {}),
+                    ...(effort !== undefined ? { effortLevel: effort as EffortLevel } : {}),
+                }).then(() => true), new Promise<false>(resolve => {
+                    timer = setTimeout(() => resolve(false), MODEL_SETTINGS_TIMEOUT_MS)
+                })])
+                return applied && !finished && !abortController.signal.aborted
+            } catch {
+                return false
+            } finally {
+                clearTimeout(timer)
+            }
+        }
+    })
 }

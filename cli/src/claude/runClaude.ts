@@ -7,6 +7,7 @@ import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { hashObject } from '@/utils/deterministicJson';
 import { classifyClaudeSlashCatalog, extractSDKMetadata } from '@/claude/sdk/metadataExtractor';
 import { parseSpecialCommand } from '@/parsers/specialCommands';
+import { enqueueClaudeSpecialCommand } from './utils/enqueueSpecialCommand';
 import { getEnvironmentInfo } from '@/ui/doctor';
 import { startHappyServer, toClaudeAllowedHapiMcpTools } from '@/claude/utils/startHappyServer';
 import { startHookServer } from '@/claude/utils/startHookServer';
@@ -300,8 +301,10 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
 
     // Forward messages to the queue
     let currentPermissionMode: PermissionMode = initialClaudePermissionMode(options.permissionMode, sessionInfo.permissionMode);
-    let currentModel: SessionModel = initialModel;
-    let currentEffort: SessionEffort = initialEffort;
+    // Cold resumes may have only the session ID. Keep the stored settings
+    // unless the caller supplied an explicit override.
+    let currentModel: SessionModel = options.model === undefined ? normalizeClaudeSessionModel(sessionInfo.model) : initialModel;
+    let currentEffort: SessionEffort = options.effort === undefined ? normalizeClaudeSessionEffort(sessionInfo.effort) : initialEffort;
     let currentFallbackModel: string | undefined = undefined; // Track current fallback model
     let currentCustomSystemPrompt: string | undefined = undefined; // Track current custom system prompt
     let currentAppendSystemPrompt: string | undefined = undefined; // Track current append system prompt
@@ -416,7 +419,7 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
             };
             // Use raw text only, ignore attachments for special commands
             const commandText = specialCommand.originalMessage || message.content.text;
-            messageQueue.pushIsolateAndClear(commandText, enhancedMode, localId);
+            enqueueClaudeSpecialCommand(messageQueue, 'compact', commandText, enhancedMode, localId);
             logger.debugLargeJson('[start] /compact command pushed to queue:', message);
             return;
         }
@@ -435,7 +438,7 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
             };
             // Use raw text only, ignore attachments for special commands
             const commandText = specialCommand.originalMessage || message.content.text;
-            messageQueue.pushIsolateAndClear(commandText, enhancedMode, localId);
+            enqueueClaudeSpecialCommand(messageQueue, 'clear', commandText, enhancedMode, localId);
             logger.debugLargeJson('[start] /clear command pushed to queue:', message);
             return;
         }
