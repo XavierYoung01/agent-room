@@ -29,7 +29,8 @@ type PushPayload = {
     }
 }
 
-precacheAndRoute(self.__WB_MANIFEST)
+const precacheManifest = self.__WB_MANIFEST
+precacheAndRoute(precacheManifest)
 
 registerRoute(
     /^https:\/\/cdn\.socket\.io\/.*/,
@@ -59,7 +60,13 @@ registerRoute(
 
 self.addEventListener('message', (event) => {
     if (event.data?.type === 'SKIP_WAITING') {
-        self.skipWaiting()
+        event.waitUntil(self.skipWaiting())
+    }
+    if (event.data?.type === 'CHECK_PAGE_ASSETS' && event.ports[0]) {
+        const assets = event.data.assets
+        const entries = new Set(precacheManifest.map(entry => new URL(typeof entry === 'string' ? entry : entry.url, self.location.href).href))
+        event.ports[0].postMessage({ matches: Array.isArray(assets) && assets.length > 0 &&
+            assets.every(asset => typeof asset === 'string' && entries.has(asset)) })
     }
 })
 

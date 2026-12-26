@@ -2,7 +2,7 @@
     "description": "Cold start: REST seeds the window and verified cursors; SSE appends immediately without advancing REST coverage over potentially missing messages.",
     "expectedState": {
         "epoch": 0,
-        "hasMore": true,
+        "hasMore": false,
         "messages": [
             {
                 "createdAt": 1000,
@@ -93,7 +93,7 @@
                     "page": {
                         "direction": "latest",
                         "epoch": 0,
-                        "hasMore": true,
+                        "hasMore": false,
                         "limit": 200,
                         "nextAfterAt": null,
                         "nextAfterSeq": null,

@@ -1,5 +1,5 @@
 import { act, renderHook, waitFor } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 // Mock the network layer so we can drive token refreshes deterministically.
 // The real ApiClient reads the live token via `getToken`, so the mock records the
@@ -7,6 +7,8 @@ import { describe, expect, it, vi } from 'vitest'
 const h = vi.hoisted(() => {
     let idSeq = 0
     let authCount = 0
+    let logoutShouldFail = false
+    let authFailure: unknown = null
     class MockApiClient {
         token: string
         options: { getToken?: () => string | null; onUnauthorized?: () => unknown; baseUrl?: string } | undefined
@@ -17,8 +19,12 @@ const h = vi.hoisted(() => {
             this.id = ++idSeq
         }
         async authenticate(): Promise<{ token: string; user: { id: string } }> {
+            if (authFailure) throw authFailure
             authCount += 1
             return { token: `token-${authCount}`, user: { id: 'u1' } }
+        }
+        async logoutAccount(): Promise<void> {
+            if (logoutShouldFail) throw new Error('network failure')
         }
     }
     class MockApiError extends Error {
@@ -30,13 +36,15 @@ const h = vi.hoisted(() => {
             this.code = code
         }
     }
-    return { MockApiClient, MockApiError }
+    return { MockApiClient, MockApiError, reset: () => { idSeq = 0; authCount = 0; logoutShouldFail = false; authFailure = null }, setLogoutFailure: (value: boolean) => { logoutShouldFail = value }, setAuthFailure: (value: unknown) => { authFailure = value } }
 })
 
 vi.mock('@/api/client', () => ({ ApiClient: h.MockApiClient, ApiError: h.MockApiError }))
 
 // Imported after the mock is registered (vi.mock is hoisted).
 import { useAuth } from '@/hooks/useAuth'
+
+beforeEach(() => h.reset())
 
 type ApiWithOptions = {
     id: number
@@ -75,5 +83,59 @@ describe('useAuth — api identity stability across token refresh (issue #927)',
         // NOT re-run / remount. On current code `api` is rebuilt because `token` is a useMemo
         // dep, which drives the Voice-remount spam + per-image refetch storm. This fails today.
         expect(result.current.api).toBe(api1 as unknown as typeof result.current.api)
+    })
+})
+
+describe('useAuth account logout', () => {
+    it('keeps the user signed in if logout fails, then clears local auth only after success', async () => {
+        const authSource = { type: 'accountSession' as const }
+        const { result } = renderHook(() => useAuth(authSource, 'http://hub.test'))
+        await waitFor(() => expect(result.current.token).toBe('token-1'))
+
+        h.setLogoutFailure(true)
+        await act(async () => {
+            await expect(result.current.logoutAccount()).rejects.toThrow('network failure')
+        })
+        expect(result.current.token).toBe('token-1')
+        expect(result.current.needsAccountLogin).toBe(false)
+
+        h.setLogoutFailure(false)
+        await act(async () => { await result.current.logoutAccount() })
+        expect(result.current.token).toBeNull()
+        expect(result.current.needsAccountLogin).toBe(true)
+    })
+
+    it('clears another tab when the shared logout event arrives', async () => {
+        const authSource = { type: 'accountSession' as const }
+        const { result } = renderHook(() => useAuth(authSource, 'http://hub.test'))
+        await waitFor(() => expect(result.current.token).toBe('token-1'))
+        act(() => {
+            window.dispatchEvent(new StorageEvent('storage', { key: 'agent_room_account_logout', newValue: 'logout' }))
+        })
+        expect(result.current.token).toBeNull()
+        expect(result.current.needsAccountLogin).toBe(true)
+    })
+})
+
+describe('useAuth account login errors', () => {
+    it('shows web access recovery immediately when a cached page cannot refresh its session', async () => {
+        h.setAuthFailure(new h.MockApiError('access redirect', 0, 'web_access_required'))
+        const { result } = renderHook(() => useAuth({ type: 'accountSession' }, 'https://room.example'))
+        await waitFor(() => expect(result.current.needsAccountLogin).toBe(true))
+        expect(result.current.error).toBe('account_access_required')
+    })
+
+    it.each([
+        [new h.MockApiError('access redirect', 0, 'web_access_required'), 'account_access_required'],
+        [new h.MockApiError('invalid', 401), 'account_invalid'],
+        [new h.MockApiError('rate limit', 429), 'account_rate_limited'],
+        [new TypeError('Failed to fetch'), 'account_connection_failed']
+    ])('keeps %s distinct from account credentials', async (failure, expected) => {
+        const { result } = renderHook(() => useAuth(null, 'https://room.example'))
+        h.setAuthFailure(failure)
+        await act(async () => {
+            await expect(result.current.loginWithAccount('owner', 'fixture')).rejects.toBe(failure)
+        })
+        expect(result.current.error).toBe(expected)
     })
 })

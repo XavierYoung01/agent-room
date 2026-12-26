@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 
-type Identity = { token: string; nativeSessionKey: string; provider: 'claude' | 'codex' | 'pi' }
+type Identity = { token: string; nativeSessionKey: string; provider: 'claude' | 'codex' | 'pi' | 'agy' }
 type Evidence = { nativeSessionKey: string; proof?: string; responseHash?: string; deliveryIds?: string[] }
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 const record = (value: unknown): Record<string, any> | null => value && typeof value === 'object' ? value as Record<string, any> : null
@@ -96,5 +96,24 @@ export class RoomMessageReadTracker {
             this.report({ deliveryIds: [item.clientId] })
         if (method === 'item/completed' && item.type === 'mcpToolCall' && ['room_read', 'room_message'].includes(item.tool)
             && !item.error && item.status === 'completed' && !item.result?.isError) this.result(item.result)
+    }
+    observeAgy(
+        sessionId: string,
+        event:
+            | { type: 'prompt'; text: string }
+            | { type: 'toolResult'; toolName?: string; title?: string; content: unknown; isError?: boolean },
+    ): void {
+        const identity = this.identity()
+        if (!identity || identity.provider !== 'agy' || sessionId !== identity.nativeSessionKey) return
+        if (event.type === 'prompt') {
+            const text = event.text.trim()
+            const index = this.prompts.findIndex(p => p.text === text && p.token === identity.token && p.expires >= Date.now())
+            if (index >= 0) { const [p] = this.prompts.splice(index, 1); this.report({ deliveryIds: p.ids }) }
+            return
+        }
+        const candidates = [event.toolName ?? '', event.title ?? '']
+        if (!event.isError && candidates.some(name => /(?:^|[_:/\s])room_(read|message)(?:$|[^a-z0-9_])/i.test(name))) {
+            this.result(event.content)
+        }
     }
 }

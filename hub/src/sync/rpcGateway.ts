@@ -3,6 +3,7 @@ import { RoomClaudeModelsResultSchema } from '@hapi/protocol/roomAgentPolicy'
 import { RoomNativeStopRequestSchema, RoomNativeStopResultSchema, type RoomNativeStopRequest } from '@hapi/protocol/roomAgentPolicy'
 import { RoomNativeSessionRenameRequestSchema, type RoomNativeSessionRenameRequest } from '@hapi/protocol/roomAgentPolicy'
 import { z } from 'zod'
+import { RoomNativeDiagnosticsRequestSchema, RoomNativeDiagnosticsResultSchema, type RoomNativeDiagnosticsRequest } from '@hapi/protocol/roomLaunchReason'
 import { RoomNativeLedgerPurgeSchema, RoomNativeLedgerPurgeResultSchema,
     type RoomNativeLedgerPurge } from '@hapi/protocol/roomAgentPolicy'
 import { RoomNativeSavedQuerySchema, RoomNativeSavedResultSchema, type RoomNativeSavedQuery } from '@hapi/protocol/roomAgentPolicy'
@@ -188,6 +189,13 @@ export class RpcGateway {
         const result = await this.machineRpc(command.machineId, RPC_METHODS.LaunchNativeRoomTask,
             command, NATIVE_ROOM_LAUNCH_RPC_TIMEOUT_MS)
         return RoomNativeTaskLaunchResultSchema.parse(result)
+    }
+
+    /** Read-only: why launches failed and whether saved sessions can still be resumed. A Runner older than
+     *  T-208 does not register this method; the call then rejects and callers carry on without the answer. */
+    async nativeRoomDiagnostics(raw: RoomNativeDiagnosticsRequest) {
+        const request = RoomNativeDiagnosticsRequestSchema.parse(raw)
+        return RoomNativeDiagnosticsResultSchema.parse(await this.machineRpc(request.machineId, RPC_METHODS.NativeRoomDiagnostics, request, 8_000))
     }
 
     /** Exact, read-only recovery probe. It never issues another spawn. */
@@ -509,7 +517,9 @@ export class RpcGateway {
     }
 
     async listClaudeModelsForSession(sessionId: string) {
-        return RoomClaudeModelsResultSchema.parse(await this.sessionRpc(sessionId, RPC_METHODS.ListClaudeModels, {}, 10_000))
+        const result = RoomClaudeModelsResultSchema.parse(await this.sessionRpc(sessionId, RPC_METHODS.ListClaudeModels, {}, 10_000))
+        // Older wrappers expose SDK initialization metadata, never a fresh native request.
+        return { ...result, freshness: result.freshness ?? 'startup' as const }
     }
 
     async listCodexModelsForMachine(machineId: string): Promise<RpcListCodexModelsResponse> {

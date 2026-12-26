@@ -8,6 +8,28 @@ describe('StatusBar context details popover', () => {
         localStorage.clear()
     })
 
+    it('labels the post-compaction snapshot on desktop and mobile without guessing a model window', () => {
+        render(<I18nProvider><StatusBar active thinking={false} agentState={null} agentFlavor="claude"
+            model="claude-opus-4-8" contextSize={21307} contextWindow={null}
+            contextWindowReportedOnly contextStatus="after-compaction" /></I18nProvider>)
+        expect(screen.getByText('21k used · after compaction')).toBeInTheDocument()
+        expect(screen.getByText('ctx 21k · after compaction')).toBeInTheDocument()
+        const details = screen.getByRole('button', { name: 'Context details' })
+        expect(details.textContent).not.toContain('%')
+        expect(details.textContent).not.toContain('1.0M')
+        fireEvent.click(details)
+        expect(screen.getByText('Used: 21k')).toBeInTheDocument()
+        expect(screen.queryByText(/Remaining:/)).toBeNull()
+    })
+
+    it('shows pending context instead of a zero or a capacity estimate when no measurement is available', () => {
+        render(<I18nProvider><StatusBar active thinking={false} agentState={null} agentFlavor="claude"
+            model="claude-opus-4-8" contextWindowReportedOnly contextStatus="pending" /></I18nProvider>)
+        expect(screen.getByText('Context pending')).toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: 'Context details' })).toBeNull()
+        expect(screen.queryByText(/0%|1.0M/)).toBeNull()
+    })
+
     it('respects reasoning and Fast visibility without hiding connection or context', () => {
         localStorage.setItem('hapi-session-header-metadata',JSON.stringify({reasoning:false,fastMode:false}))
         render(<I18nProvider><StatusBar active thinking={false} agentState={null} agentFlavor="codex" modelReasoningEffort="high" serviceTier="fast" contextSize={1000} contextWindow={10000}/></I18nProvider>)

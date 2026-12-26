@@ -20,6 +20,7 @@ export function isUserMessage(msg: DecryptedMessage): boolean {
  *  not queued either — they're surfaced as send errors, not pending work. */
 export function isQueuedForInvocation(msg: DecryptedMessage): boolean {
     return isUserMessage(msg) && msg.invokedAt === null && msg.status !== 'failed'
+        && msg.deliveryState !== 'indeterminate'
 }
 
 /** Passive context is visible before consumption; it must never look read. */
@@ -48,8 +49,8 @@ function isOptimisticMessage(msg: DecryptedMessage): boolean {
 }
 
 function compareMessages(a: DecryptedMessage, b: DecryptedMessage): number {
-    const aTime = a.invokedAt ?? a.createdAt
-    const bTime = b.invokedAt ?? b.createdAt
+    const aTime = a.createdAt
+    const bTime = b.createdAt
 
     if (aTime !== bTime) {
         return aTime - bTime
@@ -200,29 +201,10 @@ export function mergeMessages(existing: DecryptedMessage[], incoming: DecryptedM
         }
     }
 
-    // Fallback: if an optimistic message was marked as sent but we didn't get a localId echo,
-    // drop it when a server user message appears close in time.
-    const optimisticMessages = merged.filter((m) => isOptimisticMessage(m))
-    const nonOptimisticMessages = merged.filter((m) => !isOptimisticMessage(m))
-    const result: DecryptedMessage[] = [...nonOptimisticMessages]
-
-    for (const optimistic of optimisticMessages) {
-        if (optimistic.status === 'sent') {
-            // Compare by the position key (invokedAt ?? createdAt). A late ack can
-            // attach `invokedAt` long after `createdAt`, so the optimistic copy and
-            // the server echo end up at the same byPosition slot — using
-            // `createdAt` alone misses that match and renders both as duplicates.
-            const optimisticTime = optimistic.invokedAt ?? optimistic.createdAt
-            const hasServerUserMessage = nonOptimisticMessages.some((m) =>
-                isUserMessage(m) &&
-                Math.abs((m.invokedAt ?? m.createdAt) - optimisticTime) < 10_000
-            )
-            if (hasServerUserMessage) {
-                continue
-            }
-        }
-        result.push(optimistic)
-    }
+    // Only a matching localId proves an optimistic bubble is the server echo.
+    // Nearby timestamps cannot establish identity: separate owner inputs can be
+    // sent seconds apart, and discarding one here loses its only visible record.
+    const result = merged
 
     const normalized = clearStaleQueuedStatus(result)
     normalized.sort(compareMessages)

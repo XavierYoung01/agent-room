@@ -24,6 +24,7 @@ export function createAttachmentAdapter(
     // the pick is cancelled — so the caller can navigate off a deleted source.
     // Cancellation is re-checked at transfer save time via isCancelled().
     onSessionResolved?: (sessionId: string, pending: AttachmentDraftHandoff) => Promise<void>,
+    maxUploadBytes = MAX_UPLOAD_BYTES,
 ): AttachmentAdapter {
     const cancelledAttachmentIds = new Set<string>()
 
@@ -92,7 +93,7 @@ export function createAttachmentAdapter(
                     return
                 }
 
-                if (file.size > MAX_UPLOAD_BYTES) {
+                if (file.size > maxUploadBytes) {
                     yield {
                         id,
                         type: 'file',
@@ -210,6 +211,8 @@ export function createAttachmentAdapter(
                 name: attachment.name,
                 contentType: attachment.contentType,
                 status: { type: 'complete' },
+                file: pending.file,
+                ...{ path, uploadSessionId: pending.uploadSessionId, previewUrl: pending.previewUrl },
                 // Store metadata as JSON in the text content for extraction by assistant-runtime
                 content: metadata ? [{ type: 'text', text: JSON.stringify({ __attachmentMetadata: metadata }) }] : []
             }
@@ -224,7 +227,7 @@ async function fileToBase64(file: File): Promise<string> {
 function base64FromDataUrl(dataUrl: string): string {
     const separatorIndex = dataUrl.indexOf(',')
     const base64 = separatorIndex >= 0 ? dataUrl.slice(separatorIndex + 1) : ''
-    if (!base64) {
+    if (separatorIndex < 0) {
         throw new Error('Failed to read file')
     }
     return base64

@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto'
 import { hostname } from 'node:os'
 import { NativeRoomCredentialMissingError } from '../../sync/rpcGateway'
-import { mkdtempSync, mkdirSync, symlinkSync, rmSync, realpathSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, symlinkSync, rmSync, realpathSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it, expect } from 'bun:test'
@@ -12,7 +13,7 @@ import type { SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
 import { createNativeRoomsRoutes } from './nativeRooms'
 
-function fixture(directory='/tmp') {
+function fixture(directory='/tmp', dataDir?: string) {
     const db = new Database(':memory:')
     db.exec(`PRAGMA foreign_keys=ON;
         CREATE TABLE sessions(id TEXT PRIMARY KEY,namespace TEXT,machine_id TEXT,metadata TEXT);
@@ -31,6 +32,8 @@ function fixture(directory='/tmp') {
     const renameRequests:Array<{sessionId:string;nativeSessionId:string;title:string}>=[]
     const configRequests:Array<{sessionId:string;config:unknown}>=[]
     const pageRequests:Array<{sessionId:string;options:unknown}>=[]
+    const queuedRequests:Array<{sessionId:string;localIds:string[]}>=[]
+    let queuedState:{queuedLocalIds:string[];indeterminateLocalIds:string[];invokedLocalMessages:Array<{localId:string;invokedAt:number}>}={queuedLocalIds:[],indeterminateLocalIds:[],invokedLocalMessages:[]}
     const fileRequests:Array<{sessionId:string;path:string}>=[]
     const savedRequests:Array<{workspace:string}>=[]
     let nativeSession: { active: boolean; thinking: boolean; thinkingAt: number; activeTurnStartedAt?:number|null; agentState?:{requests:Record<string,unknown>}; id: string; metadata?:{nativeSessionRenameVersion?:1;path:string;flavor?:string;capabilities?:{concurrentClients:boolean}} } | null = null
@@ -55,6 +58,7 @@ function fixture(directory='/tmp') {
         renameNativeRoomSession:async(request:{hapiSessionId:string;nativeSessionKey:string;title:string})=>{renameRequests.push({sessionId:request.hapiSessionId,nativeSessionId:request.nativeSessionKey,title:request.title});return {success:true,title:request.title}},
         renameSession:async()=>{},
         applySessionConfig: async(sessionId:string,config:unknown) => {configRequests.push({sessionId,config})},
+        getQueuedState: (sessionId:string,localIds:string[]) => {queuedRequests.push({sessionId,localIds});return queuedState},
         getMessagesPage: (sessionId:string,options:unknown) => {
             pageRequests.push({sessionId,options})
             return {messages:[],hasMore:false,epoch:0}
@@ -76,10 +80,18 @@ function fixture(directory='/tmp') {
     const app = new Hono<WebAppEnv>()
     app.use('*',async(c,next) => { c.set('namespace',c.req.header('ns') || 'test'); c.set('userId',Number(c.req.header('uid') || 1)); await next() })
     const pendingRows: ReturnType<Store['messages']['getUninvokedLocalMessages']> = []
-    app.route('/',createNativeRoomsRoutes({rooms,messages:{getUninvokedLocalMessages:()=>pendingRows}} as unknown as Store,()=>engine))
+    const token='isolated-room-preview-fixture'
+    if(dataDir){
+        writeFileSync(join(dataDir,'settings.json'),JSON.stringify({machineId:'machine'}))
+        writeFileSync(join(dataDir,'runner.state.json'),JSON.stringify({startedWithMachineId:'machine',
+            startedWithCliApiTokenHash:createHash('sha256').update(token).digest('hex'),startedWithApiUrl:'http://127.0.0.1:3017/'}))
+    }
+    app.route('/',createNativeRoomsRoutes({rooms,messages:{getUninvokedLocalMessages:()=>pendingRows}} as unknown as Store,()=>engine,
+        undefined,dataDir ? () => dataDir : undefined, () => ({dataDir:dataDir??'/invalid-room-fixture-registry',listenPort:3017,cliApiToken:token})))
     const input = { commandId:crypto.randomUUID(),role:'worker',displayName:'Worker',provider:'codex',workspace:'/private/tmp',machineId:'machine' }
     return {db,rooms,room,app,input,engine,pendingRows,onSkills:(fn:()=>void)=>{afterSkillCatalog=fn},skillRequests,setSkillSource:(source:string|undefined)=>{skillSource=source},setSkillFailure:(failed:boolean)=>{skillFailure=failed},setSkillNames:(names:typeof skillNames)=>{skillNames=names},pageRequests,fileRequests,configRequests,savedRequests,launches:()=>launches,stops:()=>stops,
-        renameRequests,directInputs,answers,
+        renameRequests,directInputs,answers,queuedRequests,
+        setQueuedState:(value:typeof queuedState)=>{queuedState=value},
         setNativeSession: (value: typeof nativeSession) => { nativeSession = value },
         setDefaultReported:(value:boolean)=>{defaultReported=value},
         setMachineRename:(value:boolean)=>{machineRename=value},
@@ -89,6 +101,75 @@ function fixture(directory='/tmp') {
 }
 
 describe('native Room owner API',()=> {
+    it('opens explicitly linked source files after a native workspace miss', async () => {
+        const dir = realpathSync(mkdtempSync(join(tmpdir(), 'native-file-alias-')))
+        const workspace = join(dir, 'research')
+        const source = join(dir, 'cong.py')
+        const alias = 'flexa_dsl/cong.py'
+        mkdirSync(workspace)
+        writeFileSync(source, 'class Cong: pass\n')
+        const f = fixture(workspace, dir)
+        try {
+            const reservation = f.rooms.native.reservePermanentAgent('test', f.room.id, 1, {
+                ...f.input, role: 'worker', provider: 'codex', workspace, contextPolicy: { mode: 'off' }
+            }).reservation
+            f.rooms.native.markLaunchStarted(f.room.id, reservation.commandId)
+            const receipt = {
+                roomId: f.room.id, commandId: reservation.commandId, memberId: reservation.memberId,
+                launchNonce: reservation.launchNonce, provider: 'codex' as const, nativeSessionKey: crypto.randomUUID(),
+                providerStoreFingerprint: 'a'.repeat(64), hapiSessionId: 'preview-hapi', machineId: 'machine',
+                runnerGeneration: 'runner-1'
+            }
+            f.db.prepare('INSERT INTO sessions(id,namespace,machine_id,metadata) VALUES (?,?,?,?)')
+                .run(receipt.hapiSessionId, 'test', 'machine', JSON.stringify({
+                    startedBy: 'runner', machineId: 'machine', codexSessionId: receipt.nativeSessionKey,
+                    codexStoreFingerprint: receipt.providerStoreFingerprint, capabilities: { concurrentClients: true }
+                }))
+            f.rooms.native.bindTaskSession('test', receipt)
+            const issue = f.rooms.prepareNativeTaskEnrollment('test', f.room.id, reservation.commandId)
+            const member = f.rooms.activateNativeTaskEnrollment('test', f.room.id, reservation.commandId,
+                issue.credentialId, issue.token, issue.hapiSessionId, 'runner-1')
+            const session = { id: receipt.hapiSessionId, active: true, thinking: false, thinkingAt: 0, metadata: { path: workspace, codexSessionId: receipt.nativeSessionKey, codexStoreFingerprint: receipt.providerStoreFingerprint } }
+            f.setNativeSession(session)
+            const configuration = join(dir, 'native-file-aliases.json')
+            const mapping = { roomId: f.room.id, memberId: member.id, workspace, path: alias, target: source }
+            writeFileSync(configuration, JSON.stringify([mapping]))
+            const read = (path: string, headers?: Record<string, string>) => f.app.request(
+                `/rooms/${f.room.id}/native/agents/${member.id}/file?${new URLSearchParams({ path })}`, { headers })
+            const exact=join(workspace,alias)
+            mkdirSync(join(exact,'..'),{recursive:true})
+            writeFileSync(exact,'hello')
+            expect(await (await read(alias)).json()).toMatchObject({ success: true, content: btoa('hello'), resolvedPath:exact })
+            rmSync(exact)
+            expect(await (await read(alias)).json()).toMatchObject({ success: true, content: btoa('class Cong: pass\n') })
+            expect(await (await read('other/cong.py')).json()).toMatchObject({ success: false })
+            expect((await read('x/../' + alias)).status).toBe(403)
+            expect((await read(alias, { uid: '2' })).status).toBe(403)
+            expect((await read(alias, { ns: 'other' })).status).toBe(404)
+
+            for (const change of [{ memberId: 'another-agent' }, { roomId: 'another-room' }, { workspace: dir }]) {
+                writeFileSync(configuration, JSON.stringify([{ ...mapping, ...change }]))
+                expect(await (await read(alias)).json()).toMatchObject({ success: false })
+            }
+            const redirect = join(dir, 'redirect.py')
+            symlinkSync(source, redirect)
+            writeFileSync(configuration, JSON.stringify([{ ...mapping, target: redirect }]))
+            expect(await (await read(alias)).json()).toMatchObject({ success: false })
+            writeFileSync(configuration, JSON.stringify([mapping, mapping]))
+            expect(await (await read(alias)).json()).toMatchObject({ success: false })
+            writeFileSync(configuration, JSON.stringify([mapping]))
+            truncateSync(source, 64 * 1024 * 1024 + 1)
+            expect(await (await read(alias)).json()).toMatchObject({ success: false, error: expect.stringContaining('64 MiB') })
+            writeFileSync(source, 'class Cong: pass\n')
+
+            symlinkSync(source, exact)
+            expect((await read(alias)).status).toBe(403)
+        } finally {
+            f.db.close()
+            rmSync(dir, { recursive: true, force: true })
+        }
+    })
+
     it('reads only the exact native member conversation through Room-scoped pagination',async()=>{
         const f=fixture()
         try {
@@ -102,13 +183,17 @@ describe('native Room owner API',()=> {
             f.setNativeSession({id:receipt.hapiSessionId,active:true,thinking:false,thinkingAt:0,metadata:{path:'/tmp',flavor:'codex',capabilities:{concurrentClients:true}}})
             const path=`/rooms/${f.room.id}/native/agents/${member.id}`
             expect((await f.app.request(path+'/session')).status).toBe(200)
-            const page=await f.app.request(path+'/messages?limit=25&beforeAt=100&beforeSeq=2')
+            for (const cursor of ['beforeAt=100&beforeSeq=2', 'afterAt=100&afterSeq=2']) {
+                const legacy=await f.app.request(path+'/messages?'+cursor)
+                expect(legacy.status).toBe(409)
+                expect(await legacy.json()).toMatchObject({code:'message_order_changed'})
+            }
+            const page=await f.app.request(path+'/messages?order=created-v1&limit=25&beforeAt=100&beforeSeq=2')
             expect(page.status).toBe(200)
             expect(f.pageRequests).toEqual([{sessionId:receipt.hapiSessionId,options:{limit:25,before:{at:100,seq:2},after:null,until:null,epoch:null}}])
             expect((await f.app.request(path+'/messages?limit=201')).status).toBe(400)
             const file=await f.app.request(path+'/file?path=docs%2Fguide.md')
-            expect(file.status).toBe(200)
-            expect(await file.json()).toMatchObject({success:true,content:btoa('hello')})
+            expect(file.status).toBe(409)
             expect((await f.app.request(path+'/codex-models')).status).toBe(200)
             const skills = await f.app.request(path+'/skills')
             expect(skills.status).toBe(200)
@@ -142,7 +227,7 @@ describe('native Room owner API',()=> {
             expect((await f.app.request(path+'/generated-images/image-1',{headers:{'if-none-match':'W/"image-1"'}})).status).toBe(304)
             expect((await f.app.request(path+'/generated-images/image-1',{headers:{uid:'2','if-none-match':'*'}})).status).toBe(403)
             expect((await f.app.request(path+'/generated-images/image-1',{headers:{ns:'other','if-none-match':'*'}})).status).toBe(404)
-            expect(f.fileRequests).toEqual([{sessionId:receipt.hapiSessionId,path:'docs/guide.md'}])
+            expect(f.fileRequests).toEqual([])
             expect((await f.app.request(path+'/file?path=')).status).toBe(400)
             expect((await f.app.request(path+'/file?path=secret',{headers:{uid:'2'}})).status).toBe(403)
             expect((await f.app.request(path+'/session',{headers:{uid:'2'}})).status).toBe(403)
@@ -169,10 +254,16 @@ describe('native Room owner API',()=> {
             f.engine.listNativeRoomSessions=list
             const previousSession={id:receipt.hapiSessionId,active:true,thinking:false,thinkingAt:0,metadata:{path:'/tmp',flavor:'claude' as const}}
             f.setNativeSession(previousSession)
-            f.engine.listClaudeModelsForSession=async()=>({success:true,source:'provider-api',models:[{value:'native-model',displayName:'Native model',supportedEffortLevels:['high']}]})
+            f.engine.listClaudeModelsForSession=async()=>({success:true,source:'provider-api',freshness:'startup' as const,models:[{value:'native-model',displayName:'Native model',supportedEffortLevels:['high']}]})
             expect(await (await f.app.request(path+'/claude-models')).json()).toMatchObject({success:true,source:'provider-api',models:[{value:'native-model'}]})
             expect((await f.app.request(path+'/claude-models',{headers:{uid:'2'}})).status).toBe(403)
             expect((await f.app.request(path+'/claude-models',{headers:{ns:'other'}})).status).toBe(404)
+            f.engine.listClaudeModelsForSession=async()=>({success:true,source:'provider-api',freshness:'live' as const,observedAt:1234,models:[{value:'native-live',displayName:'Native live'}]})
+            expect(await (await f.app.request(path+'/claude-models')).json()).toMatchObject({freshness:'live',observedAt:1234})
+            f.engine.listClaudeModelsForSession=async()=>{f.db.prepare('UPDATE room_members SET control_epoch=control_epoch+1 WHERE id=?').run(member.id);return {success:true,source:'provider-api',freshness:'live' as const,observedAt:1234,models:[{value:'stale',displayName:'Stale'}]}}
+            expect((await f.app.request(path+'/claude-models')).status).toBe(409)
+            f.db.prepare('UPDATE room_members SET control_epoch=? WHERE id=?').run(member.controlEpoch,member.id)
+
             f.engine.listClaudeModelsForSession=async()=>{throw Error('old wrapper')}
             expect(await (await f.app.request(path+'/claude-models')).json()).toMatchObject({success:false})
             f.setNativeSession({id:receipt.hapiSessionId,active:true,thinking:false,thinkingAt:0,metadata:{path:'/tmp',flavor:'codex',capabilities:{concurrentClients:true}}})
@@ -268,6 +359,42 @@ describe('native Room owner API',()=> {
             f.onInspect(()=>{f.rooms.setNativeOwnerControl('test',f.room.id,1,member.id,held.controlEpoch,false)})
             expect((await post()).status).toBe(409)
             expect(f.aborts()).toBe(2)
+        } finally { f.db.close() }
+    })
+    it('reopens a precisely bound idle Claude input stream only with matching queued input', async () => {
+        const f=fixture()
+        try {
+            const r=f.rooms.native.reservePermanentAgent('test',f.room.id,1,{...f.input,commandId:crypto.randomUUID(),
+                role:'worker',provider:'claude',workspace:'/tmp',contextPolicy:{mode:'off'}}).reservation
+            f.rooms.native.markLaunchStarted(f.room.id,r.commandId)
+            const nativeSessionKey=crypto.randomUUID(), hapiSessionId='claude-recover-hapi', providerStoreFingerprint='a'.repeat(64)
+            const machineId='machine', runnerGeneration='runner-1'
+            f.db.prepare('INSERT INTO sessions VALUES (?,?,?,?)').run(hapiSessionId,'test',machineId,JSON.stringify({
+                startedBy:'runner',machineId,claudeSessionId:nativeSessionKey,claudeStoreFingerprint:providerStoreFingerprint,
+                claudeNativeIdentitySource:'sdk-session-start',
+            }))
+            f.rooms.native.bindTaskSession('test',{roomId:f.room.id,commandId:r.commandId,memberId:r.memberId,
+                launchNonce:r.launchNonce,provider:'claude',nativeSessionKey,providerStoreFingerprint,hapiSessionId,machineId,runnerGeneration})
+            const issue=f.rooms.prepareNativeTaskEnrollment('test',f.room.id,r.commandId)
+            const member=f.rooms.activateNativeTaskEnrollment('test',f.room.id,r.commandId,issue.credentialId,issue.token,hapiSessionId,runnerGeneration)
+            const localId=crypto.randomUUID(), session={id:hapiSessionId,active:true,thinking:false,thinkingAt:100,
+                activeTurnStartedAt:null,metadata:{path:'/tmp',nativeRoomStreamingInputVersion:1 as const}}
+            f.pendingRows.push({ id:crypto.randomUUID(),sessionId:hapiSessionId,seq:1,createdAt:1,localId,
+                invokedAt:null,scheduledAt:null,content:{meta:{nativeRoomCredentialId:issue.credentialId}} })
+            f.setNativeSession(session)
+            const submit=(ids:string[]= [localId])=>f.app.request(`/rooms/${f.room.id}/native/agents/${member.id}/turn/abort`,{
+                method:'POST',headers:{'content-type':'application/json'},
+                body:JSON.stringify({expectedControlEpoch:member.controlEpoch,expectedThinkingAt:100,recoverQueuedLocalIds:ids})
+            })
+            expect((await submit([crypto.randomUUID()])).status).toBe(409)
+            f.onInspect(()=>f.setNativeSession({...session,thinking:true}))
+            expect((await submit()).status).toBe(409)
+            expect(f.aborts()).toBe(0)
+            f.onInspect(()=>{})
+            f.setNativeSession(session)
+            expect((await submit()).status).toBe(200)
+            expect(f.aborts()).toBe(1)
+            expect(f.directInputs).toEqual([])
         } finally { f.db.close() }
     })
     it('archives an exact Agent once, exposes archived state, and restores without provider launch',async()=>{
@@ -553,6 +680,37 @@ describe('Owner chat with optional Room delivery',()=>{
         const post=(path:string,body:Record<string,unknown>,uid='1',ns='test')=>f.app.request(`/rooms/${f.room.id}/native/agents/${member.id}/`+path,{method:'POST',headers:{'content-type':'application/json',uid,ns},body:JSON.stringify({expectedControlEpoch:member.controlEpoch,...body})})
         return {...f,member,post}
     }
+    it('sends attachment-only input privately and retains the exact bytes after draft removal', async () => {
+        const f=bound()
+        const root=realpathSync(mkdtempSync(join(tmpdir(),'native-chat-attachments-')))
+        const old=process.env.AGENT_ROOM_MEDIA_ROOT
+        process.env.AGENT_ROOM_MEDIA_ROOT=root
+        try {
+            const content=btoa('PGN fixture')
+            const upload={filename:'My game.pgn',mimeType:'text/plain',content}
+            expect((await f.post('attachments',upload,'2')).status).toBe(403)
+            const uploaded=await f.post('attachments',upload)
+            expect(uploaded.status).toBe(200)
+            const {path:id}=await uploaded.json() as {path:string}
+            const read=()=>f.app.request(`/rooms/${f.room.id}/native/agents/${f.member.id}/file?path=attachment:${id}`)
+            expect((await read()).status).toBe(404)
+            await f.post('control',{held:true})
+            const input={commandId:crypto.randomUUID(),text:'',attachmentIds:[id]}
+            expect((await f.post('input',input)).status).toBe(200)
+            expect((await f.post('input',input)).status).toBe(200)
+            expect(f.directInputs).toHaveLength(1)
+            const payload=f.directInputs[0]!.payload as {attachments:Array<{path:string;nativeRoomAttachment:boolean}>}
+            expect(payload.attachments[0]!.nativeRoomAttachment).toBe(true)
+            expect(await Bun.file(payload.attachments[0]!.path).text()).toBe('PGN fixture')
+            expect((await f.post('attachments/'+id+'/remove',{})).status).toBe(200)
+            expect(await (await read()).json()).toEqual({success:true,content,fileName:'My game.pgn'})
+        } finally {
+            if (old === undefined) delete process.env.AGENT_ROOM_MEDIA_ROOT
+            else process.env.AGENT_ROOM_MEDIA_ROOT=old
+            f.db.close()
+            rmSync(root,{recursive:true,force:true})
+        }
+    })
     it.each(['active','idle','idle-marked-queued','lost-hub-ack','question','slash','compact-pending','epoch-after-write','held-after-write','closed-after-write','lost-steer','wrong-ack'] as const)('steers only a newly accepted eligible private Codex input: %s',async mode=>{
         const f=bound(),steered:string[]=[]
         try{
@@ -592,6 +750,17 @@ describe('Owner chat with optional Room delivery',()=>{
             expect((await f.post('input',input)).status).toBe(200);expect(steered).toEqual([input.commandId])
         }finally{f.db.close()}
     })
+    it('leaves a reconnected Agent running when batch recovery requests a Stop', async () => {
+        const f=bound()
+        try {
+            const response=await f.post('stop',{commandId:crypto.randomUUID(),action:'stop',requireDisconnected:true})
+            expect(response.status).toBe(409)
+            expect(await response.json()).toMatchObject({error:expect.stringContaining('reconnected')})
+            expect(f.stops()).toBe(0)
+            expect(f.rooms.native.listMemberOperations('test',f.room.id)).toHaveLength(0)
+        } finally {f.db.close()}
+    })
+
     it('supports private queue input, Stop and answers with Room both off and on, without losing pending Room messages',async()=>{
         const f=bound()
         try{
@@ -687,7 +856,7 @@ it('projects read receipts for out-of-page queued input on incremental polls wit
         const id=event.deliveries[0].id
         f.pendingRows.push({id:'queued',sessionId:receipt.hapiSessionId,seq:1,localId:id,createdAt:10,invokedAt:null,scheduledAt:null,content:{role:'user',content:{type:'text',text:'body'},meta:{nativeRoomRead:{source:'mcp-result',readAt:999}}}})
         f.pendingRows.push({id:'old-compact',sessionId:receipt.hapiSessionId,seq:0,localId:'compact-1',createdAt:1,invokedAt:null,scheduledAt:null,content:{role:'user',content:{type:'text',text:'/compact'}}})
-        const path=`/rooms/${f.room.id}/native/agents/${member.id}/messages?afterAt=10&afterSeq=1&epoch=0`
+        const path=`/rooms/${f.room.id}/native/agents/${member.id}/messages?order=created-v1&afterAt=10&afterSeq=1&epoch=0`
         const get=()=>f.app.request(path)
         let response=await get();expect(response.status).toBe(200)
         const initial=await response.json() as {messages:Array<{content:{meta:{nativeRoomRead?:unknown}}}>}
@@ -700,5 +869,40 @@ it('projects read receipts for out-of-page queued input on incremental polls wit
         expect((await f.app.request(path,{headers:{uid:'2'}})).status).toBe(403)
         expect((await f.app.request(path,{headers:{ns:'other'}})).status).toBe(404)
         expect(f.directInputs).toHaveLength(0)
+    } finally {f.db.close()}
+})
+
+it('reports the recorded receipt of queued rows only to the owner of the exact native conversation',async()=>{
+    const f=fixture()
+    try {
+        const r=f.rooms.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'worker',displayName:'Reader',provider:'codex',workspace:'/tmp',machineId:'machine',contextPolicy:{mode:'off'}}).reservation
+        f.rooms.native.markLaunchStarted(f.room.id,r.commandId)
+        const receipt={roomId:f.room.id,commandId:r.commandId,memberId:r.memberId,launchNonce:r.launchNonce,provider:'codex' as const,nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:'a'.repeat(64),hapiSessionId:'queued-hapi',machineId:'machine',runnerGeneration:'runner-1'}
+        f.db.prepare('INSERT INTO sessions(id,namespace,machine_id,metadata) VALUES (?,?,?,?)').run(receipt.hapiSessionId,'test','machine',JSON.stringify({startedBy:'runner',machineId:'machine',codexSessionId:receipt.nativeSessionKey,codexStoreFingerprint:receipt.providerStoreFingerprint,capabilities:{concurrentClients:true}}))
+        f.rooms.native.bindTaskSession('test',receipt)
+        const issue=f.rooms.prepareNativeTaskEnrollment('test',f.room.id,r.commandId)
+        const member=f.rooms.activateNativeTaskEnrollment('test',f.room.id,r.commandId,issue.credentialId,issue.token,issue.hapiSessionId,'runner-1')
+        f.setNativeSession({id:receipt.hapiSessionId,active:true,thinking:false,thinkingAt:0,metadata:{path:'/tmp',flavor:'codex',capabilities:{concurrentClients:true}}})
+        const path=`/rooms/${f.room.id}/native/agents/${member.id}/messages/queued-state`
+        const post=(body:unknown,headers:Record<string,string>={})=>f.app.request(path,{method:'POST',headers:{'content-type':'application/json','origin':'http://localhost',host:'localhost',...headers},body:JSON.stringify(body)})
+        f.setQueuedState({queuedLocalIds:['still-queued'],indeterminateLocalIds:['unsure'],invokedLocalMessages:[{localId:'acked',invokedAt:1234}]})
+        const response=await post({localIds:['acked','still-queued','unsure','acked']})
+        expect(response.status).toBe(200)
+        expect(await response.json()).toEqual({queuedLocalIds:['still-queued'],indeterminateLocalIds:['unsure'],invokedLocalMessages:[{localId:'acked',invokedAt:1234}]})
+        // Exactly this conversation's session, with the ids de-duplicated; read-only (no input reached the Agent).
+        expect(f.queuedRequests).toEqual([{sessionId:receipt.hapiSessionId,localIds:['acked','still-queued','unsure']}])
+        expect(f.directInputs).toHaveLength(0)
+        // Nothing to ask about: answered without consulting the engine.
+        expect(await (await post({localIds:[]})).json()).toEqual({queuedLocalIds:[],indeterminateLocalIds:[],invokedLocalMessages:[]})
+        expect(f.queuedRequests).toHaveLength(1)
+        // Malformed or oversized requests are rejected before reaching the engine.
+        expect((await post({})).status).toBe(400)
+        expect((await post({localIds:['']})).status).toBe(400)
+        expect((await post({localIds:Array.from({length:1001},(_,i)=>`id-${i}`)})).status).toBe(400)
+        expect(f.queuedRequests).toHaveLength(1)
+        // Owner and namespace are enforced like the messages poll.
+        expect((await post({localIds:['acked']},{uid:'2'})).status).toBe(403)
+        expect((await post({localIds:['acked']},{ns:'other'})).status).toBe(404)
+        expect(f.queuedRequests).toHaveLength(1)
     } finally {f.db.close()}
 })

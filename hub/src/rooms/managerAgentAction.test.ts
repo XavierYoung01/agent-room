@@ -232,11 +232,11 @@ it('keeps the original Manager creator authority after an owner resumes the same
         expect(f.rooms.native.managedAgent('test',f.room.id,f.manager.member.id,'alex')).toMatchObject({commandId:resumed.command_id,ownerUserId:1})
     } finally {f.db.close()}
 })
-it('restore reports that a stopped conversation needs explicit owner resume, without pretending it is running',async()=>{
+it('restore reports that a stopped conversation needs an explicit resume, without pretending it is running',async()=>{
     const f=fixture();try {
         expect((await f.action('archive')).status).toBe(200)
         const restored=await f.action('restore');expect(restored.status).toBe(200)
-        expect(await restored.json()).toMatchObject({restored:true,nextAction:'owner_resume_required'})
+        expect(await restored.json()).toMatchObject({restored:true,nextAction:'resume_agent'})
         expect(f.member()).toMatchObject({state:'offline',sessionId:f.child.member.sessionId})
         expect(f.calls).toHaveLength(1)
     } finally {f.db.close()}

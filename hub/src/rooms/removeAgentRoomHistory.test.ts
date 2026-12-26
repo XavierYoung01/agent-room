@@ -42,18 +42,58 @@ describe('Agent Room managed historical erasure', () => {
     })
 
     it.each(['project-archives', 'review-candidates', 'quarantine', 'builds/v79/evidence', 'releases/old/ops'])
-        ('rejects nested symlinks in %s before any history is removed', async path => {
+        ('unlinks a historical symlink in %s without following its target', async path => {
             const f = fixture()
             const first = f.file('project-archives/first.tar.gz')
             const outside = f.file('outside/private.txt', 'outside remains')
             mkdirSync(join(f.root, path), { recursive: true })
             symlinkSync(outside, join(f.root, path, 'unsafe'))
             try {
-                await expect(removeAgentRoomHistory(f.state)).rejects.toThrow('unsafe path')
-                expect(existsSync(first)).toBe(true)
+                expect(await removeAgentRoomHistory(f.state)).toBeGreaterThan(0)
+                expect(existsSync(join(f.root, path, 'unsafe'))).toBe(false)
+                expect(existsSync(first)).toBe(false)
                 expect(readFileSync(outside, 'utf8')).toBe('outside remains')
             } finally { f.close() }
         })
+
+    it('unlinks a named pipe left inside build evidence', async () => {
+        const f = fixture()
+        const pipe = join(f.root, 'builds/v79/evidence/pipe.md')
+        const retained = f.file('builds/v79/deploy.py', 'keep runtime')
+        mkdirSync(dirname(pipe), { recursive: true })
+        execFileSync('mkfifo', [pipe])
+        try {
+            expect(await inspectAgentRoomHistory(f.state)).toEqual({ files: 1, directories: 1 })
+            expect(existsSync(pipe)).toBe(true)
+            expect(await removeAgentRoomHistory(f.state)).toBe(2)
+            expect(existsSync(pipe)).toBe(false)
+            expect(readFileSync(retained, 'utf8')).toBe('keep runtime')
+        } finally { f.close() }
+    })
+
+    it('clears loose build evidence while retaining standalone runtime files', async () => {
+        const f = fixture()
+        const report = f.file('builds/regression-test-output.txt')
+        const script = f.file('builds/deploy.py', 'keep runtime')
+        const nested = f.file('builds/v79/evidence/results.json')
+        try {
+            expect(await removeAgentRoomHistory(f.state)).toBe(3)
+            expect(existsSync(report)).toBe(false)
+            expect(existsSync(nested)).toBe(false)
+            expect(readFileSync(script, 'utf8')).toBe('keep runtime')
+        } finally { f.close() }
+    })
+
+    it('rejects a symlink retained as live runtime code', async () => {
+        const f = fixture()
+        const outside = f.file('outside/runtime.py', 'outside remains')
+        mkdirSync(join(f.root, 'releases/current/ops/rooms'), { recursive: true })
+        symlinkSync(outside, join(f.root, 'releases/current/ops/rooms/runtime.py'))
+        try {
+            await expect(removeAgentRoomHistory(f.state)).rejects.toThrow('unsafe path')
+            expect(readFileSync(outside, 'utf8')).toBe('outside remains')
+        } finally { f.close() }
+    })
 
     it('rejects root/state aliases and wrong state identity', async () => {
         const f = fixture()
@@ -116,7 +156,7 @@ describe('Agent Room managed historical erasure', () => {
             expect(await removeRoomOperationJournals({ sessions: ['target'], credentialHashes: [] }, f.state)).toBe(1)
             const outside = f.file('outside.json', 'do not erase')
             symlinkSync(outside, target)
-            await expect(removeRoomOperationJournals({ sessions: ['target'], credentialHashes: [] }, f.state)).rejects.toThrow('unsafe path')
+            await expect(removeRoomOperationJournals({ sessions: ['target'], credentialHashes: [] }, f.state)).rejects.toThrow('not a regular file')
             expect(readFileSync(outside, 'utf8')).toBe('do not erase')
             await expect(removeRoomOperationJournals({ sessions: ['../target'], credentialHashes: [] }, f.state)).rejects.toThrow('identity')
             await expect(removeRoomOperationJournals({ sessions: [], credentialHashes: ['bad-hash'] }, f.state)).rejects.toThrow('identity')

@@ -242,7 +242,9 @@ describe('permanent Room deletion', () => {
             unavailable = false
             const outside = join(root, 'outside.txt')
             writeFileSync(outside, 'keep outside')
-            const unsafe = join(migratedHistory, 'unsafe')
+            const runtime = join(root, 'releases/current/ops/rooms')
+            mkdirSync(runtime, { recursive: true })
+            const unsafe = join(runtime, 'runtime.py')
             symlinkSync(outside, unsafe)
             const failed = await advanceRoomPurge(rooms.purge, 'test', room.id, 1, null)
             expect(failed.state).toBe('backups_pending')
@@ -252,6 +254,9 @@ describe('permanent Room deletion', () => {
             rmSync(unsafe)
             // A reconstructed store resumes the persisted cleanup phase, not Stop.
             const resumed = new RoomStore(db)
+            const deferred = await advanceRoomPurge(resumed.purge, 'test', room.id, 1, null, true)
+            expect(deferred.state).toBe('backups_pending')
+            expect(readFileSync(join(migratedHistory, 'snapshot.tar.gz'), 'utf8')).toBe('migrated room content')
             const completed = await advanceRoomPurge(resumed.purge, 'test', room.id, 1, null)
             expect(completed.state).toBe('complete')
             expect(rooms.getSnapshot('test', neighbor.id).room.name).toBe('Neighbor')

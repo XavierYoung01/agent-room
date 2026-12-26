@@ -1,4 +1,5 @@
 import type { AttachmentMetadata } from '@/types/api'
+import { useRoomFilePreview } from '@/lib/roomFilePreview'
 import { FileIcon } from '@/components/FileIcon'
 import { isImageMimeType } from '@/lib/fileAttachments'
 import { ImagePreview } from '@/components/ImagePreview'
@@ -31,6 +32,13 @@ function ImageAttachment(props: { attachment: AttachmentMetadata }) {
 
 function FileAttachment(props: { attachment: AttachmentMetadata }) {
     const { attachment } = props
+    const open = useRoomFilePreview()
+    if (attachment.nativeRoomAttachment && open) {
+        return <button type="button" className="ui-button w-fit max-w-full" onClick={() => open('attachment:' + attachment.id)}>
+            <FileIcon fileName={attachment.filename} size={18} />
+            <span className="truncate">{attachment.filename}</span>
+        </button>
+    }
     return (
         <div className="flex items-center gap-2 rounded-lg bg-[var(--app-bg)] px-3 py-2">
             <FileIcon fileName={attachment.filename} size={24} />

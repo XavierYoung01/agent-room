@@ -1,7 +1,7 @@
 import { MessagePrimitive, useAuiState, type TextMessagePart } from '@assistant-ui/react'
 import { useHappyChatContext } from '@/components/AssistantChat/context'
 import type { HappyChatMessageMetadata } from '@/lib/assistant-runtime'
-import { MessageStatusIndicator } from '@/components/AssistantChat/messages/MessageStatusIndicator'
+import { MessageStatusIndicator, MessageDeliveryDetail } from '@/components/AssistantChat/messages/MessageStatusIndicator'
 import { MessageAttachments } from '@/components/AssistantChat/messages/MessageAttachments'
 import { UserBubbleContent, getUserBubbleClassName, shouldShowMessageStatus } from '@/components/AssistantChat/messages/user-bubble'
 import { CliOutputBlock } from '@/components/CliOutputBlock'
@@ -52,6 +52,7 @@ export function HappyUserMessage() {
     const canRetry = status === 'failed' && typeof localId === 'string' && Boolean(ctx.onRetryMessage)
     const onRetry = canRetry ? () => ctx.onRetryMessage!(localId) : undefined
     const showStatus = shouldShowMessageStatus(status) || Boolean(roomRead)
+    const explainDelivery = status === 'queued' || status === 'uncertain'
 
     const history = ctx.metadata?.capabilities?.conversationHistory
     const hasNativePoint = typeof localId === 'string'
@@ -109,12 +110,16 @@ export function HappyUserMessage() {
                         {hasText ? <UserBubbleContent text={text} /> : null}
                         {hasAttachments ? <MessageAttachments attachments={attachments} /> : null}
                     </div>
-                    {showStatus && (
+                    {showStatus && !explainDelivery && (
                         <div className="happy-message-actions-first-line flex shrink-0 items-center gap-1">
                             {showStatus ? <MessageStatusIndicator status={status} roomRead={roomRead} onRetry={onRetry} /> : null}
                         </div>
                     )}
                 </div>
+                {showStatus && explainDelivery ? <div className="mt-2 flex min-w-0 flex-col gap-1">
+                    <MessageStatusIndicator status={status} roomRead={roomRead} onRetry={onRetry} />
+                    <MessageDeliveryDetail status={status} roomRead={roomRead} />
+                </div> : null}
                 {noticeState ? <span className="mt-1 block text-xs text-[var(--app-hint)]">
                     {t(`roomNotice.${noticeState}`)}
                 </span> : null}

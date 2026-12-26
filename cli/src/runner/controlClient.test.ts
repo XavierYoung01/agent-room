@@ -21,7 +21,44 @@ vi.mock('@/utils/process', () => ({
 
 vi.mock('@/ui/logger', () => ({ logger: { debug: vi.fn() } }))
 
-import { stopRunner, stopRunnerSession } from './controlClient'
+import { stopRunner, stopRunnerSession, spawnRunnerSession } from './controlClient'
+
+describe('runner control client authentication', () => {
+    beforeEach(() => {
+        isProcessAliveMock.mockReturnValue(true)
+        vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ success: true, sessionId: 's' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+        })))
+    })
+
+    afterEach(() => {
+        vi.unstubAllGlobals()
+        vi.clearAllMocks()
+    })
+
+    it('sends the persisted Runner token as a bearer header', async () => {
+        readRunnerStateMock.mockResolvedValue({ pid: 42, httpPort: 3210, httpAuthToken: 'runner-token' })
+        await spawnRunnerSession('/repo')
+        const [url, init] = vi.mocked(globalThis.fetch).mock.calls[0] as [string, RequestInit]
+        expect(url).toBe('http://127.0.0.1:3210/spawn-session')
+        expect((init.headers as Record<string, string>).Authorization).toBe('Bearer runner-token')
+    })
+
+    it('sends no Authorization header to a Runner that predates control authentication', async () => {
+        readRunnerStateMock.mockResolvedValue({ pid: 42, httpPort: 3210 })
+        await spawnRunnerSession('/repo')
+        const [, init] = vi.mocked(globalThis.fetch).mock.calls[0] as [string, RequestInit]
+        expect(init.headers).not.toHaveProperty('Authorization')
+    })
+
+    it('reports a rejected (401) request as an error and never as success', async () => {
+        readRunnerStateMock.mockResolvedValue({ pid: 42, httpPort: 3210, httpAuthToken: 'stale' })
+        vi.stubGlobal('fetch', vi.fn(async () => new Response('{"error":"Unauthorized"}', { status: 401 })))
+        await expect(spawnRunnerSession('/repo')).resolves.toEqual({ error: 'Request failed: /spawn-session, HTTP 401' })
+        await expect(stopRunnerSession('s1')).resolves.toBe('still_alive')
+    })
+})
 
 describe('runner control client stop-session contract', () => {
     beforeEach(() => {

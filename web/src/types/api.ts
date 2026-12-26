@@ -114,7 +114,7 @@ export type HubHealthResponse = {
     }
 }
 
-export type MessageStatus = 'queued' | 'sending' | 'sent' | 'failed'
+export type MessageStatus = 'queued' | 'sending' | 'sent' | 'failed' | 'uncertain'
 
 export type DecryptedMessage = ProtocolDecryptedMessage & {
     status?: MessageStatus

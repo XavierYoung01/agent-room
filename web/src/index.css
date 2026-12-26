@@ -829,4 +829,3 @@ html[data-keyboard-viewport] .ui-inset-dialog {
     bottom: auto;
     height: calc(var(--app-viewport-height) - 1.5rem);
 }
-html[data-keyboard-viewport] .ui-login-page { min-height: 0; }

@@ -10,7 +10,7 @@ export const emptyConversationChoice=(source:'new'|'resume'='new'):ConversationC
 
 /** One provider-backed picker for Room Managers and other Room Agents. */
 export function RoomConversationPicker({api,roomId,machineId,provider,workspace,choice,onChange}:{
-    api:ApiClient;roomId?:string;machineId:string;provider:'claude'|'codex';workspace:string;
+    api:ApiClient;roomId?:string;machineId:string;provider:'claude'|'codex'|'agy';workspace:string;
     choice:ConversationChoice;onChange:(value:ConversationChoice)=>void
 }) {
     const rt=useRoomText(),[search,setSearch]=useState('')

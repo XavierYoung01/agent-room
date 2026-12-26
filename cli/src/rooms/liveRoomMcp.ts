@@ -6,6 +6,9 @@ import { configuration } from '@/configuration'
 import { RoomMcpOperations } from './mcpOperations'
 import { roomToolDefinitions, RoomToolCatalogSchema, type RoomToolCatalog } from '@hapi/protocol/roomToolCatalog'
 
+/** Tools that create paid Agents refuse unknown arguments (a mistyped model option) instead of silently dropping them. */
+const STRICT_ARGUMENT_TOOLS = new Set(['room_create_agent', 'room_models'])
+
 /** Transport-only bridge: tool definitions and execution belong to the Hub. */
 export async function registerLiveRoomMcpTools(server: McpServer, baseUrl: string,
     credentialProvider: () => string | null, options: {
@@ -69,16 +72,21 @@ export async function registerLiveRoomMcpTools(server: McpServer, baseUrl: strin
         if (new Set(tools.map(tool=>tool.name)).size !== tools.length ||
             tools.some(tool=>['room_operations','room_tools','room_invoke'].includes(tool.name))) throw new Error('Invalid Room tool catalog')
         const prepared = tools.map(tool=>{
-            const schema = z.fromJSONSchema(tool.inputSchema) as z.ZodObject
-            if (!(schema instanceof z.ZodObject)) throw new Error('Room tool arguments must be an object')
+            const base = z.fromJSONSchema(tool.inputSchema) as z.ZodObject
+            if (!(base instanceof z.ZodObject)) throw new Error('Room tool arguments must be an object')
+            const schema = STRICT_ARGUMENT_TOOLS.has(tool.name) && tool.inputSchema.additionalProperties === false ? base.strict() : base
             return {tool,schema}
         })
         for (const [name,tool] of registered) if (!prepared.some(entry=>entry.tool.name===name)) {tool.remove();registered.delete(name)}
         for (const {tool,schema} of prepared) {
             const callback = (args:Record<string,unknown>)=>call(tool,args)
             const existing = registered.get(tool.name)
-            if (existing) existing.update({title:tool.title,description:tool.description,annotations:tool.annotations,
-                paramsSchema:schema.shape as any,callback:callback as any,enabled:true})
+            if (existing) {
+                existing.update({title:tool.title,description:tool.description,annotations:tool.annotations,
+                    paramsSchema:schema.shape as any,callback:callback as any,enabled:true})
+                // update() rebuilds a plain (non-strict) object from the shape; keep the strict schema when one applies.
+                existing.inputSchema = schema as any
+            }
             else registered.set(tool.name,server.registerTool<any,any>(tool.name,{title:tool.title,
                 description:tool.description,annotations:tool.annotations,inputSchema:schema as any},callback))
         }

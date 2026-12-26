@@ -15,6 +15,7 @@ import React from 'react'
 import { defaultComponents, classifyScheme, denyOnlyTransform, UriConfirmProvider } from '@/components/assistant-ui/markdown-text'
 import { HappyChatProvider, type HappyChatContextValue } from '@/components/AssistantChat/context'
 import { I18nProvider } from '@/lib/i18n-context'
+import { RoomFilePreviewProvider } from '@/lib/roomFilePreview'
 import type { ApiClient } from '@/api/client'
 
 const navigate = vi.fn()
@@ -335,6 +336,19 @@ describe('markdown <A> component — fail-closed path-like hrefs (#1452)', () =>
         )
         expect(document.querySelector('a')).toBeNull()
         expect(document.querySelector('.aui-md-a-inert')?.textContent).toBe('etc')
+    })
+
+    it('hands an explicit outside-workspace path to the private Room file preview without changing it', () => {
+        const open = vi.fn()
+        render(<I18nProvider><UriConfirmProvider><HappyChatProvider value={chatContext()}>
+            <RoomFilePreviewProvider open={open}>
+                <AnchorComponent href="/Volumes/Data%20Disk/plan%231%25%3F%3A42">Plan</AnchorComponent>
+                <AnchorComponent href="/rooms/example">Room</AnchorComponent>
+            </RoomFilePreviewProvider>
+        </HappyChatProvider></UriConfirmProvider></I18nProvider>)
+        fireEvent.click(screen.getByRole('link', { name: 'Plan' }))
+        expect(open).toHaveBeenCalledExactlyOnceWith('/Volumes/Data Disk/plan#1%?:42')
+        expect(screen.getByRole('link', { name: 'Room' })).toHaveAttribute('href', '/rooms/example')
     })
 
     it('keeps outside-workspace Windows absolute href inert despite drive colon looking like a scheme', () => {

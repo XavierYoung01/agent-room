@@ -5,7 +5,28 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ApiSessionClient } from '@/api/apiSession'
-import { startHappyServer, toClaudeAllowedHapiMcpTools } from './startHappyServer'
+import { existsSync, statSync } from 'node:fs'
+import { request } from 'node:http'
+import { claudeHapiMcpServerConfig, startHappyServer, toClaudeAllowedHapiMcpTools } from './startHappyServer'
+
+function authorizedTransport(server: { url: string; token: string }): StreamableHTTPClientTransport {
+    return new StreamableHTTPClientTransport(new URL(server.url), {
+        requestInit: { headers: { Authorization: `Bearer ${server.token}` } }
+    })
+}
+
+function rawStatus(url: string, headers: Record<string, string>): Promise<number> {
+    return new Promise((resolve, reject) => {
+        const req = request(url, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers }
+        }, (res) => { res.resume(); resolve(res.statusCode ?? 0) })
+        req.on('error', reject)
+        req.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {
+            protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'probe', version: '1' }
+        } }))
+    })
+}
 
 type ToolResult = {
     content?: Array<{ type: string; text?: string }>
@@ -62,7 +83,7 @@ describe('startHappyServer skill_lookup', () => {
             { name: 'hapi-skill-lookup-test', version: '1.0.0' },
             { capabilities: {} }
         )
-        await client.connect(new StreamableHTTPClientTransport(new URL(server.url)))
+        await client.connect(authorizedTransport(server))
         return client
     }
 
@@ -176,7 +197,7 @@ describe('startHappyServer skill_lookup', () => {
         const mcp = new Client({ name: 'hapi-test', version: '1.0.0' })
         client = mcp
 
-        await mcp.connect(new StreamableHTTPClientTransport(new URL(server.url)))
+        await mcp.connect(authorizedTransport(server))
         const tools = await mcp.listTools()
 
         expect(server.toolNames).toEqual(['display_image', 'display_video', 'display_media'])
@@ -207,7 +228,7 @@ describe('startHappyServer change_title', () => {
             { name: 'hapi-change-title-test', version: '1.0.0' },
             { capabilities: {} }
         )
-        await client.connect(new StreamableHTTPClientTransport(new URL(server.url)))
+        await client.connect(authorizedTransport(server))
         return client
     }
 
@@ -320,5 +341,63 @@ describe('toClaudeAllowedHapiMcpTools', () => {
         ])
         expect(toClaudeAllowedHapiMcpTools(['display_video'])).not.toContain('mcp__hapi__display_video')
         expect(toClaudeAllowedHapiMcpTools(['display_media'])).not.toContain('mcp__hapi__display_media')
+    })
+})
+
+describe('startHappyServer loopback authentication', () => {
+    let stop: (() => void) | null = null
+
+    afterEach(() => {
+        stop?.()
+        stop = null
+    })
+
+    async function start() {
+        const server = await startHappyServer({
+            updateMetadata: vi.fn(),
+            sendAgentMessage: vi.fn(),
+            sendClaudeSessionMessage: vi.fn()
+        } as unknown as ApiSessionClient)
+        stop = server.stop
+        return server
+    }
+
+    it('rejects requests without the bearer token, with a wrong token, or with a foreign Host', async () => {
+        const server = await start()
+        const port = new URL(server.url).port
+        expect(await rawStatus(server.url, {})).toBe(401)
+        expect(await rawStatus(server.url, { authorization: 'Bearer wrong' })).toBe(401)
+        expect(await rawStatus(server.url, { authorization: `Bearer ${server.token}`, host: `evil.example:${port}` })).toBe(401)
+        expect(await rawStatus(server.url, { authorization: `Bearer ${server.token}`, host: `localhost:${port}` })).toBe(200)
+        expect(await rawStatus(server.url, { authorization: `Bearer ${server.token}` })).toBe(200)
+    })
+
+    it('publishes only the token-free URL and gives the bridge a private token file', async () => {
+        const updateMetadata = vi.fn()
+        const server = await startHappyServer({
+            updateMetadata,
+            sendAgentMessage: vi.fn(),
+            sendClaudeSessionMessage: vi.fn()
+        } as unknown as ApiSessionClient)
+        stop = server.stop
+        const metadata = updateMetadata.mock.calls[0]?.[0]({}) as { hapiMcpUrl: string }
+        expect(metadata.hapiMcpUrl).toBe(server.url)
+        expect(metadata.hapiMcpUrl).not.toContain(server.token)
+
+        const tokenFile = server.bridgeTokenFile()
+        expect(tokenFile).not.toContain(server.token)
+        expect(statSync(tokenFile).mode & 0o777).toBe(0o600)
+        expect(statSync(join(tokenFile, '..')).mode & 0o777).toBe(0o700)
+        server.stop()
+        stop = null
+        expect(existsSync(tokenFile)).toBe(false)
+    })
+
+    it('gives Claude an env-expanded header instead of the literal token', () => {
+        expect(claudeHapiMcpServerConfig('http://127.0.0.1:1/')).toEqual({
+            type: 'http',
+            url: 'http://127.0.0.1:1/',
+            headers: { Authorization: 'Bearer ${HAPI_MCP_AUTH_TOKEN}' }
+        })
     })
 })

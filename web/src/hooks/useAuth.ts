@@ -39,7 +39,21 @@ function isNotBoundError(error: unknown): boolean {
     return error instanceof ApiError && error.status === 401 && error.code === 'not_bound'
 }
 
+function accountLoginFailure(error: unknown): string {
+    if (!(error instanceof ApiError)) return 'account_connection_failed'
+    if (error.code === 'web_access_required') return 'account_access_required'
+    if (error.status === 429) return 'account_rate_limited'
+    return error.status === 401 ? 'account_invalid' : 'account_connection_failed'
+}
+
+function accountSessionFailure(error: unknown): string | null {
+    // A missing application session is the ordinary reason to show the form.
+    if (error instanceof ApiError && error.status === 401) return null
+    return accountLoginFailure(error)
+}
+
 const ACCESS_TOKEN_PREFIX = 'hapi_access_token::'
+const ACCOUNT_LOGOUT_KEY = 'agent_room_account_logout'
 
 function rememberAccessToken(baseUrl: string, accessToken: string): void {
     try {
@@ -68,6 +82,7 @@ export function useAuth(authSource: AuthSource | null, baseUrl: string): {
     const [needsBinding, setNeedsBinding] = useState<boolean>(false)
     const [needsAccountLogin, setNeedsAccountLogin] = useState<boolean>(false)
     const refreshPromiseRef = useRef<Promise<string | null> | null>(null)
+    const authGenerationRef = useRef(0)
     const tokenRef = useRef<string | null>(null)
     const lastRefreshAttemptRef = useRef<number>(0)
 
@@ -103,11 +118,13 @@ export function useAuth(authSource: AuthSource | null, baseUrl: string): {
         }
 
         const run = async () => {
+            const generation = authGenerationRef.current
             lastRefreshAttemptRef.current = now
 
             try {
                 const client = new ApiClient('', { baseUrl })
                 const auth = await client.authenticate(getAuthPayload(currentSource))
+                if (generation !== authGenerationRef.current) return null
                 tokenRef.current = auth.token
                 setToken(auth.token)
                 setUser(auth.user)
@@ -115,6 +132,7 @@ export function useAuth(authSource: AuthSource | null, baseUrl: string): {
                 setNeedsBinding(false)
                 return auth.token
             } catch (error) {
+                if (generation !== authGenerationRef.current) return null
                 if (currentSource.type === 'telegram' && isNotBoundError(error)) {
                     tokenRef.current = null
                     setToken(null)
@@ -127,7 +145,7 @@ export function useAuth(authSource: AuthSource | null, baseUrl: string): {
                     tokenRef.current = null
                     setToken(null)
                     setUser(null)
-                    setError(null)
+                    setError(accountSessionFailure(error))
                     setNeedsAccountLogin(true)
                     return null
                 }
@@ -202,27 +220,42 @@ export function useAuth(authSource: AuthSource | null, baseUrl: string): {
             setToken(null)
             setUser(null)
             setNeedsAccountLogin(true)
-            setError(authError instanceof ApiError && authError.status === 429
-                ? 'account_rate_limited'
-                : 'account_invalid')
+            setError(accountLoginFailure(authError))
             throw authError
         } finally {
             setIsLoading(false)
         }
     }, [baseUrl])
 
+    const clearAccountAuth = useCallback(() => {
+        authGenerationRef.current += 1
+        refreshPromiseRef.current = null
+        tokenRef.current = null
+        setToken(null)
+        setUser(null)
+        setError(null)
+        setNeedsAccountLogin(true)
+    }, [])
+
     const logoutAccount = useCallback(async () => {
+        const client = new ApiClient('', { baseUrl })
+        await client.logoutAccount()
+        clearAccountAuth()
         try {
-            const client = new ApiClient('', { baseUrl })
-            await client.logoutAccount()
-        } finally {
-            tokenRef.current = null
-            setToken(null)
-            setUser(null)
-            setError(null)
-            setNeedsAccountLogin(true)
+            localStorage.setItem(ACCOUNT_LOGOUT_KEY, `${Date.now()}:${performance.now()}`)
+        } catch {
+            // Other tabs will still lose access because the server session was revoked.
         }
-    }, [baseUrl])
+    }, [baseUrl, clearAccountAuth])
+
+    useEffect(() => {
+        if (authSource?.type !== 'accountSession') return
+        const onStorage = (event: StorageEvent) => {
+            if (event.key === ACCOUNT_LOGOUT_KEY) clearAccountAuth()
+        }
+        window.addEventListener('storage', onStorage)
+        return () => window.removeEventListener('storage', onStorage)
+    }, [authSource?.type, clearAccountAuth])
 
     // Keep the ApiClient referentially stable across token *refreshes*: the client always reads
     // the live token via getToken (tokenRef), so it never needs rebuilding when the token value
@@ -273,7 +306,7 @@ export function useAuth(authSource: AuthSource | null, baseUrl: string): {
                 if (authSource.type === 'accountSession') {
                     setToken(null)
                     setUser(null)
-                    setError(null)
+                    setError(accountSessionFailure(e))
                     setNeedsBinding(false)
                     setNeedsAccountLogin(true)
                     return

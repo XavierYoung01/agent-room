@@ -1,32 +1,72 @@
 /**
  * HTTP control server for runner management
  * Provides endpoints for listing sessions, stopping sessions, and runner shutdown
+ *
+ * Every request needs the per-Runner bearer token and a loopback Host. The
+ * only exception is a token-less `/session-started` report, which is passed to
+ * `authorizeLegacySessionReport` so wrappers started by an earlier Runner
+ * generation can still report as themselves after an upgrade.
  */
 
-import fastify, { FastifyInstance } from 'fastify';
+import fastify, { type FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { serializerCompiler, validatorCompiler, ZodTypeProvider } from 'fastify-type-provider-zod';
 import { logger } from '@/ui/logger';
 import { Metadata } from '@/api/types';
 import { TrackedSession } from './types';
 import { SpawnSessionOptions, SpawnSessionResult } from '@/modules/common/rpcTypes';
+import { createRunnerControlToken, hasRunnerControlToken, isRunnerControlHost } from './controlAuth';
+
+export type LegacySessionReport = {
+  sessionId: string;
+  metadata: Metadata;
+  /** Client end of the loopback connection, for kernel peer lookup. */
+  remotePort: number;
+  /** Runner end of the loopback connection. */
+  localPort: number;
+};
 
 export function startRunnerControlServer({
   getChildren,
   stopSession,
   spawnSession,
   requestShutdown,
-  onHappySessionWebhook
+  onHappySessionWebhook,
+  authorizeLegacySessionReport,
+  token = createRunnerControlToken()
 }: {
   getChildren: () => TrackedSession[];
   stopSession: (sessionId: string) => Promise<'stopped' | 'already_gone' | 'still_alive'>;
   spawnSession: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>;
   requestShutdown: () => void;
   onHappySessionWebhook: (sessionId: string, metadata: Metadata) => void;
-}): Promise<{ port: number; stop: () => Promise<void> }> {
+  /** Must fail closed; called only for a token-less `/session-started`. */
+  authorizeLegacySessionReport?: (report: LegacySessionReport) => Promise<boolean>;
+  token?: string;
+}): Promise<{ port: number; token: string; stop: () => Promise<void> }> {
   return new Promise((resolve) => {
     const app = fastify({
       logger: false // We use our own logger
+    });
+    let listeningPort = 0;
+    const legacyReports = new WeakSet<FastifyRequest>();
+
+    // Runs before body parsing, so unauthenticated bodies are never parsed.
+    app.addHook('onRequest', async (request, reply) => {
+      if (!listeningPort || !isRunnerControlHost(request.headers.host, listeningPort)) {
+        logger.debug('[CONTROL SERVER] Rejected request with a non-loopback Host');
+        return reply.code(403).send({ error: 'Forbidden' });
+      }
+      const authorization = request.headers.authorization;
+      if (authorization === undefined && authorizeLegacySessionReport
+        && request.method === 'POST' && request.raw.url === '/session-started') {
+        legacyReports.add(request);
+        return;
+      }
+      if (!hasRunnerControlToken(authorization, token)) {
+        logger.debug(`[CONTROL SERVER] Rejected unauthenticated ${request.method} request`);
+        return reply.code(401).send({ error: 'Unauthorized' });
+      }
     });
 
     // Set up Zod type provider
@@ -44,11 +84,29 @@ export function startRunnerControlServer({
         response: {
           200: z.object({
             status: z.literal('ok')
+          }),
+          401: z.object({
+            error: z.string()
           })
         }
       }
-    }, async (request) => {
+    }, async (request, reply) => {
       const { sessionId, metadata } = request.body;
+
+      if (legacyReports.has(request)) {
+        const allowed = await (authorizeLegacySessionReport?.({
+          sessionId,
+          metadata,
+          remotePort: request.socket.remotePort ?? 0,
+          localPort: request.socket.localPort ?? 0
+        }) ?? Promise.resolve(false)).catch(() => false);
+        if (!allowed) {
+          logger.debug(`[CONTROL SERVER] Rejected token-less session report: ${sessionId}`);
+          reply.code(401);
+          return { error: 'Unauthorized' };
+        }
+        logger.debug(`[CONTROL SERVER] Accepted verified legacy session report: ${sessionId}`);
+      }
 
       logger.debug(`[CONTROL SERVER] Session started: ${sessionId}`);
       onHappySessionWebhook(sessionId, metadata);
@@ -202,10 +260,12 @@ export function startRunnerControlServer({
       }
 
       const port = parseInt(address.split(':').pop()!);
+      listeningPort = port;
       logger.debug(`[CONTROL SERVER] Started on port ${port}`);
 
       resolve({
         port,
+        token,
         stop: async () => {
           logger.debug('[CONTROL SERVER] Stopping server');
           await app.close();

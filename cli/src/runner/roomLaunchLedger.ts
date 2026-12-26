@@ -6,7 +6,8 @@ import { randomUUID } from 'node:crypto'
 import { closeSync, constants, lstatSync, mkdirSync, openSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { createHash } from 'node:crypto'
-import { RoomNativeInitialFailureProofSchema, type RoomNativeInitialFailureProof } from '@hapi/protocol/roomAgentPolicy'
+import { RoomNativeInitialFailureProofSchema, RoomNativeLaunchFailureProofSchema, type RoomNativeInitialFailureProof } from '@hapi/protocol/roomAgentPolicy'
+import { RoomLaunchReasonSchema, type RoomLaunchReason } from '@hapi/protocol/roomLaunchReason'
 import type { RoomNativeStopRequest, RoomNativeTaskDispatch, RoomNativeLedgerPurge, RoomNativeLaunchFailureProof } from '@hapi/protocol/roomAgentPolicy'
 
 export type RoomLaunchRequest = {
@@ -15,7 +16,7 @@ export type RoomLaunchRequest = {
     commandId: string
     memberId: string
     launchNonce: string
-    provider: 'codex' | 'claude' | 'pi'
+    provider: 'codex' | 'claude' | 'pi' | 'agy'
     workspace: string
     machineId: string
     runnerGeneration: string
@@ -37,7 +38,7 @@ export type RoomLaunchRecord = RoomLaunchRequest & {
 
 type Row = {
     namespace: string; room_id: string; command_id: string; member_id: string; launch_nonce: string
-    provider: 'codex' | 'claude' | 'pi'; workspace: string
+    provider: 'codex' | 'claude' | 'pi' | 'agy'; workspace: string
     machine_id: string; runner_generation: string
     state: RoomLaunchRecord['state']; receipt_json: string | null; resume_json: string | null
 }
@@ -82,7 +83,7 @@ export class RoomLaunchLedger {
                 CREATE TABLE IF NOT EXISTS room_launches (
                     namespace TEXT NOT NULL, room_id TEXT NOT NULL, command_id TEXT NOT NULL,
                     member_id TEXT NOT NULL, launch_nonce TEXT NOT NULL UNIQUE,
-                    provider TEXT NOT NULL CHECK(provider IN ('codex','claude')),
+                    provider TEXT NOT NULL CHECK(provider IN ('codex','claude','pi','agy')),
                     workspace TEXT NOT NULL, machine_id TEXT NOT NULL, runner_generation TEXT NOT NULL,
                     state TEXT NOT NULL CHECK(state IN ('starting','unknown_attempt','bound')),
                     receipt_json TEXT, resume_json TEXT,
@@ -99,23 +100,27 @@ export class RoomLaunchLedger {
             db.exec(`CREATE TABLE IF NOT EXISTS room_launch_failures (
                 room_id TEXT NOT NULL, command_id TEXT NOT NULL, proof_json TEXT NOT NULL,
                 PRIMARY KEY(room_id,command_id))`)
+            // Why a start did not bind (T-208). Explanation only: proofs stay in the two failure tables.
+            db.exec(`CREATE TABLE IF NOT EXISTS room_launch_reasons (
+                room_id TEXT NOT NULL, command_id TEXT NOT NULL, reason_json TEXT NOT NULL,
+                PRIMARY KEY(room_id,command_id))`)
             db.exec(`CREATE TABLE IF NOT EXISTS room_initial_launch_failures (
                 room_id TEXT NOT NULL, command_id TEXT NOT NULL, proof_json TEXT NOT NULL,
                 PRIMARY KEY(room_id,command_id))`)
             const columns = db.prepare('PRAGMA table_info(room_launches)').all() as Array<{name:string}>
             if (!columns.some(c => c.name === 'resume_json')) db.exec('ALTER TABLE room_launches ADD COLUMN resume_json TEXT')
             const table = (db.prepare("SELECT sql FROM sqlite_master WHERE name='room_launches'").get() as {sql:string}).sql
-            if (!table.includes("'pi'")) db.transaction(() => {
-                db.exec(`CREATE TABLE room_launches_pi (
+            if (!table.includes("'pi'") || !table.includes("'agy'")) db.transaction(() => {
+                db.exec(`CREATE TABLE room_launches_next (
                     namespace TEXT NOT NULL, room_id TEXT NOT NULL, command_id TEXT NOT NULL,
                     member_id TEXT NOT NULL, launch_nonce TEXT NOT NULL UNIQUE,
-                    provider TEXT NOT NULL CHECK(provider IN ('codex','claude','pi')),
+                    provider TEXT NOT NULL CHECK(provider IN ('codex','claude','pi','agy')),
                     workspace TEXT NOT NULL, machine_id TEXT NOT NULL, runner_generation TEXT NOT NULL,
                     state TEXT NOT NULL CHECK(state IN ('starting','unknown_attempt','bound')),
                     receipt_json TEXT, resume_json TEXT, PRIMARY KEY(room_id,command_id));
-                    INSERT INTO room_launches_pi SELECT * FROM room_launches;
+                    INSERT INTO room_launches_next SELECT * FROM room_launches;
                     DROP TABLE room_launches;
-                    ALTER TABLE room_launches_pi RENAME TO room_launches;`)
+                    ALTER TABLE room_launches_next RENAME TO room_launches;`)
             })()
             // A lost Runner may have launched a child. Never infer that a
             // pending row is safe to dispatch after restart.
@@ -170,6 +175,12 @@ export class RoomLaunchLedger {
         verifiedGone: (hapiSessionId: string) => Promise<boolean>): Promise<RoomNativeLaunchFailureProof | null> {
         const record = this.inspect(request)
         if (!record || record.state !== 'unknown_attempt' || !record.resume) return null
+        const preflight = this.db.prepare('SELECT proof_json FROM room_launch_failures WHERE room_id=? AND command_id=?')
+            .get(record.roomId, record.commandId) as { proof_json: string } | undefined
+        if (preflight) {
+            const proof = RoomNativeLaunchFailureProofSchema.parse(JSON.parse(preflight.proof_json))
+            if (proof.reason === 'not_started') return proof
+        }
         const hapiSessionId = this.resumeHapiSessionId(record)
         if (!hapiSessionId || !await verifiedGone(hapiSessionId)) return null
         // Recheck the tuple after the asynchronous process inspection.
@@ -185,6 +196,49 @@ export class RoomLaunchLedger {
         this.db.prepare('INSERT OR IGNORE INTO room_launch_failures VALUES (?,?,?)')
             .run(record.roomId, record.commandId, JSON.stringify(proof))
         return proof
+    }
+
+    /** Keeps the newest explanation of one launch command. Never throws into the launch path. */
+    recordReason(request: Pick<RoomLaunchRequest, 'roomId' | 'commandId'>, reason: RoomLaunchReason): void {
+        try {
+            this.db.prepare('INSERT OR REPLACE INTO room_launch_reasons VALUES (?,?,?)')
+                .run(request.roomId, request.commandId, JSON.stringify(RoomLaunchReasonSchema.parse(reason)))
+        } catch { /* an explanation must not change the outcome of a launch */ }
+    }
+
+    reason(roomId: string, commandId: string): RoomLaunchReason | null {
+        const row = this.db.prepare('SELECT reason_json FROM room_launch_reasons WHERE room_id=? AND command_id=?')
+            .get(roomId, commandId) as { reason_json: string } | undefined
+        const parsed = row ? RoomLaunchReasonSchema.safeParse(JSON.parse(row.reason_json)) : undefined
+        return parsed?.success ? parsed.data : null
+    }
+
+    /** Claude sessions this Runner has bound to a Room member: the files worth keeping a second link to. */
+    boundSessions(provider: RoomLaunchRequest['provider'], roomId?: string): Array<{ nativeSessionId: string; workspace: string }> {
+        const rows = this.db.prepare(`SELECT workspace,receipt_json FROM room_launches WHERE provider=? AND receipt_json IS NOT NULL
+            ${roomId ? 'AND room_id=?' : ''}`).all(...(roomId ? [provider, roomId] : [provider])) as Array<{ workspace: string; receipt_json: string }>
+        const seen = new Map<string, string>()
+        for (const row of rows) seen.set((JSON.parse(row.receipt_json) as RoomLaunchReceipt).nativeSessionId, row.workspace)
+        return [...seen].map(([nativeSessionId, workspace]) => ({ nativeSessionId, workspace }))
+    }
+
+    /** Persist exact evidence that resume preflight failed before spawnSession was invoked. */
+    recordResumePreflightFailure(request: RoomLaunchRequest): void {
+        const record = this.inspect(request)
+        if (!record?.resume || record.receipt || !['starting', 'unknown_attempt'].includes(record.state))
+            throw new Error('Resume preflight failure differs from the unbound launch')
+        const hapiSessionId = this.resumeHapiSessionId(record)
+        if (!hapiSessionId) throw new Error('Resume preflight has no attested HAPI identity')
+        const proof = RoomNativeLaunchFailureProofSchema.parse({
+            roomId: record.roomId, commandId: record.commandId, memberId: record.memberId,
+            launchNonce: record.launchNonce, provider: record.provider,
+            nativeSessionKey: record.resume.nativeSessionId,
+            providerStoreFingerprint: record.resume.providerStoreFingerprint,
+            hapiSessionId, machineId: record.machineId, runnerGeneration: record.runnerGeneration,
+            reason: 'not_started'
+        })
+        this.db.prepare('INSERT OR IGNORE INTO room_launch_failures VALUES (?,?,?)')
+            .run(record.roomId, record.commandId, JSON.stringify(proof))
     }
 
     recordInitialFailure(request: RoomLaunchRequest, reason: 'not_started' | 'verified_exit', pid?: number): void {
@@ -205,7 +259,7 @@ export class RoomLaunchLedger {
         const proof = RoomNativeInitialFailureProofSchema.parse(JSON.parse(row.proof_json))
         // Pi and Runner-owned Codex app-server children inherit the wrapper's
         // process group. A wrapper exit alone never proves descendants exited.
-        if (proof.reason === 'verified_exit' && (!['pi', 'codex'].includes(record.provider) || !await groupGone(proof.pid!))) return null
+        if (proof.reason === 'verified_exit' && (!['pi', 'codex', 'agy'].includes(record.provider) || !await groupGone(proof.pid!))) return null
         return this.inspect(request)?.state === 'unknown_attempt' ? proof : null
     }
 
@@ -344,6 +398,7 @@ export class RoomLaunchLedger {
             }
             this.db.prepare('DELETE FROM room_launches WHERE room_id=?').run(request.roomId)
             this.db.prepare('DELETE FROM room_launch_failures WHERE room_id=?').run(request.roomId)
+            this.db.prepare('DELETE FROM room_launch_reasons WHERE room_id=?').run(request.roomId)
             this.db.prepare('DELETE FROM room_initial_launch_failures WHERE room_id=?').run(request.roomId)
             this.db.prepare("UPDATE room_ledger_purges SET state='file_pending',records=? WHERE room_id=?")
                 .run(rows.length, request.roomId)

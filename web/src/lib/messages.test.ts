@@ -103,3 +103,22 @@ it('keeps passive context visible while separating waiting, unknown and native c
     expect(roomNoticeState({...content.meta,nativeRoomNoticeUncertain:true},null)).toBe('unknown');
     expect(roomNoticeState(content.meta,100)).toBe('received');
 });
+
+
+describe('stable chronology and exact echo identity', () => {
+    it('keeps a prompt before its reply when its native ACK arrives much later', () => {
+        const prompt = userMessage({ id: 'prompt', seq: 1, createdAt: 100, invokedAt: null })
+        const reply = { ...userMessage({ id: 'reply', seq: 2, createdAt: 200 }), content: { role: 'agent', content: { type: 'text', text: 'reply' } } }
+        const before = mergeMessages([], [reply, prompt])
+        const after = mergeMessages(before, [{ ...prompt, invokedAt: 10_000 }])
+        expect(before.map(m => m.id)).toEqual(['prompt', 'reply'])
+        expect(after.map(m => m.id)).toEqual(['prompt', 'reply'])
+        expect(after[0].invokedAt).toBe(10_000)
+    })
+
+    it('never deletes an optimistic input because a different stored input is nearby', () => {
+        const first = userMessage({ id: 'local-first', localId: 'local-first', createdAt: 100, status: 'sent' })
+        const second = userMessage({ id: 'server-second', localId: 'local-second', createdAt: 101, invokedAt: 101 })
+        expect(mergeMessages([first], [second]).map(m => m.id)).toEqual(['local-first', 'server-second'])
+    })
+})

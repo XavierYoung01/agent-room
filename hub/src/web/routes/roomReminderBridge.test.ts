@@ -278,4 +278,30 @@ describe('Manager reminders', () => {
             expect(await accepted.json()).toMatchObject({ reminder: { state: 'delivered', terminal_delivery_state: 'accepted' } })
         } finally { globalThis.fetch = realFetch; store.close() }
     })
+
+    it('passes the owned Room ID through list, detail, and cancel requests', async () => {
+        const { store, room, app } = setup()
+        const reminderId = 'd'.repeat(32)
+        const calls: Array<{ path: string; method: string; body: unknown }> = []
+        const realFetch = globalThis.fetch
+        globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(String(input))
+            calls.push({ path: url.pathname + url.search, method: init?.method ?? 'GET',
+                body: init?.body ? JSON.parse(String(init.body)) : null })
+            return new Response(JSON.stringify(url.pathname === '/api/reminders'
+                ? { reminders: [{ id: reminderId, room_id: room.id, state: 'armed' }] }
+                : { reminder: { id: reminderId, room_id: room.id, state: 'armed' } }), { status: 200 })
+        }) as typeof fetch
+        try {
+            expect((await app.request(`/api/rooms/${room.id}/reminders`)).status).toBe(200)
+            expect((await app.request(`/api/rooms/${room.id}/reminders/${reminderId}`)).status).toBe(200)
+            expect((await app.request(`/api/rooms/${room.id}/reminders/${reminderId}/cancel`, { method: 'POST' })).status).toBe(200)
+            expect(calls).toEqual([
+                { path: `/api/reminders?room_id=${room.id}`, method: 'GET', body: null },
+                { path: `/api/reminders/${reminderId}?room_id=${room.id}`, method: 'GET', body: null },
+                { path: `/api/reminders/${reminderId}?room_id=${room.id}`, method: 'GET', body: null },
+                { path: `/api/reminders/${reminderId}/cancel`, method: 'POST', body: { room_id: room.id } }
+            ])
+        } finally { globalThis.fetch = realFetch; store.close() }
+    })
 })

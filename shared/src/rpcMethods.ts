@@ -13,6 +13,7 @@ export const RPC_METHODS = {
     ListNativeRoomSessions: 'list-native-room-sessions',
     LaunchNativeRoomTask: 'launch-native-room-task',
     InspectNativeRoomTask: 'inspect-native-room-task',
+    NativeRoomDiagnostics: 'native-room-diagnostics',
     EnrollNativeRoomTask: 'enroll-native-room-task',
     InspectNativeRoomEnrollment: 'inspect-native-room-enrollment',
     StopSession: 'stop-session',

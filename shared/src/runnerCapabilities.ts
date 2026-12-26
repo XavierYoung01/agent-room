@@ -36,6 +36,7 @@ export const MACHINE_CAPABILITIES = {
     CursorChatStoreStatus: RPC_METHODS.CursorChatStoreStatus,
     StopRunner: RPC_METHODS.StopRunner,
     NativeRoomLedgerPurge: RPC_METHODS.PurgeNativeRoomLedger,
+    NativeRoomDiagnostics: RPC_METHODS.NativeRoomDiagnostics,
 } as const
 
 export type MachineCapability =
@@ -50,6 +51,7 @@ export const CURRENT_MACHINE_CAPABILITIES: readonly MachineCapability[] = [
     MACHINE_CAPABILITIES.CursorChatStoreStatus,
     MACHINE_CAPABILITIES.StopRunner,
     MACHINE_CAPABILITIES.NativeRoomLedgerPurge,
+    MACHINE_CAPABILITIES.NativeRoomDiagnostics,
 ]
 
 /**

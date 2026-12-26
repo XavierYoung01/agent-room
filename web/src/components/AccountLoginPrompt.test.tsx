@@ -11,9 +11,11 @@ function renderPrompt(onLogin = vi.fn(async () => {}), error?: string) {
 describe('AccountLoginPrompt', () => {
     it('renders a responsive account form and submits trimmed credentials', async () => {
         const onLogin = renderPrompt()
-        expect(screen.getByRole('heading', { name: 'Welcome back' })).toBeInTheDocument()
-        const submit = screen.getByRole('button', { name: 'Enter the room' })
-        expect(submit).toBeDisabled()
+        expect(screen.getByRole('heading', { name: 'Sign in' })).toBeInTheDocument()
+        const submit = screen.getByRole('button', { name: 'Sign in' })
+        expect(submit).toBeEnabled()
+        expect(screen.getByLabelText('Username')).toBeRequired()
+        expect(screen.getByLabelText('Password')).toBeRequired()
 
         fireEvent.change(screen.getByLabelText('Username'), { target: { value: '  joelyang  ' } })
         fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'secret phrase' } })
@@ -25,6 +27,13 @@ describe('AccountLoginPrompt', () => {
     it('shows authentication failures as an accessible alert', () => {
         renderPrompt(undefined, 'Invalid username, password, or Agent Room access.')
         expect(screen.getByRole('alert')).toHaveTextContent('Invalid username, password, or Agent Room access.')
+    })
+
+    it('offers a full-page access check instead of calling an access redirect a bad password', () => {
+        renderPrompt(undefined, 'account_access_required')
+        expect(screen.getByRole('alert')).toHaveTextContent('Your web access session has ended.')
+        expect(screen.getByRole('link', { name: 'Sign in to web access' }))
+            .toHaveAttribute('href', expect.stringMatching(/^\/login\?access_check=\d+$/))
     })
 })
 

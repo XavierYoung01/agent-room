@@ -1,5 +1,6 @@
 import {describe,it,expect} from 'bun:test'
-import {NativeRoomContextScheduler} from './nativeContextScheduler'
+import {NativeRoomContextScheduler, continuationInput} from './nativeContextScheduler'
+import type { Session } from '@hapi/protocol'
 import type { RoomContextPolicy } from '@hapi/protocol/roomAgentPolicy'
 import type {RoomStore} from './store'
 import type {SyncEngine} from '../sync/syncEngine'
@@ -8,10 +9,10 @@ function fixture(lifecycle:'permanent'|'task'='permanent') {
  const profile:{lifecycle:'permanent'|'task';revision:number;archivedAt:number|null;contextPolicy:RoomContextPolicy}={lifecycle,revision:1,archivedAt:null,contextPolicy:{mode:'automatic',triggerPercent:75,reserveTokens:10000}}
  const member={id:'member',sessionId:'session',automationHeld:false,controlEpoch:3}
  const session={active:true,thinking:false,agentState:{requests:{}},metadata:{nativeRoomContext:{nativeSessionId:'thread',usedTokens:80000,windowTokens:100000,measurementId:'one',observedAt:Date.now()}}}
- const reservation={roomId:'room',memberId:'member',state:'active',nativeSessionKey:'thread',hapiSessionId:'session',runnerGeneration:'runner'}
+ const reservation={provider:'codex',roomId:'room',memberId:'member',state:'active',nativeSessionKey:'thread',hapiSessionId:'session',runnerGeneration:'runner'}
  const snapshot={room:{lifecycleState:'active',ownerUserId:1},members:[member],pendingDeliveries:[] as any[]}
  const store={listManagerRooms:()=>[{namespace:'n',roomId:'room'}],getSnapshot:()=>snapshot,
- nativeOwnerSession:()=>({member,reservation,credentialId:'credential'}),native:{getAgentProfile:()=>structuredClone(profile),listReservations:()=>[reservation],reserveOwnerInput:(_:string,key:string)=>{if(ledger.has(key))return {inserted:false};ledger.set(key,'unknown');return {inserted:true}},acceptOwnerInput:(_:string,key:string)=>ledger.set(key,'accepted')}} as unknown as RoomStore
+ nativeOwnerSession:()=>({member,reservation,credentialId:'credential'}),native:{hasOwnerInput:(_:string,id:string)=>ledger.has(id),getAgentProfile:()=>structuredClone(profile),listReservations:()=>[reservation],reserveOwnerInput:(_:string,key:string)=>{if(ledger.has(key))return {inserted:false};ledger.set(key,'unknown');return {inserted:true}},acceptOwnerInput:(_:string,key:string)=>ledger.set(key,'accepted')}} as unknown as RoomStore
  const engine={getSessionByNamespace:()=>session,getSession:()=>session,hasUninvokedMessages:()=>false,inspectNativeRoomEnrollment:async()=>({hapiSessionId:'session',credentialId:'credential',runnerGeneration:'runner'}),sendMessage:async(_:string,input:any)=>{sent.push(input.text)}} as unknown as SyncEngine
  return {ledger,sent,profile,member,session,snapshot,engine,scheduler:new NativeRoomContextScheduler(store,()=>engine)}
 }
@@ -78,4 +79,36 @@ it('preflight joins an in-flight sweep instead of claiming ahead of its request'
  f.engine.inspectNativeRoomEnrollment=async()=>{await new Promise<void>(resolve=>{release=resolve});return {hapiSessionId:'session',credentialId:'credential',runnerGeneration:'runner'}}
  const background=f.scheduler.sweep();let preflightDone=false;const preflight=f.scheduler.sweep().then(()=>{preflightDone=true})
  await Promise.resolve();expect(preflightDone).toBe(false);release();await Promise.all([background,preflight]);expect(f.sent).toEqual(['/compact'])
+})
+
+it.each(['resume','stop','new input','failed','unconfirmed','completed work'] as const)('handles maintenance receipt and %s',async outcome=>{
+    const f=fixture()
+    const session=f.session as unknown as Session
+    session.id='session'
+    session.metadata!.nativeRoomProtocolVersion=7
+    const todo = {id:'verify',priority:'medium' as const,content:'Verify remaining work',status:'in_progress' as 'in_progress'|'completed'}
+    session.todos=[todo]
+    session.todosUpdatedAt=123
+    type Message=ReturnType<SyncEngine['getMessagesPage']>['messages'][number]
+    const messages:Message[]=[]
+    f.engine.getMessagesPage=()=>({messages}) as ReturnType<SyncEngine['getMessagesPage']>
+    f.engine.sendMessage=async(_,input)=>{
+        f.sent.push(input.text)
+        messages.push({id:input.localId!,localId:input.localId!,seq:messages.length+1,createdAt:Date.now(),
+            invokedAt:Date.now(),scheduledAt:null,content:{role:'user',content:{type:'text',text:input.text},meta:input}})
+    }
+    f.session.thinking=true
+    await f.scheduler.sweep()
+    expect(f.sent).toEqual([])
+    f.session.thinking=false
+    await f.scheduler.sweep()
+    expect(f.sent).toEqual(['/compact'])
+    if(outcome!=='unconfirmed')session.metadata!.nativeRoomCompaction={localId:messages[0]!.id,nativeSessionId:'thread',
+        state:outcome==='failed'?'failed':'completed',observedAt:Date.now()}
+    if(outcome==='stop')f.ledger.set(continuationInput(session)!.id,'unknown')
+    if(outcome==='new input')messages.push({...messages[0]!,id:'new',localId:'new',seq:2,content:{role:'user',content:{type:'text',text:'New task'}}})
+    if(outcome==='completed work')todo.status='completed'
+    await f.scheduler.sweep()
+    await f.scheduler.sweep()
+    expect(f.sent).toEqual(outcome==='resume'?['/compact',expect.stringContaining('Continue the unfinished task')]:['/compact'])
 })

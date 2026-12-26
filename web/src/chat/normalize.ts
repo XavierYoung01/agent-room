@@ -26,7 +26,7 @@ export function normalizeDecryptedMessage(message: DecryptedMessage): Normalized
         // queue badge from the same native invocation proof as live updates.
         const status = message.status === 'failed' || message.status === 'sending'
             ? message.status
-            : message.deliveryState === 'indeterminate' ? undefined
+            : message.deliveryState === 'indeterminate' ? 'uncertain'
             : isQueuedForInvocation(message) ? 'queued'
             : message.status === 'queued' && message.invokedAt != null ? 'sent' : message.status
         const normalized = normalizeUserRecord(message.id, message.localId, message.createdAt, record.content, message.deliveryState === 'indeterminate' && isObject(record.meta) && record.meta.nativeRoomNotice ? { ...record.meta, nativeRoomNoticeUncertain: true } : record.meta)

@@ -14,6 +14,7 @@ import { UserStore } from './userStore'
 import { UsageStore } from './usageStore'
 import { WorkGraphStore } from './workGraphStore'
 import { RoomStore } from '../rooms/store'
+import { ClaudeInputReceiptStore } from '../rooms/claudeInputReceipts'
 import { backupRoomBeforeMigration } from '../rooms/preMigrationBackup'
 
 export type {
@@ -74,6 +75,7 @@ export class Store {
     readonly usage: UsageStore
     readonly workGraph: WorkGraphStore
     readonly rooms: RoomStore
+    readonly claudeInputReceipts: ClaudeInputReceiptStore
     readonly modelApis: ModelApiStore
 
     /**
@@ -111,6 +113,10 @@ export class Store {
         this.db.exec('PRAGMA busy_timeout = 5000')
         backupRoomBeforeMigration(this.db, dbPath)
         this.initSchema()
+        // Additive, schema-compatible index, including existing v27 databases
+        // whose startup does not call createSchema(). No message values change.
+        this.db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_session_chronology
+            ON messages(session_id, created_at DESC, seq DESC)`)
 
         if (dbPath !== ':memory:' && !dbPath.startsWith('file::memory:')) {
             for (const path of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
@@ -130,6 +136,7 @@ export class Store {
         this.usage = new UsageStore(this.db)
         this.workGraph = new WorkGraphStore(this.db)
         this.rooms = new RoomStore(this.db)
+        this.claudeInputReceipts = new ClaudeInputReceiptStore(this.db)
         this.modelApis = new ModelApiStore(this.db)
     }
 

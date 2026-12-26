@@ -1055,12 +1055,15 @@ export class SyncEngine {
                 size: number
                 path: string
                 previewUrl?: string
+                nativeRoomAttachment?: true
             }>
             sentFrom?: 'telegram-bot' | 'webapp'
             scheduledAt?: number | null
             deliveryMode?: MessageDeliveryMode
             nativeRoomNotice?: boolean
             nativeRoomCredentialId?: string
+            nativeRoomMaintenance?: 'auto-compact' | 'manual-compact' | 'continue'
+            resumeTodoVersion?: number
         }
     ): Promise<void> {
         if (this.historyActionsInFlight.has(sessionId)) {
@@ -1086,6 +1089,7 @@ export class SyncEngine {
     async purgeNativeRoomLedger(request: RoomNativeLedgerPurge) { return this.rpcGateway.purgeNativeRoomLedger(request) }
     async launchNativeRoomTask(request: RoomNativeTaskDispatch) { return this.rpcGateway.launchNativeRoomTask(request) }
     async inspectNativeRoomTask(request: RoomNativeTaskInspectionRequest) { return this.rpcGateway.inspectNativeRoomTask(request) }
+    async nativeRoomDiagnostics(request: Parameters<RpcGateway['nativeRoomDiagnostics']>[0]) { return this.rpcGateway.nativeRoomDiagnostics(request) }
     async enrollNativeRoomTask(request: RoomNativeEnrollmentRequest) { return this.rpcGateway.enrollNativeRoomTask(request) }
     async listNativeRoomSessions(request: RoomNativeSavedQuery) { return this.rpcGateway.listNativeRoomSessions(request) }
 

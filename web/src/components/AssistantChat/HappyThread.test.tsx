@@ -152,6 +152,12 @@ function renderPanel(props: Partial<ComponentProps<typeof ConversationOutlinePan
 }
 
 describe('ConversationOutlinePanel', () => {
+    it('shows a visible history-loading label and explains the search range', () => {
+        renderPanel({ hasMoreMessages: true })
+        expect(screen.getByRole('button', { name: 'Load older messages' })).toHaveTextContent('Load older messages')
+        expect(screen.getByText('Search covers loaded messages. Load older messages to find earlier history.')).toBeInTheDocument()
+    })
+
     it('renders outline items and selects an item', () => {
         const onSelect = vi.fn()
         renderPanel({ onSelect })
@@ -175,7 +181,7 @@ describe('ConversationOutlinePanel', () => {
         const onLoadMore = vi.fn()
         renderPanel({ hasMoreMessages: true, onLoadMore })
 
-        fireEvent.click(screen.getByRole('button', { name: /Load earlier/ }))
+        fireEvent.click(screen.getByRole('button', { name: /Load older messages/ }))
 
         expect(onLoadMore).toHaveBeenCalledTimes(1)
     })
@@ -197,7 +203,7 @@ describe('ConversationOutlinePanel', () => {
         expect(screen.queryByText('Implement the panel')).not.toBeInTheDocument()
         expect(screen.getByText('Second user prompt')).toBeInTheDocument()
         expect(screen.getByText('1 of 2 items')).toBeInTheDocument()
-        fireEvent.click(screen.getByRole('button', { name: /Load earlier/ }))
+        fireEvent.click(screen.getByRole('button', { name: /Load older messages/ }))
         expect(onLoadMore).toHaveBeenCalledTimes(1)
     })
 

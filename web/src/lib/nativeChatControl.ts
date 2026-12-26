@@ -15,12 +15,18 @@ export class NativeChatControl {
     }
 
     setHeld(held: boolean, keepalive = false): Promise<unknown> {
-        if (held) owners.set(this.key, this.scope)
+        return this.schedule(held,keepalive,false)
+    }
+
+    private schedule(held: boolean, keepalive: boolean, cleanup: boolean): Promise<unknown> {
+        // Explicit ON is also a user choice, including a chat that opened
+        // while reception was already paused. It needs no preliminary hold.
+        if (held || (!keepalive && !cleanup)) owners.set(this.key, this.scope)
         const run = async () => {
             // A newer chat's hold must survive a late old-window cleanup.
             if (!held && owners.get(this.key) !== this.scope) return
             // Without an acknowledged hold version, automatic cleanup cannot
-            // prove it still owns the server state. Explicit Close can resolve it.
+            // prove it still owns the server state. An explicit switch can resolve it.
             if (!held && keepalive && this.controlUpdatedAt === undefined) return
             try {
                 const result = await this.request(held, keepalive, !held && keepalive ? this.controlUpdatedAt : undefined)
@@ -41,7 +47,7 @@ export class NativeChatControl {
     }
 
     release(keepalive = false): Promise<unknown> {
-        return this.setHeld(false, keepalive)
+        return this.schedule(false, keepalive, true)
     }
 
     visibleHeld(snapshotHeld: boolean, updatedAt: number | undefined): boolean {

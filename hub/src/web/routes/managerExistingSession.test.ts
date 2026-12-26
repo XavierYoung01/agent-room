@@ -54,6 +54,39 @@ for(const provider of ['claude','codex'] as const)describe(provider+' existing M
             expect(f.db.query('PRAGMA foreign_key_check').all()).toEqual([])
         }finally{f.db.close()}
     })
+    it('records the adopted provider on the Manager so the owner can control it',async()=>{
+        // Regression: the placeholder kept provider "system", so every owner action (input, model, control)
+        // failed with "Native member session identity changed" for any provider except Codex.
+        const f=fixture(provider);try{
+            const created:any=await (await f.post('/rooms',f.input)).json()
+            expect(created.managerLaunch.state).toBe('ready')
+            const roomId=created.snapshot.room.id
+            const manager=f.rooms.getSnapshot('test',roomId).members.find(m=>m.kind==='manager')!
+            expect(manager).toMatchObject({provider,role:'manager',state:'ready',executionBackend:'native-hapi'})
+            expect(()=>f.rooms.nativeOwnerSession('test',roomId,1,manager.id,manager.controlEpoch)).not.toThrow()
+        }finally{f.db.close()}
+    })
+    it('repairs a Manager adopted before its provider was recorded, but leaves a working legacy Codex Manager untouched',async()=>{
+        const f=fixture(provider);try{
+            const created:any=await (await f.post('/rooms',f.input)).json()
+            const roomId=created.snapshot.room.id
+            const manager=f.rooms.getSnapshot('test',roomId).members.find(m=>m.kind==='manager')!
+            // The row shape earlier releases left behind for an adopted Manager.
+            f.db.prepare("UPDATE room_members SET provider='system',role='Manager awaiting owner session choice' WHERE id=?").run(manager.id)
+            const control=(store:RoomStore)=>()=>store.nativeOwnerSession('test',roomId,1,manager.id,manager.controlEpoch)
+            if(provider==='claude')expect(control(f.rooms)).toThrow('Native member session identity changed')
+            else expect(control(f.rooms)).not.toThrow()
+            const restarted=new RoomStore(f.db)
+            expect(control(restarted)).not.toThrow()
+            expect(f.db.prepare('SELECT provider,role FROM room_members WHERE id=?').get(manager.id)).toEqual(
+                provider==='claude'?{provider:'claude',role:'manager'}:{provider:'system',role:'Manager awaiting owner session choice'})
+            // Idempotent: a further start changes nothing.
+            const before=f.db.prepare('SELECT updated_at FROM room_members WHERE id=?').get(manager.id)
+            new RoomStore(f.db)
+            expect(f.db.prepare('SELECT updated_at FROM room_members WHERE id=?').get(manager.id)).toEqual(before)
+            expect(f.db.query('PRAGMA foreign_key_check').all()).toEqual([])
+        }finally{f.db.close()}
+    })
     it('blocks unconfirmed/active/cross-namespace/cross-origin adoption before Room creation or launch',async()=>{
         const f=fixture(provider);try{
             const {confirmPreviousProcessEnded,...unconfirmed}=f.input

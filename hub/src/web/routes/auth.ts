@@ -12,12 +12,56 @@ import type { Store } from '../../store'
 import {
     AGENT_ROOM_SESSION_COOKIE,
     AGENT_ROOM_SESSION_SECONDS,
+    digestToken,
     type AccountCenterAuth,
     type AccountIdentity
 } from '../../auth/accountCenterAuth'
 
 const LOGIN_WINDOW_MS = 10 * 60 * 1000
 const LOGIN_FAILURE_LIMIT = 8
+// Per-username cap across all addresses, so rotating IPs cannot keep guessing
+// one account. Kept above the per-address cap for the owner's own typos.
+const LOGIN_USERNAME_FAILURE_LIMIT = 10
+const LOGIN_FAILURE_KEYS_MAX = 10_000
+
+/** Sliding-window failure counters keyed by address and by username. */
+export class LoginFailureLimiter {
+    private readonly failures = new Map<string, number[]>()
+
+    constructor(private readonly now: () => number = Date.now) {}
+
+    private recent(key: string, now: number): number[] {
+        const recent = (this.failures.get(key) ?? []).filter(at => at > now - LOGIN_WINDOW_MS)
+        if (recent.length > 0) this.failures.set(key, recent)
+        else this.failures.delete(key)
+        return recent
+    }
+
+    blocked(address: string, username: string): boolean {
+        const now = this.now()
+        return this.recent(`ip:${address}`, now).length >= LOGIN_FAILURE_LIMIT
+            || this.recent(`user:${normalizeLoginUsername(username)}`, now).length >= LOGIN_USERNAME_FAILURE_LIMIT
+    }
+
+    recordFailure(address: string, username: string): void {
+        const now = this.now()
+        if (this.failures.size >= LOGIN_FAILURE_KEYS_MAX) {
+            for (const key of [...this.failures.keys()]) this.recent(key, now)
+        }
+        for (const key of [`ip:${address}`, `user:${normalizeLoginUsername(username)}`]) {
+            this.failures.set(key, [...this.recent(key, now), now])
+        }
+    }
+
+    /** A success clears its address only; the username window keeps guarding the account. */
+    recordSuccess(address: string): void {
+        this.failures.delete(`ip:${address}`)
+    }
+}
+
+function normalizeLoginUsername(username: string): string {
+    return username.trim().toLowerCase()
+}
 
 function requestAddress(c: { req: { header(name: string): string | undefined } }): string {
     return c.req.header('CF-Connecting-IP')?.slice(0, 64)
@@ -43,12 +87,13 @@ export function sameOrigin(c: { req: { header(name: string): string | undefined,
 
 async function issueJwt(
     jwtSecret: Uint8Array,
-    input: { userId: number, namespace: string, account?: AccountIdentity }
+    input: { userId: number, namespace: string, account?: AccountIdentity, sessionHash?: string }
 ): Promise<string> {
+    if (input.account && !input.sessionHash) throw new Error('Account session is required for JWT')
     const token = new SignJWT({
         uid: input.userId,
         ns: input.namespace,
-        ...(input.account ? { aid: input.account.id } : {})
+        ...(input.account ? { aid: input.account.id, sid: input.sessionHash } : {})
     })
         .setProtectedHeader({ alg: 'HS256' })
         .setIssuedAt()
@@ -62,7 +107,7 @@ export function createAuthRoutes(
     accountAuth: AccountCenterAuth | null = null
 ): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
-    const failures = new Map<string, number[]>()
+    const failures = new LoginFailureLimiter()
 
     app.get('/auth/methods', (c) => c.json({ accountCenter: accountAuth !== null }))
 
@@ -87,6 +132,7 @@ export function createAuthRoutes(
         let lastName: string | undefined
         let namespace: string
         let account: AccountIdentity | undefined
+        let sessionHash: string | undefined
 
         // Access Token authentication (CLI_API_TOKEN)
         if ('accessToken' in parsed.data) {
@@ -126,20 +172,17 @@ export function createAuthRoutes(
             if ('username' in parsed.data) {
                 if (!sameOrigin(c)) return c.json({ error: 'Cross-origin request denied' }, 403)
                 const address = requestAddress(c)
-                const now = Date.now()
-                const recent = (failures.get(address) ?? []).filter(at => at > now - LOGIN_WINDOW_MS)
-                if (recent.length >= LOGIN_FAILURE_LIMIT) {
-                    failures.set(address, recent)
+                if (failures.blocked(address, parsed.data.username)) {
                     return c.json({ error: 'Too many login attempts. Please try again later.' }, 429)
                 }
                 account = await accountAuth.authenticate(parsed.data.username, parsed.data.password) ?? undefined
                 if (!account) {
-                    recent.push(now)
-                    failures.set(address, recent)
+                    failures.recordFailure(address, parsed.data.username)
                     return c.json({ error: 'Invalid username, password, or service access' }, 401)
                 }
-                failures.delete(address)
+                failures.recordSuccess(address)
                 const session = accountAuth.createSession(account.id)
+                sessionHash = digestToken(session)
                 const secure = c.req.header('x-forwarded-proto')?.split(',')[0]?.trim() === 'https'
                     || new URL(c.req.url).protocol === 'https:'
                 setCookie(c, AGENT_ROOM_SESSION_COOKIE, session, {
@@ -150,8 +193,10 @@ export function createAuthRoutes(
                     path: '/'
                 })
             } else {
-                account = accountAuth.userForSession(getCookie(c, AGENT_ROOM_SESSION_COOKIE) ?? '') ?? undefined
+                const session = getCookie(c, AGENT_ROOM_SESSION_COOKIE) ?? ''
+                account = accountAuth.userForSession(session) ?? undefined
                 if (!account) return c.json({ error: 'Account session is missing or expired' }, 401)
+                sessionHash = digestToken(session)
             }
             userId = await getOrCreateOwnerId()
             username = account.username
@@ -159,7 +204,7 @@ export function createAuthRoutes(
             namespace = 'default'
         }
 
-        const token = await issueJwt(jwtSecret, { userId, namespace, account })
+        const token = await issueJwt(jwtSecret, { userId, namespace, account, sessionHash })
 
         c.header('Cache-Control', 'no-store')
         return c.json({

@@ -148,7 +148,7 @@ export function addMessage(
     // Treat them as already-invoked at insert time so they land in the thread normally instead
     // of being stuck in the queued floating bar forever. Stamped with `stampedAt` (the
     // client-provided createdAt when present) rather than server-now so getMessagesByPosition's
-    // COALESCE(invoked_at, created_at) sort reflects the transcript's own jsonl order instead of
+    // created_at sort reflects the transcript's own jsonl order instead of
     // hub arrival order.
     const invokedAt = localId ? null : stampedAt
 
@@ -171,7 +171,7 @@ export function addMessage(
             scheduled_at: scheduledAt ?? null
         })
 
-        const positionAt = invokedAt ?? stampedAt
+        const positionAt = stampedAt
         if (previousHead && positionAt < previousHead.at) bumpMessageEpoch(db, sessionId)
         const row = prepareCached(db, 'SELECT * FROM messages WHERE id = ?').get(id) as DbMessageRow | undefined
         if (!row) throw new Error('Failed to create message')
@@ -446,7 +446,7 @@ export function deleteLiveReasoningSnapshots(
     return Number(result.changes)
 }
 
-/** Paginate messages by COALESCE(invoked_at, created_at) DESC, seq DESC.
+/** Paginate messages by immutable created_at DESC, seq DESC.
  *  Results are returned in ascending display order. */
 export function getMessagesByPosition(
     db: Database,
@@ -456,10 +456,10 @@ export function getMessagesByPosition(
 ): StoredMessage[] {
     const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(200, limit)) : 200
     const beforeClause = before
-        ? 'AND (COALESCE(invoked_at, created_at) < @beforeAt OR (COALESCE(invoked_at, created_at) = @beforeAt AND seq < @beforeSeq))'
+        ? 'AND (created_at < @beforeAt OR (created_at = @beforeAt AND seq < @beforeSeq))'
         : ''
     const rows = prepareCached(db, `
-        SELECT *, COALESCE(invoked_at, created_at) AS position_at
+        SELECT *, created_at AS position_at
         FROM messages
         WHERE session_id = @sessionId
           ${beforeClause}
@@ -488,17 +488,17 @@ export function getMessagesAfterPosition(
     const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(200, limit)) : 200
     const untilClause = until
         ? `AND (
-            COALESCE(invoked_at, created_at) < @untilAt
-            OR (COALESCE(invoked_at, created_at) = @untilAt AND seq <= @untilSeq)
+            created_at < @untilAt
+            OR (created_at = @untilAt AND seq <= @untilSeq)
         )`
         : ''
     const rows = prepareCached(db, `
-        SELECT *, COALESCE(invoked_at, created_at) AS position_at
+        SELECT *, created_at AS position_at
         FROM messages
         WHERE session_id = @sessionId
           AND (
-            COALESCE(invoked_at, created_at) > @afterAt
-            OR (COALESCE(invoked_at, created_at) = @afterAt AND seq > @afterSeq)
+            created_at > @afterAt
+            OR (created_at = @afterAt AND seq > @afterSeq)
           )
           ${untilClause}
         ORDER BY position_at ASC, seq ASC
@@ -516,7 +516,7 @@ export function getMessagesAfterPosition(
 
 export function getNewestMessagePosition(db: Database, sessionId: string): MessagePosition | null {
     const row = prepareCached(db, `
-        SELECT COALESCE(invoked_at, created_at) AS position_at, seq
+        SELECT created_at AS position_at, seq
         FROM messages
         WHERE session_id = ?
         ORDER BY position_at DESC, seq DESC
@@ -1135,7 +1135,7 @@ export function truncateMessagesFromLocalId(
 ): { deleted: number; inserted: number; epoch: number } {
     return db.transaction(() => {
         const target = prepareCached(db, `
-            SELECT id, seq, COALESCE(invoked_at, created_at) AS position_at
+            SELECT id, seq, created_at AS position_at
             FROM messages
             WHERE session_id = ? AND local_id = ?
             LIMIT 1
@@ -1149,8 +1149,8 @@ export function truncateMessagesFromLocalId(
             DELETE FROM messages
             WHERE session_id = ?
               AND (
-                COALESCE(invoked_at, created_at) > ?
-                OR (COALESCE(invoked_at, created_at) = ? AND seq >= ?)
+                created_at > ?
+                OR (created_at = ? AND seq >= ?)
               )
         `).run(sessionId, target.position_at, target.position_at, target.seq)
 

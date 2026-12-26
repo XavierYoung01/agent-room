@@ -149,7 +149,7 @@ it('migrates a nonempty v15 Room ledger without altering retained native records
 describe('failed Pi setup recovery',()=>{
     it('keeps redacted configuration, reports inspection, retries once with the saved key and hides the prior attempt',async()=>{
         const f=fixture();try{
-            f.failNext();expect((await f.post('agents',f.input)).status).toBe(503)
+            f.failNext();expect((await f.post('agents',f.input)).status).toBe(409)
             const old=f.rooms.native.getReservation('test',f.room.id,f.input.commandId)!
             const setup=await f.app.request(`${f.path}/launches/${old.commandId}/setup`)
             expect(setup.status).toBe(200);const raw=await setup.text();expect(raw).not.toContain('fixture-secret');expect(JSON.parse(raw).piConnection.keySaved).toBe(true)
@@ -168,7 +168,7 @@ describe('failed Pi setup recovery',()=>{
     })
     it('does not retry or delete an unconfirmed startup and enforces owner/namespace',async()=>{
         const f=fixture();try{
-            f.failNext();await f.post('agents',f.input);f.unconfirmed()
+            f.failNext();f.unconfirmed();await f.post('agents',f.input)
             const path=`launches/${f.input.commandId}`
             expect((await f.post(path+'/delete',{})).status).toBe(409)
             expect((await f.post(path+'/retry',{...f.input,commandId:crypto.randomUUID()})).status).toBe(409)

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { logger } from '@/ui/logger';
 import { agyLoop } from './loop';
+import { confirmAgyRoomStartup } from './roomStartup';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { hashObject } from '@/utils/deterministicJson';
 import { registerKillSessionHandler } from '@/claude/registerKillSessionHandler';
@@ -12,6 +13,8 @@ import { createModeChangeHandler, createRunnerLifecycle } from '@/agent/runnerLi
 import { registerSessionConfigRpc } from '@/agent/sessionConfigRpc';
 import { formatMessageWithAttachments } from '@/utils/attachmentFormatter';
 import { getInvokedCwd } from '@/utils/invokedCwd';
+import { notifyRunnerSessionStarted } from '@/runner/controlClient';
+import { RoomNativeTaskProcessBindingSchema } from '@hapi/protocol/roomAgentPolicy';
 import type { SessionEffort, SessionModel } from '@/api/types';
 
 export async function runAgy(opts: {
@@ -25,6 +28,13 @@ export async function runAgy(opts: {
     workingDirectory?: string;
 } = {}): Promise<void> {
     const workingDirectory = opts.workingDirectory ?? getInvokedCwd();
+    const binding = process.env.HAPI_NATIVE_ROOM_BINDING
+        ? RoomNativeTaskProcessBindingSchema.parse(JSON.parse(process.env.HAPI_NATIVE_ROOM_BINDING))
+        : null;
+    if (binding && binding.provider !== 'agy') {
+        throw new Error('Antigravity Room provider identity changed');
+    }
+
     const startedBy = opts.startedBy ?? 'terminal';
 
     logger.debug(`[agy] Starting with options: startedBy=${startedBy}, startingMode=${opts.startingMode}`);
@@ -39,16 +49,20 @@ export async function runAgy(opts: {
     };
 
     const initialModel = opts.model ?? null;
+    let currentPermissionMode: PermissionMode =
+        opts.permissionMode ?? (binding ? 'always-proceed' : 'request-review');
 
     const bootstrap = opts.existingSessionId
         ? await bootstrapExistingSession({
             sessionId: opts.existingSessionId,
             flavor: 'agy',
+            reportStarted: binding ? false : undefined,
             startedBy,
             workingDirectory
         })
         : await bootstrapSession({
             flavor: 'agy',
+            reportStarted: binding ? false : undefined,
             startedBy,
             workingDirectory,
             tag: `__hapi_agy_${randomUUID()}`,
@@ -64,7 +78,6 @@ export async function runAgy(opts: {
         effort: mode.effort,
     }));
 
-    let currentPermissionMode: PermissionMode = opts.permissionMode ?? 'request-review';
     let sessionModel: SessionModel = initialModel;
     let sessionEffort: SessionEffort | undefined = opts.effort ?? undefined;
 
@@ -83,6 +96,19 @@ export async function runAgy(opts: {
     registerLocalHandoffHandler(session.rpcHandlerManager, lifecycle);
 
     let crashed = false;
+    let nativeReported = false;
+
+    const onRoomStartupConfirmed = binding
+        ? async (acpSessionId: string, storeFingerprint: string) => {
+            if (nativeReported) return;
+            nativeReported = true;
+            await confirmAgyRoomStartup(session, acpSessionId, storeFingerprint, binding);
+            const result = await notifyRunnerSessionStarted(session.sessionId, session.getMetadata()!);
+            if (result?.error) {
+                throw new Error('Antigravity native identity could not be reported to Runner');
+            }
+        }
+        : undefined;
 
     try {
         const syncSessionMode = () => {
@@ -132,6 +158,9 @@ export async function runAgy(opts: {
                 if (config.model !== undefined) {
                     sessionModel = config.model;
                 }
+                if (config.effort !== undefined) {
+                    sessionEffort = config.effort ?? undefined;
+                }
             },
             onAfterApply: syncSessionMode
         });
@@ -147,6 +176,8 @@ export async function runAgy(opts: {
             model: sessionModel ?? undefined,
             effort: sessionEffort,
             resumeSessionId: opts.resumeSessionId,
+            nativeRoomBinding: binding,
+            onRoomStartupConfirmed,
             onModeChange: createModeChangeHandler(session),
             onSessionReady: (instance) => {
                 sessionWrapperRef.current = instance;

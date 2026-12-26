@@ -1,14 +1,40 @@
+import { useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useOnlineStatus } from '@/hooks/useOnlineStatus'
 import { usePlatform } from '@/hooks/usePlatform'
 import { usePwaUpdateContext } from '@/lib/pwa-update-context'
 import { useTranslation } from '@/lib/use-translation'
 import { useVoiceOptional } from '@/lib/voice-context'
 
+function activeDialog(): HTMLElement | null {
+    if (typeof document === 'undefined') return null
+    return [...document.querySelectorAll<HTMLElement>(
+        '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], dialog[open]'
+    )].at(-1) ?? null
+}
+
+/** Radix modal layers disable outside pointer events and trap focus. Keep the
+ * update action inside the active modal's DOM while retaining app context. */
+function useBannerDialog(enabled: boolean): HTMLElement | null {
+    const [target, setTarget] = useState<HTMLElement | null>(() => enabled ? activeDialog() : null)
+    useEffect(() => {
+        if (!enabled) { setTarget(null); return }
+        const update = () => setTarget(activeDialog())
+        update()
+        const observer = new MutationObserver(update)
+        observer.observe(document.body, { childList: true, subtree: true, attributes: true,
+            attributeFilter: ['role', 'data-state', 'open'] })
+        return () => observer.disconnect()
+    }, [enabled])
+    return target
+}
+
 export function PwaUpdateBanner({ topClassName }: { topClassName?: string } = {}) {
     const { t } = useTranslation()
     const { needRefresh, reload } = usePwaUpdateContext()
     const isOnline = useOnlineStatus()
     const { haptic } = usePlatform()
+    const dialog = useBannerDialog(needRefresh)
 
     if (!needRefresh) {
         return null
@@ -18,7 +44,7 @@ export function PwaUpdateBanner({ topClassName }: { topClassName?: string } = {}
         ? 'top-[calc(env(safe-area-inset-top)+0.5rem)]'
         : 'top-[calc(env(safe-area-inset-top)+2.5rem)]')
 
-    return (
+    const banner = (
         <div
             data-testid="pwa-update-banner"
             className={`fixed left-4 right-4 bg-[var(--app-secondary-bg)] border border-[var(--app-border)] rounded-lg p-4 shadow-lg z-50 ${topClass}`}
@@ -54,6 +80,7 @@ export function PwaUpdateBanner({ topClassName }: { topClassName?: string } = {}
             </details>
         </div>
     )
+    return dialog ? createPortal(banner, dialog) : banner
 }
 
 export function PwaUpdateBannerWithStatusOffset({

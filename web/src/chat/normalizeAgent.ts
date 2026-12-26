@@ -336,6 +336,8 @@ function normalizeAssistantOutput(
         localId,
         createdAt,
         model,
+        ...(asString(data.session_id ?? data.sessionId) ? { nativeSessionId: asString(data.session_id ?? data.sessionId) } : {}),
+        ...(model === '<synthetic>' || data.isApiErrorMessage || data.error || message.error ? { contextUsageEligible: false } : {}),
         role: 'agent',
         isSidechain,
         parentToolUseId,
@@ -831,7 +833,8 @@ export function normalizeAgentRecord(
             }
         }
         if (data.type === 'system' && data.subtype === 'compact_boundary') {
-            const metadata = isObject(data.compactMetadata) ? data.compactMetadata : null
+            const metadata = isObject(data.compact_metadata) ? data.compact_metadata
+                : isObject(data.compactMetadata) ? data.compactMetadata : null
             return {
                 id: messageId,
                 localId,
@@ -840,9 +843,13 @@ export function normalizeAgentRecord(
                 content: {
                     type: 'compact',
                     trigger: asString(metadata?.trigger) ?? 'auto',
-                    preTokens: asNumber(metadata?.preTokens) ?? 0
+                    preTokens: nonNegativeSafeInteger(metadata?.pre_tokens ?? metadata?.preTokens) ?? 0,
+                    postTokens: nonNegativeSafeInteger(metadata?.post_tokens ?? metadata?.postTokens),
+                    nativeSessionId: asString(data.session_id ?? data.sessionId),
+                    nativeUuid: asString(data.uuid)
                 },
-                isSidechain: false,
+                isSidechain: Boolean(data.isSidechain) || Boolean(data.parent_tool_use_id ?? data.parentToolUseId),
+                agentTimestamp: parseAgentTimestampMs(data.timestamp),
                 meta
             }
         }

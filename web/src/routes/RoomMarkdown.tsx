@@ -1,9 +1,12 @@
 import { useOpenExternalLinksInNewTab } from '@/hooks/useOpenExternalLinksInNewTab'
 import { memo, useMemo } from 'react'
-import ReactMarkdown, { type Components } from 'react-markdown'
+import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkCjkFriendly from 'remark-cjk-friendly'
 import remarkStripCjkAutolink from '@/lib/remark-strip-cjk-autolink'
+import { remarkFilePathLinks } from '@/lib/remark-file-path-links'
+import { remarkRoomFileLinks, roomFilePathFromHref } from '@/lib/remark-room-file-links'
+import { useRoomFilePreview } from '@/lib/roomFilePreview'
 
 const components: Components = {
     h1: ({ children }) => <h1 className="mb-3 mt-1 text-xl font-bold leading-tight">{children}</h1>,
@@ -26,10 +29,20 @@ const components: Components = {
 
 export const RoomMarkdown = memo(function RoomMarkdown({ text }: { text: string }) {
     const { openExternalLinksInNewTab } = useOpenExternalLinksInNewTab()
+    const openFile = useRoomFilePreview()
     const configuredComponents = useMemo<Components>(() => ({ ...components,
-        a: ({ href, children }) => href && /^(https?:\/\/|mailto:)/i.test(href)
-            ? <a href={href} target={openExternalLinksInNewTab ? '_blank' : undefined} rel="noopener noreferrer" className="font-medium text-[var(--app-link)] underline underline-offset-2 hover:opacity-80">{children}</a>
-            : <span>{children}</span>
-    }), [openExternalLinksInNewTab])
-    return <div className="max-w-full overflow-x-auto break-words"><ReactMarkdown remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkStripCjkAutolink]} skipHtml components={configuredComponents}>{text}</ReactMarkdown></div>
+        a: ({ href, children }) => {
+            const path = href && openFile ? roomFilePathFromHref(href) : null
+            if (path) return <button type="button" title={path} onClick={() => openFile!(path)} className="inline max-w-full cursor-pointer break-all border-0 bg-transparent p-0 text-left align-baseline font-medium text-[var(--app-link)] underline underline-offset-2 hover:opacity-80">{children}</button>
+            return href && /^(https?:\/\/|mailto:)/i.test(href)
+                ? <a href={href} target={openExternalLinksInNewTab ? '_blank' : undefined} rel="noopener noreferrer" className="font-medium text-[var(--app-link)] underline underline-offset-2 hover:opacity-80">{children}</a>
+                : <span>{children}</span>
+        }
+    }), [openExternalLinksInNewTab, openFile])
+    const plugins = useMemo(() => openFile
+        ? [remarkGfm, remarkCjkFriendly, remarkStripCjkAutolink, remarkFilePathLinks, remarkRoomFileLinks]
+        : [remarkGfm, remarkCjkFriendly, remarkStripCjkAutolink], [openFile])
+    return <div className="max-w-full overflow-x-auto break-words"><ReactMarkdown remarkPlugins={plugins}
+        urlTransform={href => openFile && href.startsWith('hapi-room-file:') && roomFilePathFromHref(href) ? href : defaultUrlTransform(href)}
+        skipHtml components={configuredComponents}>{text}</ReactMarkdown></div>
 })

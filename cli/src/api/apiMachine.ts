@@ -87,6 +87,8 @@ type MachineRpcHandlers = {
         { state: 'failed'; proof: RoomNativeLaunchFailureProof } |
         { state: 'bound'; receipt: RoomNativeTaskLaunchReceipt }>
     renameNativeRoomSession?: (request: RoomNativeSessionRenameRequest) => Promise<{success:true;title:string}>
+    /** Read-only: why launches failed and whether saved sessions can still be resumed (T-208). */
+    nativeRoomDiagnostics?: (request: unknown) => Promise<unknown>
     stopNativeRoomSession?: (request:RoomNativeStopRequest)=>Promise<{operationId:string;hapiSessionId:string;state:'stopped'|'unknown'}>
     purgeNativeRoomLedger?: (request: RoomNativeLedgerPurge) => Promise<{roomId:string;commandId:string;state:'complete'|'unknown';records:number}>
     stopSession: (sessionId: string) => Promise<'stopped' | 'already_gone' | 'still_alive'>
@@ -432,7 +434,7 @@ export class ApiMachineClient {
         return this.pathPolicy.isWithinSpawnRoots(resolvedCwd)
     }
 
-    setRPCHandlers({ spawnSession, launchNativeRoomTask, inspectNativeRoomTask, renameNativeRoomSession,
+    setRPCHandlers({ spawnSession, launchNativeRoomTask, inspectNativeRoomTask, renameNativeRoomSession, nativeRoomDiagnostics,
         stopSession, stopNativeRoomSession, purgeNativeRoomLedger, requestShutdown }: MachineRpcHandlers): void {
         const validateNativeIdentity = (params: unknown) => {
             const request = RoomNativeTaskDispatchSchema.parse(params)
@@ -471,6 +473,13 @@ export class ApiMachineClient {
                 return await launchNativeRoomTask(request)
             })
         }
+        if (nativeRoomDiagnostics) this.rpcHandlerManager.registerHandler(RPC_METHODS.NativeRoomDiagnostics,
+            async (params: unknown) => {
+                const scope = params as { namespace?: unknown; machineId?: unknown } | null
+                if (scope?.namespace !== this.machine.namespace || scope?.machineId !== this.machine.id)
+                    throw new Error('Native Room diagnostics namespace or machine mismatch')
+                return nativeRoomDiagnostics(params)
+            })
         if (inspectNativeRoomTask) {
             this.rpcHandlerManager.registerHandler(RPC_METHODS.InspectNativeRoomTask,
                 async (params: unknown) => {

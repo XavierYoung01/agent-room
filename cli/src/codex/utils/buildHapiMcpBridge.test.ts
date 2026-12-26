@@ -14,6 +14,7 @@ vi.mock('@/claude/utils/startHappyServer', () => ({
         harness.startOptions = options
         return {
             url: 'http://127.0.0.1:43006/',
+            bridgeTokenFile: () => '/private/hapi-mcp-test/token',
             toolNames: harness.roomTools ? ['room_read','room_post','room_create_agent','room_agent','display_media','external_write'] : options.skillLookup
                 ? ['change_title', 'display_image', 'display_video', 'display_media', 'skill_lookup']
                 : ['change_title', 'display_image', 'display_video', 'display_media'],
@@ -73,6 +74,8 @@ describe('buildHapiMcpBridge skill lookup config', () => {
             'mcp',
             '--url',
             'http://127.0.0.1:43006/',
+            '--token-file',
+            '/private/hapi-mcp-test/token',
             '--tools',
             'change_title,display_image,display_video,display_media,skill_lookup'
         ])

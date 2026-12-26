@@ -88,7 +88,7 @@ function formatCodexReviewText(review: CodexReview): string {
 
 export function getBlockPresentationTimestamp(block: VisibleChatBlock): number {
     if (visibleBlockRole(block) === 'user') {
-        return block.invokedAt ?? block.createdAt
+        return block.createdAt
     }
     if (block.kind === 'tool-group') {
         return block.tools.reduce(
@@ -962,7 +962,7 @@ export function useHappyRuntime(props: {
         // moment the user clicked the preset button.
         const sendNow = Date.now()
         const scheduledAt = resolvePendingSchedule(props.pendingScheduleRef?.current ?? null, sendNow)
-        props.onSendMessage(
+        await props.onSendMessage(
             text,
             orderedAttachments.length > 0 ? orderedAttachments : undefined,
             scheduledAt,

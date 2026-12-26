@@ -29,7 +29,8 @@ import { useTranslation } from '@/lib/use-translation'
 import { useOptionalHappyChatContext } from '@/components/AssistantChat/context'
 import { useRoomFilePreview } from '@/lib/roomFilePreview'
 import { decodeFilePathCandidateHref, decodeFilePathHref, remarkFilePathLinks } from '@/lib/remark-file-path-links'
-import { classifyNoSchemeHref } from '@/lib/markdown-href-policy'
+import { classifyNoSchemeHref, isKnownSpaHref } from '@/lib/markdown-href-policy'
+import { roomAbsoluteFilePathFromHref, roomFilePathFromHref } from '@/lib/remark-room-file-links'
 import { remarkSessionPathLinks } from '@/lib/remark-session-path-links'
 import { buildSessionReferencePath, parseSessionPathHref } from '@/lib/sessionReference'
 import { UriConfirmDialog } from '@/components/UriConfirmDialog'
@@ -547,13 +548,13 @@ function FilePathAnchor(props: ComponentPropsWithoutRef<'a'> & { filePath: strin
     const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
         anchorProps.onClick?.(event)
         if (event.defaultPrevented) return
-        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
-
-        event.preventDefault()
         if (openRoomFile) {
+            event.preventDefault()
             openRoomFile(filePath)
             return
         }
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+        event.preventDefault()
         void navigate({
             to: '/rooms',
         })
@@ -632,6 +633,7 @@ function InertMarkdownHref(props: { href: string; children?: ReactNode; classNam
 
 function A(props: ComponentPropsWithoutRef<'a'>) {
     const chat = useOptionalHappyChatContext()
+    const openRoomFile = useRoomFilePreview()
     // useContext must be called unconditionally before any early return so that
     // the Rules of Hooks are satisfied regardless of whether `filePath` is set.
     // isAllowed comes exclusively from the shared context. Every call site
@@ -643,7 +645,9 @@ function A(props: ComponentPropsWithoutRef<'a'>) {
     // Removing it requires tests that render <A> directly to wrap with
     // <UriConfirmProvider> (or supply a mock UriConfirmContext.Provider).
     const ctx = useContext(UriConfirmContext)
-    const filePath = typeof props.href === 'string' ? decodeFilePathHref(props.href) : null
+    const filePath = typeof props.href === 'string'
+        ? decodeFilePathHref(props.href) ?? (openRoomFile ? roomAbsoluteFilePathFromHref(props.href) ?? (!isKnownSpaHref(props.href) ? roomFilePathFromHref(props.href) : null) : null)
+        : null
     const candidatePath =
         typeof props.href === 'string' ? decodeFilePathCandidateHref(props.href) : null
     const targetSessionId = typeof props.href === 'string' ? parseSessionPathHref(props.href) : null

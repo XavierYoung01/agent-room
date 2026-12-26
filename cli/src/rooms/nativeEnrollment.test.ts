@@ -79,3 +79,18 @@ it('keeps Claude credential authority bound to the SDK session and store', () =>
     expect(vault.currentCredential()).toBeNull()
     expect(() => vault.inspect(valid)).toThrow()
 })
+
+it('keeps Antigravity credential authority bound to the ACP session and store', () => {
+    const agyBinding = { ...binding, provider: 'agy' as const }
+    let metadata = { startedBy: 'runner', machineId: binding.machineId,
+        agySessionId: nativeSessionKey, agyStoreFingerprint: fingerprint,
+        agyNativeIdentitySource: 'acp-session' as const }
+    const vault = new NativeRoomEnrollment(agyBinding, 'hapi-1', () => metadata)
+    const valid = { ...request(), binding: agyBinding }
+    vault.accept(valid)
+    expect(vault.canReceive(valid.credentialId)).toBe(true)
+    metadata = { ...metadata, agySessionId: crypto.randomUUID() }
+    expect(vault.canReceive(valid.credentialId)).toBe(false)
+    expect(vault.currentCredential()).toBeNull()
+    expect(() => vault.inspect(valid)).toThrow()
+})

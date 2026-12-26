@@ -35,7 +35,7 @@ export function MessageStatusIndicator(props: {
     roomRead?: { source: 'native-input' | 'mcp-result' }
 }) {
     const { t } = useTranslation()
-    if (props.roomRead && props.status !== 'failed' && props.status !== 'sending') {
+    if (props.roomRead && props.status !== 'failed' && props.status !== 'sending' && props.status !== 'uncertain') {
         const queued = props.status === 'queued' && props.roomRead.source === 'mcp-result'
         return <span role="status" aria-label={t('message.roomRead')}
             title={queued ? t('message.roomReadQueued') : t('message.roomRead')}
@@ -60,6 +60,14 @@ export function MessageStatusIndicator(props: {
         )
     }
 
+    if (props.status === 'uncertain') {
+        return <span role="status" aria-label={t('message.uncertain')}
+            title={t('message.uncertainDetail')}
+            className="inline-flex shrink-0 items-center gap-1 text-xs text-[var(--app-hint)]">
+            <ErrorIcon />{t('message.uncertain')}
+        </span>
+    }
+
     if (props.status !== 'failed') {
         return null
     }
@@ -80,4 +88,17 @@ export function MessageStatusIndicator(props: {
             ) : null}
         </span>
     )
+}
+
+
+/** Visible on touch screens too: a queue and an uncertain receipt require different explanations. */
+export function MessageDeliveryDetail(props: {
+    status?: MessageStatus
+    roomRead?: { source: 'native-input' | 'mcp-result' }
+}) {
+    const { t } = useTranslation()
+    const key = props.status === 'uncertain' ? 'message.uncertainDetail'
+        : props.status === 'queued' && props.roomRead?.source === 'mcp-result' ? 'message.roomReadQueued'
+        : props.status === 'queued' && !props.roomRead ? 'message.queuedDetail' : null
+    return key ? <p className="text-xs leading-relaxed text-[var(--app-hint)]">{t(key)}</p> : null
 }

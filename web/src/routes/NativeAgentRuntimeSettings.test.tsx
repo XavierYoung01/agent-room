@@ -62,3 +62,29 @@ it('does not keep stale Codex choices editable after native discovery fails',()=
   expect(screen.queryByRole('switch',{name:'Fast mode'})).toBeNull()
  } finally {state.codexUnavailable=false}
 })
+
+it('shows every native choice while Fable is selected and refreshes without changing model', async () => {
+    const onConfig = vi.fn()
+    const nativeRoom = vi.fn().mockResolvedValueOnce({ success: true, source: 'provider-api', models: [
+        { value: 'default', displayName: 'Default' }, { value: 'opus', displayName: 'Opus' },
+        { value: 'fable', displayName: 'Fable' }, { value: 'sonnet', displayName: 'Sonnet' },
+        { value: 'haiku', displayName: 'Haiku' }, { value: 'opus-old', displayName: 'Opus old' }
+    ] }).mockResolvedValue({ success: true, source: 'provider-api', freshness: 'live', observedAt: 1234,
+        models: [{ value: 'fable', displayName: 'Fable' }, { value: 'new-native', displayName: 'New native choice' }] })
+    const member = { id: 'model-refresh', sessionId: 'session', controlEpoch: 7, provider: 'claude',
+        session: { active: true, model: 'fable' } } as NativeRoomMember
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <NativeAgentRuntimeSettings api={{ nativeRoom, forRoomAgent: vi.fn(() => ({})) } as unknown as ApiClient}
+            roomId="room" member={member} busy={false} onConfig={onConfig} />
+    </QueryClientProvider>)
+    await screen.findByText('This Agent provides its startup model list. Live refresh becomes available after a normal session resume.')
+    fireEvent.click(screen.getByRole('combobox', { name: 'Agent model' }))
+    expect(screen.getAllByRole('option')).toHaveLength(6)
+    expect(screen.getByRole('option', { name: 'Fable' })).toHaveAttribute('aria-selected', 'true')
+    fireEvent.keyDown(screen.getByRole('listbox'), { key: 'Escape' })
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh model list' }))
+    await screen.findByText('Live native model list.')
+    fireEvent.click(screen.getByRole('combobox', { name: 'Agent model' }))
+    expect(screen.getByRole('option', { name: 'New native choice' })).toBeTruthy()
+    expect(onConfig).not.toHaveBeenCalled()
+})

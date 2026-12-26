@@ -38,7 +38,7 @@ export type RoomActorKind = z.infer<typeof RoomActorKindSchema>
 export const RoomMemberKindSchema = z.enum(['manager', 'worker'])
 export type RoomMemberKind = z.infer<typeof RoomMemberKindSchema>
 
-export const RoomProviderSchema = z.enum(['qwen', 'claude', 'codex', 'pi', 'system'])
+export const RoomProviderSchema = z.enum(['qwen', 'claude', 'codex', 'pi', 'agy', 'system'])
 export type RoomProvider = z.infer<typeof RoomProviderSchema>
 
 /** Evidence about one bound native session, never a provider-wide availability claim. */
@@ -125,7 +125,7 @@ export const RoomCreateRequestSchema = z.object({
     name: z.string().trim().min(1).max(120),
     directory: z.string().max(4096),
     arrangement: z.string().max(100_000),
-    managerProvider: z.enum(['codex', 'claude']).optional(),
+    managerProvider: z.enum(['codex', 'claude', 'agy']).optional(),
     managerMachineId: z.string().min(1).max(512).optional(),
     managerResume: z.object({nativeSessionId:z.string().uuid(),providerStoreFingerprint:z.string().regex(/^[0-9a-f]{64}$/)}).strict().optional(),
     confirmPreviousProcessEnded:z.literal(true).optional()
@@ -314,7 +314,7 @@ export type RoomScheduledReminder = z.infer<typeof RoomScheduledReminderSchema>
 
 export type RoomReminder = {
     id: string
-    kind: 'timer' | 'batch' | 'continuation'
+    kind: 'timer' | 'condition' | 'batch' | 'continuation'
     state: string
     message: string
     due_at: number
@@ -542,6 +542,22 @@ export type RoomSnapshot = {
     historicalMembers?: RoomMemberIdentity[]
     pendingDeliveries: RoomDelivery[]
     ownedCleanupPending?: Array<{ memberId: string; displayName: string }>
+}
+
+export const RoomEventHistoryQuerySchema = z.object({
+    beforeSeq: z.coerce.number().int().positive().optional(),
+    limit: z.coerce.number().int().min(1).max(ROOM_EVENT_PAGE_MAX).default(100)
+}).strict()
+
+export type RoomEventHistoryPage = {
+    events: RoomEvent[]
+    nextBeforeSeq: number | null
+    nextAfterSeq: number
+}
+
+export type RoomInboxMessage = Pick<RoomEvent, 'id' | 'seq' | 'createdAt'> & {
+    actor: Pick<RoomActor, 'displayName'>
+    payload: { text: string }
 }
 
 export const RoomEventPageQuerySchema = z.object({

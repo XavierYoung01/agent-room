@@ -2,7 +2,7 @@ import { notifyRunnerSessionStarted } from '@/runner/controlClient';
 import { confirmPiRoomStartup } from './roomStartup';
 import { loadPiRoomProfile, findPiRoomSession, writePrivateJson } from './roomProfile';
 import { RoomNativeTaskProcessBindingSchema } from '@hapi/protocol/roomAgentPolicy';
-import { NATIVE_ROOM_INSTRUCTIONS } from '@/rooms/nativeInstructions';
+import { NATIVE_ROOM_INSTRUCTIONS, NATIVE_ROOM_PROTOCOL_VERSION } from '@/rooms/nativeInstructions';
 import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -130,7 +130,7 @@ function formatPiFileNotice(path: string): string {
 function formatPiTextAttachments(attachments: AttachmentMetadata[] | undefined): string {
     if (!attachments) return '';
     return attachments
-        .filter((attachment) => !attachment.mimeType.toLowerCase().startsWith('image/'))
+        .filter((attachment) => attachment.nativeRoomAttachment || !attachment.mimeType.toLowerCase().startsWith('image/'))
         .map((attachment) => formatPiFileNotice(attachment.path))
         .join('\n');
 }
@@ -167,7 +167,7 @@ export async function preparePiUserMessage(
     let totalImageBytes = 0;
 
     for (const attachment of attachments ?? []) {
-        if (!attachment.mimeType.toLowerCase().startsWith('image/')) continue;
+        if (attachment.nativeRoomAttachment || !attachment.mimeType.toLowerCase().startsWith('image/')) continue;
         try {
             const uploadPath = attachment.path;
             if (!options.authorizeImagePath(uploadPath)) {
@@ -596,7 +596,7 @@ export async function runPi(opts: {
                         : { clearQueuedThinkingGrace: true },
                 );
             }
-            void handlePiSpecialCommand(dequeued.command)
+            void handlePiSpecialCommand(dequeued.command, dequeued.localId)
                 .catch((error) => {
                     // All known command failures surface as events inside
                     // handlePiSpecialCommand; this catch only guards against
@@ -646,6 +646,7 @@ export async function runPi(opts: {
         nativeReported = true;
         const metadata = await confirmPiRoomStartup(apiSession, piSession, roomProfile);
         piSession.expectedNativeSessionId = metadata.piSessionId;
+        apiSession.updateMetadata(meta => ({ ...meta, nativeRoomProtocolVersion: NATIVE_ROOM_PROTOCOL_VERSION }));
         // Name the new session without starting a model turn; Pi persists its journal on first user input.
         if (!opts.resumeSessionId) await sendPiRpcAndWait(piSession,transport,{type:'set_session_name',name:'Agent'});
         if (!await apiSession.flushMetadata()) throw new Error('Pi native identity was not acknowledged by Hub');
@@ -994,7 +995,7 @@ export async function runPi(opts: {
     // typed in web would otherwise fall through to the LLM as plain text and
     // silently do nothing. Intercept the subset HAPI can translate to Pi RPC
     // (compact/session/model/help) and make terminal-only commands explicit.
-    const handlePiSpecialCommand = async (command: PiSpecialCommand): Promise<void> => {
+    const handlePiSpecialCommand = async (command: PiSpecialCommand, localId?: string): Promise<void> => {
         const sendEvent = (message: string): void => {
             piSession.sendSessionEvent({ type: 'message', message });
         };
@@ -1072,6 +1073,14 @@ export async function runPi(opts: {
                 return;
             }
             case 'compact': {
+                const nativeId = apiSession.nativeRoomEnrollment ? apiSession.getMetadata()?.piSessionId : undefined;
+                const publishCompact = (state: 'running' | 'completed' | 'failed' | 'unconfirmed') => {
+                    if (!localId || !nativeId) return;
+                    const receipt = { localId, nativeSessionId: nativeId, state, observedAt: Date.now() };
+                    apiSession.updateMetadata(meta => ({...meta, nativeRoomCompaction: receipt,
+                        ...(state === 'completed' ? {nativeRoomContext: null} : {})}));
+                };
+                publishCompact('running');
                 // A compaction run can take minutes without any Pi streaming
                 // event, so mark the session as thinking for the duration;
                 // the 15s queued-thinking grace alone would let the web show
@@ -1103,6 +1112,7 @@ export async function runPi(opts: {
                         }
                     }, { poisonOnError: (error) => error instanceof PiRpcTimeoutError });
                     if (data === null) {
+                        publishCompact('failed');
                         // Cancelled by Abort before the RPC was issued;
                         // nothing ran, so there is nothing to report.
                         return;
@@ -1114,6 +1124,7 @@ export async function runPi(opts: {
                     // line; the token delta rides on the same event.
                     const parsed = PiCompactResultSchema.safeParse(data);
                     const result = parsed.success ? parsed.data : {};
+                    publishCompact(parsed.success ? 'completed' : 'unconfirmed');
                     if (result.summary) {
                         piSession.sendSessionEvent({
                             type: 'compact-summary',
@@ -1145,9 +1156,11 @@ export async function runPi(opts: {
                         // may still be compacting while model switches, steers,
                         // and history mutations can no longer run. Fail the
                         // session instead of reopening the prompt FIFO.
+                        publishCompact('unconfirmed');
                         failNativeStartup(new Error(`Pi compaction outcome is indeterminate: ${error.message}`));
                         return;
                     }
+                    publishCompact('failed');
                     const detail = errorDetail(error);
                     if (/cancell?ed/i.test(detail)) {
                         // Interrupted by the Abort action: Pi already emitted

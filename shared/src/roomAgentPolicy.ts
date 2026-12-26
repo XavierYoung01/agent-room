@@ -1,7 +1,8 @@
 import { isAbsolute, relative } from 'node:path'
 import { z } from 'zod'
 import { PiConnectionSchema } from './piConnection'
-export const RoomNativeProviderSchema = z.enum(['claude', 'codex', 'pi'])
+export const ROOM_CLAUDE_CREATION_DEFAULTS = { model: 'opus', effort: 'medium' } as const
+export const RoomNativeProviderSchema = z.enum(['claude', 'codex', 'pi', 'agy'])
 export type RoomNativeProvider = z.infer<typeof RoomNativeProviderSchema>
 
 /** Lifecycle is deliberately independent of how a provider session was acquired. */
@@ -63,7 +64,11 @@ export const RoomTaskAgentRequestSchema = z.object({
     objective: z.string().trim().min(1).max(20_000).default('Task Agent'),
     expectedOutput: z.string().trim().max(2_000).default(''),
     maxTokens: z.number().int().positive().max(100_000_000).optional(),
-    displayName: z.string().trim().min(1).max(80).optional()
+    displayName: z.string().trim().min(1).max(80).optional(),
+    /** Chosen from the native catalog (room_models); applied in the same call that sets the Room defaults at first enrollment.
+     * Not stored: it is part of request_hash, so the same commandId with other values conflicts. */
+    model: z.string().trim().min(1).max(256).optional(),
+    effort: z.string().trim().min(1).max(64).optional()
 }).strict()
 export type RoomTaskAgentRequest = z.infer<typeof RoomTaskAgentRequestSchema>
 export type RoomTaskAgentInput = z.input<typeof RoomTaskAgentRequestSchema>
@@ -146,7 +151,7 @@ export const RoomNativeTaskLaunchReceiptSchema = z.object({
 export type RoomNativeTaskLaunchReceipt = z.infer<typeof RoomNativeTaskLaunchReceiptSchema>
 
 export const RoomNativeLaunchFailureProofSchema = RoomNativeTaskLaunchReceiptSchema.extend({
-    reason: z.literal('verified_exit')
+    reason: z.enum(['not_started', 'verified_exit'])
 }).strict()
 export type RoomNativeLaunchFailureProof = z.infer<typeof RoomNativeLaunchFailureProofSchema>
 export const RoomNativeInitialFailureProofSchema = RoomNativeTaskProcessBindingSchema.omit({ resume: true }).extend({
@@ -318,13 +323,13 @@ export function adviseRoomTaskRoute(input: {
 
 export const RoomNativeSavedQuerySchema = z.object({
     namespace: z.string().min(1).max(512), machineId: z.string().min(1).max(512),
-    provider: z.enum(['claude','codex']), workspace: z.string().min(1).max(4096),
+    provider: z.enum(['claude','codex','agy']), workspace: z.string().min(1).max(4096),
     offset: z.number().int().min(0).max(10_000).default(0),
     nativeSessionId:z.string().uuid().optional()
 }).strict()
 export type RoomNativeSavedQuery = z.infer<typeof RoomNativeSavedQuerySchema>
 export const RoomNativeSavedResultSchema = z.object({
-    sessions: z.array(z.object({ provider: z.enum(['claude','codex']), nativeSessionId: z.string().uuid(),
+    sessions: z.array(z.object({ provider: z.enum(['claude','codex','agy']), nativeSessionId: z.string().uuid(),
         providerStoreFingerprint: z.string().regex(/^[0-9a-f]{64}$/), workspace: z.string(),
         title: z.string(), modifiedAt: z.number(), usage:z.enum(['in_use','not_detected','unknown']).optional() })).max(50),
     nextOffset: z.number().int().nullable()
@@ -351,6 +356,8 @@ export const RoomNativeStopResultSchema = z.object({
 /** Only native control responses; never a guessed model/effort preset. */
 export const RoomClaudeModelsResultSchema = z.object({
     success: z.literal(true), source: z.literal('provider-api'),
+    freshness: z.enum(['live', 'startup']).optional(),
+    observedAt: z.number().int().positive().optional(),
     models: z.array(z.object({ value:z.string().min(1).max(256), displayName:z.string().max(512),
         resolvedModel:z.string().max(256).optional(), supportsEffort:z.boolean().optional(),
         supportedEffortLevels:z.array(z.string().min(1).max(64)).max(32).optional()

@@ -284,12 +284,14 @@ export function HappyComposer(props: {
     allowSendWhenInactive?: boolean
     /** Room owns attachment, schedule and Session mention actions. */
     roomMode?: boolean
+    showAttachments?: boolean
     thinking?: boolean
     agentState?: AgentState | null
     backgroundTaskCount?: number
     contextSize?: number
     contextCacheRead?: number
     contextWindow?: number | null
+    contextStatus?: 'after-compaction' | 'pending'
     /** Model for the context-window heuristic; see StatusBar.contextModel. */
     contextModel?: string | null
     controlledByUser?: boolean
@@ -387,6 +389,7 @@ export function HappyComposer(props: {
         contextSize,
         contextCacheRead,
         contextWindow,
+        contextStatus,
         contextModel,
         controlledByUser = false,
         concurrentClients = false,
@@ -1326,8 +1329,9 @@ export function HappyComposer(props: {
     }, [])
 
     const handlePaste = useCallback(async (e: ReactClipboardEvent<HTMLTextAreaElement | HTMLDivElement>) => {
+        if (props.roomMode && !props.showAttachments) return
         const files = Array.from(e.clipboardData?.files || [])
-        const imageFiles = files.filter(file => file.type.startsWith('image/'))
+        const imageFiles = props.showAttachments ? files : files.filter(file => file.type.startsWith('image/'))
 
         if (imageFiles.length === 0) return
 
@@ -1350,7 +1354,7 @@ export function HappyComposer(props: {
         } catch (error) {
             console.error('Error adding pasted image:', error)
         }
-    }, [api, pendingSchedule])
+    }, [api, pendingSchedule, props.roomMode, props.showAttachments])
 
     // Opens (or closes) the settings sheet. `section` anchors the sheet to a
     // single section ('model' / 'effort'); the gear passes nothing = full sheet.
@@ -2131,6 +2135,8 @@ export function HappyComposer(props: {
                         contextSize={contextSize}
                         contextCacheRead={contextCacheRead}
                         contextWindow={contextWindow}
+                        contextStatus={contextStatus}
+                        contextWindowReportedOnly={props.roomMode}
                         contextModel={contextModel}
                         model={model}
                         modelReasoningEffort={modelReasoningEffort}
@@ -2264,7 +2270,7 @@ export function HappyComposer(props: {
                         </div>
 
                         <ComposerButtons
-                            showAttachment={!props.roomMode}
+                            showAttachment={props.showAttachments ?? !props.roomMode}
                             canSend={canSend}
                             controlsDisabled={controlsDisabled}
                             showSettingsButton={showSettingsButton}
@@ -2299,11 +2305,11 @@ export function HappyComposer(props: {
                             onSchedule={props.roomMode ? undefined : handleUserSchedule}
                             onClearSchedule={props.roomMode ? undefined : onUserClearSchedule}
                             hasAttachments={blocksScheduling}
-                            modelValueLabel={modelValueLabel}
+                            modelValueLabel={props.onOpenSettings ? undefined : modelValueLabel}
                             modelValueDisabled={modelEffortControlsDisabled}
                             modelValueOpen={showSettings && settingsSection !== 'effort'}
                             onModelValueToggle={handleModelValueToggle}
-                            effortValueLabel={effortValueLabel}
+                            effortValueLabel={props.onOpenSettings ? undefined : effortValueLabel}
                             effortValueDisabled={modelEffortControlsDisabled}
                             effortValueOpen={showSettings && settingsSection !== 'model'}
                             onEffortValueToggle={handleEffortValueToggle}

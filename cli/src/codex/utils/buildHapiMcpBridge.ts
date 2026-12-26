@@ -89,6 +89,8 @@ export async function buildHapiMcpBridge(
         'mcp',
         '--url',
         happyServer.url,
+        '--token-file',
+        happyServer.bridgeTokenFile(),
         '--tools',
         happyServer.toolNames.join(',')
     ]);

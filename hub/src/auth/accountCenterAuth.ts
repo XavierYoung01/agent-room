@@ -6,7 +6,7 @@ const deriveKey = promisify(pbkdf2)
 
 export const AGENT_ROOM_SERVICE = 'agent_room'
 export const AGENT_ROOM_SESSION_COOKIE = 'agent_room_session'
-export const AGENT_ROOM_SESSION_SECONDS = 12 * 60 * 60
+export const AGENT_ROOM_SESSION_SECONDS = 30 * 24 * 60 * 60
 
 type AccountRow = {
     id: string
@@ -19,7 +19,7 @@ export type AccountIdentity = {
     username: string
 }
 
-function digestToken(token: string): string {
+export function digestToken(token: string): string {
     return createHash('sha256').update(token).digest('hex')
 }
 
@@ -50,6 +50,11 @@ async function verifyPassword(password: string, stored: string): Promise<boolean
     }
 }
 
+// Unknown, locked or unauthorized usernames still pay one PBKDF2 at Account
+// Center's current cost (600k rounds), so response time does not reveal which
+// usernames have Agent Room access. The random hash never matches a password.
+const UNKNOWN_ACCOUNT_PASSWORD_HASH = `pbkdf2_sha256$600000$${randomBytes(16).toString('hex')}$${randomBytes(32).toString('hex')}`
+
 function withDatabase<T>(path: string, readonly: boolean, operation: (db: Database) => T): T {
     // SQLite readonly handles cannot attach a WAL index when the writer has
     // removed the last -shm file. Open the existing account DB read/write, then
@@ -64,6 +69,20 @@ function withDatabase<T>(path: string, readonly: boolean, operation: (db: Databa
     } finally {
         db.close()
     }
+}
+
+/**
+ * Account JWTs stay valid only while their bound browser session exists, so a
+ * logout or access revocation ends them before JWT expiry. Tokens without an
+ * account id (CLI access token, Telegram) are not account sessions.
+ */
+export function isAccountJwtSessionActive(
+    accountAuth: AccountCenterAuth | null | undefined,
+    claims: { aid?: string, sid?: string }
+): boolean {
+    if (!claims.aid) return true
+    if (!claims.sid || !accountAuth) return false
+    return accountAuth.userForSessionHash(claims.sid)?.id === claims.aid
 }
 
 export class AccountCenterAuth {
@@ -98,7 +117,11 @@ export class AccountCenterAuth {
               AND a.service = ? AND a.enabled = 1
             LIMIT 1
         `).get(normalized, AGENT_ROOM_SERVICE) as AccountRow | null)
-        if (!row || !await verifyPassword(password, row.pw_hash)) return null
+        if (!row) {
+            await verifyPassword(password, UNKNOWN_ACCOUNT_PASSWORD_HASH)
+            return null
+        }
+        if (!await verifyPassword(password, row.pw_hash)) return null
         return { id: row.id, username: row.username }
     }
 
@@ -128,7 +151,11 @@ export class AccountCenterAuth {
 
     userForSession(token: string): AccountIdentity | null {
         if (!token) return null
-        const tokenHash = digestToken(token)
+        return this.userForSessionHash(digestToken(token))
+    }
+
+    userForSessionHash(tokenHash: string): AccountIdentity | null {
+        if (!/^[a-f0-9]{64}$/.test(tokenHash)) return null
         const session = withDatabase(this.sessionDbPath, false, (db) => db.query(`
             SELECT account_user_id
             FROM room_web_sessions
@@ -137,7 +164,11 @@ export class AccountCenterAuth {
         `).get(tokenHash, this.now()) as { account_user_id: string } | null)
         if (!session) return null
         const user = this.authorizeUser(session.account_user_id)
-        if (!user) this.deleteSession(token)
+        if (!user) {
+            withDatabase(this.sessionDbPath, false, (db) => {
+                db.prepare('DELETE FROM room_web_sessions WHERE token_hash = ?').run(tokenHash)
+            })
+        }
         return user
     }
 

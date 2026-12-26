@@ -2,7 +2,7 @@ import { getReasoningStreamId, isCompactionCommandContent } from '@hapi/protocol
 import type { ApiClient } from '@/api/client'
 import { normalizeDecryptedMessage } from '@/chat/normalize'
 import type { DecryptedMessage, MessageStatus, MessagesResponse } from '@/types/api'
-import { isQueuedForInvocation, mergeMessages } from '@/lib/messages'
+import { isPassiveRoomNotice, isQueuedForInvocation, isUserMessage, mergeMessages } from '@/lib/messages'
 
 export type MessageViewMode = 'tail' | 'history'
 
@@ -38,13 +38,14 @@ export type MessageWindowState = {
     tailRevision: number
 }
 
-export const VISIBLE_WINDOW_SIZE = 400
-export const HISTORY_WINDOW_SIZE = 600
+export const VISIBLE_WINDOW_SIZE = 800
+export const HISTORY_WINDOW_SIZE = 1200
 export const INITIAL_PAGE_SIZE = 20
 const AGENT_RUN_WINDOW_SIZE = 800
-const OLDER_LOAD_WINDOW_SIZE = 800
+const OLDER_LOAD_WINDOW_SIZE = 1200
 const PAGE_SIZE = 200
 const CACHED_REENTRY_PAGE_SIZE = 20
+const INITIAL_CONTEXT_USER_TARGET = 20
 
 type MessagePosition = {
     at: number
@@ -86,7 +87,7 @@ const appliedRewindLocalIds = new Map<string, Set<string>>()
 
 const NOTIFY_THROTTLE_MS = 150
 const PERSIST_THROTTLE_MS = 200
-const STORAGE_KEY_PREFIX = 'hapi:message-window:v2:'
+const STORAGE_KEY_PREFIX = 'hapi:message-window:v3:'
 const pendingNotifySessionIds = new Set<string>()
 const pendingPersistSessionIds = new Set<string>()
 let notifyRafId: ReturnType<typeof requestAnimationFrame> | null = null
@@ -355,7 +356,7 @@ function deriveSeqBounds(messages: DecryptedMessage[]): { oldestSeq: number | nu
 
 function messagePosition(message: DecryptedMessage): MessagePosition | null {
     return typeof message.seq === 'number'
-        ? { at: message.invokedAt ?? message.createdAt, seq: message.seq }
+        ? { at: message.createdAt, seq: message.seq }
         : null
 }
 
@@ -510,7 +511,11 @@ function trimPreservingQueued(
 }
 
 function isPinnedQueuedMessage(message: DecryptedMessage): boolean {
-    return isQueuedForInvocation(message) && !isCompactionCommandContent(message.content)
+    // The history API also attaches indeterminate input outside the fetched
+    // range. Keep it visible and out of pagination cursors just like queued
+    // input; its lack of confirmation must not make the record disappear.
+    return isUserMessage(message) && message.invokedAt === null && message.status !== 'failed'
+        && !isCompactionCommandContent(message.content)
 }
 
 function oldestTimelinePosition(messages: DecryptedMessage[]): MessagePosition | null {
@@ -691,14 +696,25 @@ async function fillSparseLatestWindow(
 ): Promise<void> {
     let page = latest.page
     let remaining = VISIBLE_WINDOW_SIZE - initialLimit
-    // Raw tools/usage rows can fill a page but render as one activity card.
-    // Complete a small recent context automatically, without walking the log.
+    const snapshotHead = pagePosition(page.snapshotHeadAt, page.snapshotHeadSeq)
+        ?? derivePosition(latest.messages.filter(message => !isPinnedQueuedMessage(message)), 'newest')
+    // A dense tool transcript can have an assistant reply in its latest twenty
+    // raw rows while all recent owner inputs sit in earlier pages. Fill useful
+    // conversation context, bounded by the same tail budget, after first paint.
     while (page.hasMore && remaining > 0 && isCurrentTailSync(sessionId, generation)) {
         const state = getState(sessionId)
-        if (state.viewMode !== 'tail' || state.requiresLatestReset || state.messages.some(message => {
-            const normalized = normalizeDecryptedMessage(message)
-            return normalized?.role === 'agent' && normalized.content.some(part => part.type === 'text' && part.text.trim())
-        })) return
+        if (state.viewMode !== 'tail' || state.requiresLatestReset) return
+        const coverageStart = pagePosition(page.nextBeforeAt, page.nextBeforeSeq)
+        const userCount = state.messages.filter(message => {
+            if (!isUserMessage(message) || isPinnedQueuedMessage(message) || isPassiveRoomNotice(message)
+                || message.status === 'failed') return false
+            const position = messagePosition(message)
+            // REST also attaches old pending evidence outside its page. Only
+            // inputs in the fetched continuous range count toward the target.
+            return position !== null && coverageStart !== null && snapshotHead !== null
+                && comparePosition(position, coverageStart) >= 0 && comparePosition(position, snapshotHead) <= 0
+        }).length
+        if (userCount >= INITIAL_CONTEXT_USER_TARGET) return
         const before = pagePosition(page.nextBeforeAt, page.nextBeforeSeq)
         if (!before) return
         const limit = Math.min(PAGE_SIZE, remaining)
@@ -1041,6 +1057,10 @@ export async function fetchOlderMessages(
     const generation = initial.olderGeneration + 1
     updateState(sessionId, (previous) => buildState(previous, {
         olderGeneration: generation,
+        // Loading an older page is itself history navigation. Consumers such
+        // as the outline need not scroll the transcript, so viewport geometry
+        // cannot be relied on to protect the prepend from a tail heartbeat.
+        viewMode: 'history',
         isLoadingMore: true,
         warning: null
     }))

@@ -1,7 +1,7 @@
 import type { MiddlewareHandler } from 'hono'
 import { z } from 'zod'
 import { jwtVerify } from 'jose'
-import type { AccountCenterAuth } from '../../auth/accountCenterAuth'
+import { isAccountJwtSessionActive, type AccountCenterAuth } from '../../auth/accountCenterAuth'
 
 export type WebAppEnv = {
     Variables: {
@@ -14,7 +14,8 @@ export type WebAppEnv = {
 const jwtPayloadSchema = z.object({
     uid: z.number(),
     ns: z.string(),
-    aid: z.string().optional()
+    aid: z.string().optional(),
+    sid: z.string().optional()
 })
 
 export function createAuthMiddleware(
@@ -43,8 +44,8 @@ export function createAuthMiddleware(
             if (!parsed.success) {
                 return c.json({ error: 'Invalid token payload' }, 401)
             }
-            if (parsed.data.aid && !accountAuth?.authorizeUser(parsed.data.aid)) {
-                return c.json({ error: 'Account access has been revoked' }, 401)
+            if (!isAccountJwtSessionActive(accountAuth, parsed.data)) {
+                return c.json({ error: 'Account session has ended' }, 401)
             }
 
             c.set('userId', parsed.data.uid)

@@ -14,6 +14,7 @@ import { codexHome, saveRuntime, runtimeDirectory, runtimeAuthHash, findColdBind
 import { startCodexGateway, record, string, type Envelope } from './gateway';
 import { resolveSharedCodex, sharedLaunchConfig, initializeSharedClient, checkSharedCapabilities, type SharedLaunchOptions } from './launch';
 import { SharedCodexRoot } from './root';
+import { resumeThread } from './limits';
 import { assertRoomProtocolResumeIsCold } from './roomProtocol';
 
 /** Ready only after the HAPI row and exact native thread are durably bound. */
@@ -108,7 +109,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
                 try {
                     await initializeSharedClient(control);
                     // Roots remain loaded by their independent side-clients.
-                    for (const [threadId, root] of roots) await control.request('thread/resume', root.config({ threadId }));
+                    for (const [threadId, root] of roots) await resumeThread(p => control.request('thread/resume', p), root.config({ threadId }));
                     return;
                 } catch (error) {
                     logger.debug('[Codex shared] control reconnect', error);
@@ -211,7 +212,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
         // new-thread subscription. Subscribe once without changing settings.
         // Native resume reloads persisted instructions when overrides are absent.
         // A second subscription must preserve the Room rules and MCP bridge too.
-        await control.request('thread/resume', root.config({ threadId }));
+        await resumeThread(p => control.request('thread/resume', p), root.config({ threadId }));
         await root.activate(initialOptions);
         await root.session.flush();
         await persist();
@@ -383,7 +384,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
             const params = root.config({ ...launch.threadParams, threadId });
             let response: Record<string, unknown>;
             try {
-                response = record(await root.client.request('thread/resume', params));
+                response = record(await resumeThread(p => root.client.request('thread/resume', p), params));
             } catch (error) {
                 // Reopening a HAPI binding also restores its native archive.
                 // Only retry an explicit archived rejection, never a transport
@@ -391,7 +392,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
                 if (!(options.existingSessionId || process.env.HAPI_NATIVE_ROOM_BINDING) || !(error instanceof Error)
                     || !error.message.startsWith(`session ${threadId} is archived.`)) throw error;
                 await root.client.request('thread/unarchive', { threadId });
-                response = record(await root.client.request('thread/resume', params));
+                response = record(await resumeThread(p => root.client.request('thread/resume', p), params));
             }
             await bind(root, response, false, options);
         } else root = await create('thread/start', { ...launch.threadParams, cwd: launch.cwd }, undefined, options);

@@ -167,3 +167,35 @@ it('posts an independent report after create timeout, retaining the exact creati
   expect(requests[2].body.commandId).toBe(requests[0].body.commandId)
  }finally{await client.close();await server.close();rmSync(dir,{recursive:true,force:true})}
 })
+
+describe('Room tools for choosing a model and effort (T-189)', () => {
+ const open = async (seen:Array<{url:string;body:any}>) => {
+  const server=createRoomMcpServer('http://private','room_fixture',false,async(url,init)=>{seen.push({url:String(url),body:init?.body?JSON.parse(String(init.body)):null});return Response.json({ok:true})})
+  const client=new Client({name:'models-test',version:'1'});const [a,b]=InMemoryTransport.createLinkedPair()
+  await Promise.all([server.connect(a),client.connect(b)])
+  return {server,client}
+ }
+ const outcome=(client:Client,name:string,args:Record<string,unknown>)=>client.callTool({name,arguments:args}).then(result=>result.isError?'error':'ok',()=>'error')
+ it('lists room_models and sends model and effort to the Hub through room_create_agent',async()=>{
+  const seen:Array<{url:string;body:any}>=[];const {server,client}=await open(seen)
+  try {
+   const tools=(await client.listTools()).tools
+   expect(tools.some(tool=>tool.name==='room_models')).toBe(true)
+   expect(Object.keys(tools.find(tool=>tool.name==='room_create_agent')!.inputSchema.properties!)).toEqual(expect.arrayContaining(['model','effort']))
+   expect(await outcome(client,'room_models',{provider:'codex'})).toBe('ok')
+   expect(seen[0]!.url).toBe('http://private/api/room-tools/models?provider=codex')
+   expect(await outcome(client,'room_models',{})).toBe('ok')
+   expect(seen[1]!.url).toBe('http://private/api/room-tools/models')
+   expect(await outcome(client,'room_create_agent',{provider:'claude',workspace:'/tmp',model:'opus',effort:'max'})).toBe('ok')
+   expect(seen[2]!.body).toMatchObject({provider:'claude',model:'opus',effort:'max'})
+  } finally { await client.close(); await server.close() }
+ })
+ it('refuses an unknown room_create_agent argument instead of silently dropping it',async()=>{
+  const seen:Array<{url:string;body:any}>=[];const {server,client}=await open(seen)
+  try {
+   expect(await outcome(client,'room_create_agent',{provider:'claude',workspace:'/tmp',reasoningEffort:'high'})).toBe('error')
+   expect(await outcome(client,'room_models',{model:'opus'})).toBe('error')
+   expect(seen).toEqual([])
+  } finally { await client.close(); await server.close() }
+ })
+})

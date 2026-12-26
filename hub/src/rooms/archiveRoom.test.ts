@@ -6,6 +6,58 @@ function fixture(){const db=new Database(':memory:');db.exec("CREATE TABLE sessi
 function agent(roomId=room.id,name='Alex'){const r=store.native.reservePermanentAgent('test',roomId,1,{commandId:crypto.randomUUID(),role:name==='Manager'?'manager':'worker',displayName:name,provider:'codex',workspace:'/tmp',machineId:'machine',contextPolicy:{mode:'off'}}).reservation;store.native.markLaunchStarted(roomId,r.commandId);const receipt={roomId,commandId:r.commandId,memberId:r.memberId,launchNonce:r.launchNonce,provider:'codex' as const,nativeSessionKey:crypto.randomUUID(),providerStoreFingerprint:'a'.repeat(64),hapiSessionId:crypto.randomUUID(),machineId:'machine',runnerGeneration:'r1'};db.prepare('INSERT INTO sessions VALUES(?,?,?,?)').run(receipt.hapiSessionId,'test','machine',JSON.stringify({startedBy:'runner',machineId:'machine',codexSessionId:receipt.nativeSessionKey,codexStoreFingerprint:receipt.providerStoreFingerprint,capabilities:{concurrentClients:true}}));store.native.bindTaskSession('test',receipt);const issued=store.prepareNativeTaskEnrollment('test',roomId,r.commandId);store.activateNativeTaskEnrollment('test',roomId,r.commandId,issued.credentialId,issued.token,receipt.hapiSessionId,'r1');return {r,receipt}}
 return {db,store,room,agent,input:{commandId:crypto.randomUUID(),confirmation:'Private'}}}
 describe('Room archive pauses native Agents',()=>{
+ it('uses the exact completed receipt for an offline Agent and still asks Runner to confirm Stop',async()=>{const f=fixture();try{
+  const a=f.agent(f.room.id,'Manager');
+  f.db.prepare("UPDATE room_native_task_reservations SET state='completed' WHERE room_id=? AND command_id=?")
+   .run(f.room.id,a.r.commandId);
+  f.db.prepare("UPDATE room_members SET state='offline' WHERE room_id=? AND id=?").run(f.room.id,a.r.memberId);
+  const calls:any[]=[];
+  const result=await archiveRoomWithPausedAgents(f.store,'test',f.room.id,1,f.input,
+   {stopNativeRoomSession:async request=>{calls.push(request);return {operationId:request.operationId,
+    hapiSessionId:request.hapiSessionId,state:'stopped' as const}}});
+  expect(result.archiveState).toBe('archived');
+  expect(calls).toHaveLength(1);
+  expect(calls[0].hapiSessionId).toBe(a.receipt.hapiSessionId);
+  expect(calls[0].launch.commandId).toBe(a.r.commandId);
+ }finally{f.db.close()}});
+ it('inspects an old unknown resume before archiving without replaying the launch',async()=>{const f=fixture();try{
+  const a=f.agent(f.room.id,'Manager');
+  let stops=0,inspections=0;
+  const stop=async(request:any)=>{stops++;return {operationId:request.operationId,hapiSessionId:request.hapiSessionId,state:'stopped' as const}};
+  await archiveRoomWithPausedAgents(f.store,'test',f.room.id,1,f.input,{stopNativeRoomSession:stop});
+  f.store.restoreRoom('test',f.room.id,1,crypto.randomUUID());
+  const resume=f.store.native.reservePermanentResume('test',f.room.id,1,a.r.memberId,crypto.randomUUID(),1).reservation;
+  f.store.native.markLaunchStarted(f.room.id,resume.commandId);
+  f.store.native.markLaunchUnknown(f.room.id,resume.commandId);
+  const result=await archiveRoomWithPausedAgents(f.store,'test',f.room.id,1,
+   {...f.input,commandId:crypto.randomUUID()},
+   {stopNativeRoomSession:stop,inspectNativeRoomTask:async request=>{
+    inspections++;
+    expect(request.commandId).toBe(resume.commandId);
+    return {state:'failed' as const,proof:{...a.receipt,commandId:resume.commandId,
+     launchNonce:resume.launchNonce,runnerGeneration:'r2',reason:'verified_exit' as const}};
+   }});
+  expect(result.archiveState).toBe('archived');
+  expect(inspections).toBe(1);
+  expect(stops).toBe(1);
+  expect(f.store.native.getReservation('test',f.room.id,resume.commandId)?.state).toBe('failed');
+ }finally{f.db.close()}});
+ it('keeps an unconfirmed launch fenced and returns a retryable archive state',async()=>{const f=fixture();try{
+  const a=f.agent(f.room.id,'Manager');
+  await archiveRoomWithPausedAgents(f.store,'test',f.room.id,1,f.input,{stopNativeRoomSession:async request=>
+   ({operationId:request.operationId,hapiSessionId:request.hapiSessionId,state:'stopped' as const})});
+  f.store.restoreRoom('test',f.room.id,1,crypto.randomUUID());
+  const resume=f.store.native.reservePermanentResume('test',f.room.id,1,a.r.memberId,crypto.randomUUID(),1).reservation;
+  f.store.native.markLaunchStarted(f.room.id,resume.commandId);
+  f.store.native.markLaunchUnknown(f.room.id,resume.commandId);
+  const result=await archiveRoomWithPausedAgents(f.store,'test',f.room.id,1,
+   {...f.input,commandId:crypto.randomUUID()},
+   {stopNativeRoomSession:async()=>{throw Error('must not stop')},
+    inspectNativeRoomTask:async()=>({state:'unknown_attempt' as const})});
+  expect(result.archiveState).toBe('waiting');
+  expect(result.pendingAgents).toEqual([{memberId:a.r.memberId,displayName:'Manager',state:'launch-unconfirmed'}]);
+  expect(f.store.getSnapshot('test',f.room.id).room.lifecycleState).toBe('active');
+ }finally{f.db.close()}});
  it('can archive again after an exact failed resume is settled, without repeating Stop',async()=>{const f=fixture();try{
   const a=f.agent(f.room.id,'Manager');let stops=0;
   const engine={stopNativeRoomSession:async(request:any)=>{stops++;return {operationId:request.operationId,hapiSessionId:request.hapiSessionId,state:'stopped' as const}}};
@@ -14,7 +66,7 @@ describe('Room archive pauses native Agents',()=>{
   const resume=f.store.native.reservePermanentResume('test',f.room.id,1,a.r.memberId,crypto.randomUUID(),1).reservation;
   f.store.native.markLaunchStarted(f.room.id,resume.commandId);f.store.native.markLaunchUnknown(f.room.id,resume.commandId);
   const next={...f.input,commandId:crypto.randomUUID()};
-  await expect(archiveRoomWithPausedAgents(f.store,'test',f.room.id,1,next,engine)).rejects.toThrow('attested launch receipt');
+  expect((await archiveRoomWithPausedAgents(f.store,'test',f.room.id,1,next,engine)).archiveState).toBe('waiting');
   f.store.native.settleExitedResume('test',{...a.receipt,commandId:resume.commandId,launchNonce:resume.launchNonce,runnerGeneration:'r2',reason:'verified_exit'});
   expect((await archiveRoomWithPausedAgents(f.store,'test',f.room.id,1,next,engine)).archiveState).toBe('archived');
   expect(stops).toBe(1);

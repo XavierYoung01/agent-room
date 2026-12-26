@@ -26,7 +26,7 @@ export function unreadOwnerMessages(events: RoomEvent[], roomId: string, seen: R
 
 
 /** A plain, bounded list preview; the original message remains the source. */
-export function roomMessagePreview(event: RoomEvent): string {
+export function roomMessagePreview(event: Pick<RoomEvent, 'payload'>): string {
     const text = parseMessageIntent(String(event.payload.text ?? '')).text
         .replace(/^\s*@(?:owner|房主)(?=\s|[，,:：]|$)[，,:：]?\s*/u, '')
         .replace(/!\[([^\]]*)\]\([^)]*\)/gu, '$1')

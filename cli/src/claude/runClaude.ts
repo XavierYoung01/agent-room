@@ -9,7 +9,7 @@ import { classifyClaudeSlashCatalog, extractSDKMetadata } from '@/claude/sdk/met
 import { parseSpecialCommand } from '@/parsers/specialCommands';
 import { enqueueClaudeSpecialCommand } from './utils/enqueueSpecialCommand';
 import { getEnvironmentInfo } from '@/ui/doctor';
-import { startHappyServer, toClaudeAllowedHapiMcpTools } from '@/claude/utils/startHappyServer';
+import { claudeHapiMcpServerConfig, HAPI_MCP_AUTH_TOKEN_ENV, startHappyServer, toClaudeAllowedHapiMcpTools } from '@/claude/utils/startHappyServer';
 import { startHookServer } from '@/claude/utils/startHookServer';
 import { generateHookSettingsFile, cleanupHookSettingsFile } from '@/modules/common/hooks/generateHookSettings';
 import { registerKillSessionHandler } from './registerKillSessionHandler';
@@ -22,6 +22,7 @@ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { PermissionModeSchema } from '@hapi/protocol/schemas';
 import { formatAttachmentsForClaude, formatMessageWithAttachments } from '@/utils/attachmentFormatter';
 import { normalizeClaudeSessionModel } from './model';
+import { ROOM_CLAUDE_CREATION_DEFAULTS } from '@hapi/protocol/roomAgentPolicy';
 import { normalizeClaudeSessionEffort } from './effort';
 import { normalizeHookPermissionMode, initialClaudePermissionMode } from './utils/hookPermissionMode';
 import { getInvokedCwd } from '@/utils/invokedCwd';
@@ -160,6 +161,8 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
 
     // Start HAPI MCP server
     const happyServer = await startHappyServer(session);
+    // Inherited by every Claude spawn path; expanded in its --mcp-config header.
+    process.env[HAPI_MCP_AUTH_TOKEN_ENV] = happyServer.token;
     logger.debug(`[START] HAPI MCP server started at ${happyServer.url}`);
 
     const formatFailureReason = (message: string): string => {
@@ -301,10 +304,11 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
 
     // Forward messages to the queue
     let currentPermissionMode: PermissionMode = initialClaudePermissionMode(options.permissionMode, sessionInfo.permissionMode);
-    // Cold resumes may have only the session ID. Keep the stored settings
-    // unless the caller supplied an explicit override.
-    let currentModel: SessionModel = options.model === undefined ? normalizeClaudeSessionModel(sessionInfo.model) : initialModel;
-    let currentEffort: SessionEffort = options.effort === undefined ? normalizeClaudeSessionEffort(sessionInfo.effort) : initialEffort;
+    // A cold resume is launched with the existing session ID, without
+    // provider flags. Restore its durable settings before starting Claude.
+    const roomDefaults = process.env.HAPI_NATIVE_ROOM_BINDING && !options.resumeSessionId ? ROOM_CLAUDE_CREATION_DEFAULTS : undefined;
+    let currentModel: SessionModel = options.model === undefined ? normalizeClaudeSessionModel(sessionInfo.model ?? roomDefaults?.model) : initialModel;
+    let currentEffort: SessionEffort = options.effort === undefined ? normalizeClaudeSessionEffort(sessionInfo.effort ?? roomDefaults?.effort) : initialEffort;
     let currentFallbackModel: string | undefined = undefined; // Track current fallback model
     let currentCustomSystemPrompt: string | undefined = undefined; // Track current custom system prompt
     let currentAppendSystemPrompt: string | undefined = undefined; // Track current append system prompt
@@ -598,10 +602,7 @@ export async function runClaude(options: StartOptions = {}): Promise<void> {
                 syncSessionModes();
             },
             mcpServers: {
-                'hapi': {
-                    type: 'http' as const,
-                    url: happyServer.url,
-                }
+                'hapi': claudeHapiMcpServerConfig(happyServer.url)
             },
             session,
             claudeEnvVars: options.claudeEnvVars,

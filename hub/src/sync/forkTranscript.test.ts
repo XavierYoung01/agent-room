@@ -29,14 +29,12 @@ describe('selectForkTranscriptPrefix', () => {
         ])
     })
 
-    it('orders by invocation time before slicing, not insertion seq', () => {
+    it('keeps the creation prefix when a user is acknowledged after an agent reply', () => {
         const queuedThenAnswered = [
             { localId: 'user-b', text: 'B', invokedAt: 30, createdAt: 10, seq: 1 },
             { localId: null, text: 'A-reply', invokedAt: 20, createdAt: 20, seq: 2 }
         ]
-        expect(selectForkTranscriptPrefix(queuedThenAnswered, 'user-b').map((message) => message.text)).toEqual([
-            'A-reply'
-        ])
+        expect(selectForkTranscriptPrefix(queuedThenAnswered, 'user-b').map((message) => message.text)).toEqual([])
     })
 
     it('throws when the boundary localId is missing', () => {

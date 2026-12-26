@@ -15,6 +15,17 @@ describe('ApiClient error mapping', () => {
         globalThis.fetch = originalFetch
     })
 
+    it('keeps an access redirect distinct from an invalid account password', async () => {
+        fetchMock.mockResolvedValueOnce(Response.redirect('https://access.example/login', 302))
+        await expect(new ApiClient('', { baseUrl: 'https://room.example' }).authenticate({
+            username: 'owner', password: 'fixture-password'
+        })).rejects.toMatchObject({ code: 'web_access_required', status: 0 })
+        const [url, init] = fetchMock.mock.calls[0]
+        expect(url).toBe('https://room.example/api/auth')
+        expect(init.redirect).toBe('manual')
+        expect(init.credentials).toBe('include')
+    })
+
     it('shows readable control conflicts while retaining status and raw evidence', async () => {
         const body=JSON.stringify({error:'Take control before answering a request'})
         fetchMock.mockResolvedValueOnce(new Response(body,{status:409,statusText:'Conflict'}))
@@ -52,7 +63,7 @@ describe('ApiClient error mapping', () => {
         await api.readNativeRoomFile('room /?', 'member #1', 'docs/guide.md')
         expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
             '/api/rooms/room%20%2F%3F/native/agents/member%20%231/session',
-            '/api/rooms/room%20%2F%3F/native/agents/member%20%231/messages?beforeAt=100&beforeSeq=2&limit=25',
+            '/api/rooms/room%20%2F%3F/native/agents/member%20%231/messages?order=created-v1&beforeAt=100&beforeSeq=2&limit=25',
             '/api/rooms/room%20%2F%3F/native/agents/member%20%231/file?path=docs%2Fguide.md'
         ])
     })
@@ -74,6 +85,8 @@ describe('ApiClient error mapping', () => {
         const scoped = api.forRoomAgent('room-1','member-1','session-1',3)
         await expect(scoped.getMessages('session-2', {})).rejects.toThrow('exact Room agent')
         await expect(scoped.getGeneratedImageBlob('session-2','image-1')).rejects.toThrow('exact Room agent')
+        await expect(api.getQueuedState('session-1', ['local-1'])).rejects.toThrow('exact Room agent')
+        await expect(scoped.getQueuedState('session-2', ['local-1'])).rejects.toThrow('exact Room agent')
         expect(fetchMock).not.toHaveBeenCalled()
     })
 
@@ -82,18 +95,22 @@ describe('ApiClient error mapping', () => {
         const api = new ApiClient('test-token').forRoomAgent('room /?','member #1','session-1',7)
         await api.getSession('session-1')
         await api.getMessages('session-1', { limit:25 })
+        await api.getQueuedState('session-1', ['local-1', 'local-2'])
         await api.getGeneratedImageBlob('session-1','image #1')
         await api.sendMessage('session-1','hello','command-id')
         expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
             '/api/rooms/room%20%2F%3F/native/agents/member%20%231/session',
-            '/api/rooms/room%20%2F%3F/native/agents/member%20%231/messages?limit=25',
+            '/api/rooms/room%20%2F%3F/native/agents/member%20%231/messages?order=created-v1&limit=25',
+            '/api/rooms/room%20%2F%3F/native/agents/member%20%231/messages/queued-state',
             '/api/rooms/room%20%2F%3F/native/agents/member%20%231/generated-images/image%20%231',
             '/api/rooms/room%20%2F%3F/native/agents/member%20%231/input'
         ])
-        expect(JSON.parse(fetchMock.mock.calls[3][1].body)).toEqual({commandId:'command-id',text:'hello',expectedControlEpoch:7})
+        expect(fetchMock.mock.calls[2][1].method).toBe('POST')
+        expect(JSON.parse(fetchMock.mock.calls[2][1].body)).toEqual({localIds:['local-1','local-2']})
+        expect(JSON.parse(fetchMock.mock.calls[4][1].body)).toEqual({commandId:'command-id',text:'hello',expectedControlEpoch:7})
         await expect(api.uploadFile('session-1','image','data','image/png')).rejects.toThrow('Room member controls')
         await expect(api.sendMessage('session-1','hello','command-id',[],null,'steer')).rejects.toThrow('Room messages')
-        expect(fetchMock).toHaveBeenCalledTimes(4)
+        expect(fetchMock).toHaveBeenCalledTimes(5)
     })
 
     it('prefers the stable `code` field over the human-readable `error` message in ApiError.code', async () => {

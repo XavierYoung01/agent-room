@@ -45,7 +45,8 @@ for (const provider of ['claude','codex'] as const) for (const lostEnrollment of
             const joined=rooms.listEvents('test',created.snapshot.room.id,0,10).events.find(event=>event.kind==='member_added')!
             expect(joined).toBeDefined()
             expect(broadcasts).toContainEqual({type:'room-event',namespace:'test',roomId:joined.roomId,eventId:joined.id,seq:joined.seq})
-            expect(events).toEqual(['launch','mode:'+(provider==='claude'?'bypassPermissions':'yolo'),'title:Private mode - Manager','enroll'])
+            expect(events).toEqual(['launch','mode:'+(provider==='claude'?'bypassPermissions':'yolo'),'enroll',
+                ...(!lostEnrollment?['title:Private mode - Manager']:[])])
             expect((await create()).status).toBe(200)
             expect(events.filter(value=>value.startsWith('mode:'))).toHaveLength(1)
             expect(events.filter(value=>value==='launch')).toHaveLength(1)

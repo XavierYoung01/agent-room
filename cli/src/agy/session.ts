@@ -4,6 +4,7 @@ import { AgentSessionBase } from '@/agent/sessionBase';
 import type { AgyMode, PermissionMode } from './types';
 import type { LocalLaunchExitReason } from '@/agent/localLaunchPolicy';
 import type { SessionEffort, SessionModel } from '@/api/types';
+import type { RoomNativeTaskProcessBinding } from '@hapi/protocol/roomAgentPolicy';
 
 type LocalLaunchFailure = {
     message: string;
@@ -11,16 +12,21 @@ type LocalLaunchFailure = {
 };
 
 /**
- * Headless (print-mode) agy session. agy is spawned per user turn with
- * `-p <msg> --conversation <uuid> --output-format stream-json`; the driver
- * maps NDJSON events onto the existing transcript-entry channel
- * (sendAgySessionMessage), so hub/web rendering is unchanged.
+ * Antigravity (agy) session. Driven via persistent ACP (`agy acp --stdio`) in
+ * remote mode; retains headless compatibility helpers for existing tests.
  */
 export class AgySession extends AgentSessionBase<AgyMode> {
     readonly startedBy: 'runner' | 'terminal';
+    readonly nativeRoomBinding: RoomNativeTaskProcessBinding | null;
+    readonly onRoomStartupConfirmed?: (acpSessionId: string, storeFingerprint: string) => Promise<void>;
     localLaunchFailure: LocalLaunchFailure | null = null;
-    /** Set by the headless driver; lets the CLI cancel a batch held in retry backoff. */
+    /** Set by the driver; lets the CLI cancel a batch held in retry backoff. */
     cancelRetryDelivery: ((localId: string) => boolean) | null = null;
+    onRuntimeConfigChange: ((config: {
+        permissionMode?: PermissionMode;
+        model?: SessionModel;
+        effort?: SessionEffort;
+    }) => void) | null = null;
 
     constructor(opts: {
         api: ApiClient;
@@ -35,6 +41,8 @@ export class AgySession extends AgentSessionBase<AgyMode> {
         permissionMode?: PermissionMode;
         model?: SessionModel;
         effort?: SessionEffort;
+        nativeRoomBinding?: RoomNativeTaskProcessBinding | null;
+        onRoomStartupConfirmed?: (acpSessionId: string, storeFingerprint: string) => Promise<void>;
     }) {
         super({
             api: opts.api,
@@ -59,21 +67,52 @@ export class AgySession extends AgentSessionBase<AgyMode> {
         });
 
         this.startedBy = opts.startedBy;
+        this.nativeRoomBinding = opts.nativeRoomBinding ?? null;
+        this.onRoomStartupConfirmed = opts.onRoomStartupConfirmed;
         this.permissionMode = opts.permissionMode;
         this.model = opts.model;
         this.effort = opts.effort;
     }
 
+    getPermissionMode = (): PermissionMode | undefined => {
+        return this.permissionMode === 'always-proceed' || this.permissionMode === 'request-review'
+            ? this.permissionMode
+            : undefined;
+    };
+
+    getModel = (): SessionModel | undefined => {
+        return this.model;
+    };
+
+    getEffort = (): SessionEffort | undefined => {
+        return this.effort;
+    };
+
     setPermissionMode = (mode: PermissionMode): void => {
         this.permissionMode = mode;
+        this.onRuntimeConfigChange?.({
+            permissionMode: this.getPermissionMode(),
+            model: this.model,
+            effort: this.effort,
+        });
     };
 
     setModel = (model: SessionModel): void => {
         this.model = model;
+        this.onRuntimeConfigChange?.({
+            permissionMode: this.getPermissionMode(),
+            model: this.model,
+            effort: this.effort,
+        });
     };
 
     setEffort = (effort: SessionEffort): void => {
         this.effort = effort;
+        this.onRuntimeConfigChange?.({
+            permissionMode: this.getPermissionMode(),
+            model: this.model,
+            effort: this.effort,
+        });
     };
 
     recordLocalLaunchFailure = (message: string, exitReason: LocalLaunchExitReason): void => {

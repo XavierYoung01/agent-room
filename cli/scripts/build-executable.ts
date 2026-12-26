@@ -1,5 +1,5 @@
 import { dirname, isAbsolute, join } from 'node:path';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_TARGETS = [
@@ -45,6 +45,18 @@ function resolveDefaultTarget(): string {
         return 'bun-linux-x64-baseline';
     }
     return `bun-${platform}-${arch}`;
+}
+
+function assertWorkspaceLinks(workspaceRoot: string): void {
+    for (const [packageName, directory] of [
+        ['hapi-hub', 'hub'], ['hapi-web', 'web'], ['@hapi/protocol', 'shared']
+    ]) {
+        const link = join(workspaceRoot, 'node_modules', packageName);
+        const expected = join(workspaceRoot, directory);
+        if (!existsSync(link) || realpathSync(link) !== realpathSync(expected)) {
+            throw new Error(`Workspace package ${packageName} resolves outside this checkout; reinstall workspace links before building`);
+        }
+    }
 }
 
 function resolveTarget(target?: string): string {
@@ -278,6 +290,7 @@ async function main(): Promise<void> {
     const resolvedTarget = buildAll ? undefined : resolveTarget(target);
     const targets = buildAll ? DEFAULT_TARGETS : [resolvedTarget!];
 
+    assertWorkspaceLinks(workspaceRoot);
     ensureEmbeddedAssetsManifest(workspaceRoot, includeWebAssets);
 
     for (const targetName of targets) {

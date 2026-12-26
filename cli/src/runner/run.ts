@@ -24,6 +24,7 @@ import { isRetryableConnectionError } from '@/utils/errorUtils';
 
 import { cleanupRunnerState, getInstalledCliMtimeMs, isRunnerRunningCurrentlyInstalledHappyVersion, stopRunner, waitForRunnerHandoff } from './controlClient';
 import { startRunnerControlServer } from './controlServer';
+import { authorizeLegacySessionReport, findLoopbackPeerPid } from './controlAuth';
 import { createWorktree, removeWorktree, type WorktreeInfo } from './worktree';
 import { validateWorkspaceDirectory } from './validateWorkspaceDirectory';
 import { join } from 'path';
@@ -41,6 +42,12 @@ import { MachinePathPolicy } from '@/api/machinePathPolicy';
  * Deduplicates a preallocated HAPI-row spawn only while its child is alive.
  * A lost acknowledgement can retry safely, but a later resume after that
  * child exits must be allowed to start a new child for the same HAPI row.
+ *
+ * A cached result is only a hint (D-080). When `isChildLive` is supplied, a
+ * settled entry is honoured only while the OS still shows a live child for that
+ * HAPI row; otherwise it is stale (its child exited without releasing it) and a
+ * new child is started. An in-flight spawn is always coalesced. Without
+ * `isChildLive` the entry is honoured until `onChildExited` removes it.
  */
 export type SpawnDeduplicator = ((options: SpawnSessionOptions) => Promise<SpawnSessionResult>) & {
   recoverChild: (existingSessionId: string, result: SpawnSessionResult) => void
@@ -50,9 +57,12 @@ export type SpawnDeduplicator = ((options: SpawnSessionOptions) => Promise<Spawn
 }
 
 export function createSpawnDeduplicator(
-  spawnOnce: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>
+  spawnOnce: (options: SpawnSessionOptions) => Promise<SpawnSessionResult>,
+  isChildLive?: (existingSessionId: string) => boolean | Promise<boolean>
 ): SpawnDeduplicator {
   const completedOrInFlight = new Map<string, Promise<SpawnSessionResult>>();
+  // The spawn that is still running for a key; a settled entry is only a cached hint.
+  const inFlight = new Map<string, Promise<SpawnSessionResult>>();
   const childState = new Map<string, 'alive' | 'stopping'>();
 
   const dedupe = async (options: SpawnSessionOptions): Promise<SpawnSessionResult> => {
@@ -60,14 +70,30 @@ export function createSpawnDeduplicator(
     if (!key) {
       return await spawnOnce(options);
     }
-    const existing = completedOrInFlight.get(key);
-    if (existing) {
-      return await existing;
+    for (;;) {
+      const existing = completedOrInFlight.get(key);
+      if (!existing) break;
+      if (inFlight.has(key) || !isChildLive) {
+        return await existing;
+      }
+      let live = true;
+      // A probe failure is not evidence of exit: keep the entry (fail closed).
+      try { live = await isChildLive(key); } catch { live = true; }
+      if (live) {
+        return await existing;
+      }
+      // Someone else replaced or started the entry while the probe ran: look again.
+      if (completedOrInFlight.get(key) !== existing || inFlight.has(key)) continue;
+      completedOrInFlight.delete(key);
+      childState.delete(key);
+      break;
     }
 
     const task = spawnOnce(options);
     completedOrInFlight.set(key, task);
+    inFlight.set(key, task);
     task.then((result) => {
+      if (inFlight.get(key) === task) inFlight.delete(key);
       // A failure before a PID exists can retry immediately. Once startRunner
       // has registered a child PID, keep its result until exit/stale detection
       // confirms that the child is gone.
@@ -75,6 +101,7 @@ export function createSpawnDeduplicator(
         completedOrInFlight.delete(key);
       }
     }, () => {
+      if (inFlight.get(key) === task) inFlight.delete(key);
       if (!childState.has(key) && completedOrInFlight.get(key) === task) {
         completedOrInFlight.delete(key);
       }
@@ -82,6 +109,7 @@ export function createSpawnDeduplicator(
     return await task;
   };
   dedupe.recoverChild = (existingSessionId: string, result: SpawnSessionResult) => {
+    inFlight.delete(existingSessionId);
     childState.set(existingSessionId, 'alive');
     completedOrInFlight.set(existingSessionId, Promise.resolve(result));
   };
@@ -94,10 +122,91 @@ export function createSpawnDeduplicator(
     }
   };
   dedupe.onChildExited = (existingSessionId: string) => {
+    inFlight.delete(existingSessionId);
     childState.delete(existingSessionId);
     completedOrInFlight.delete(existingSessionId);
   };
   return dedupe;
+}
+
+/** One process this Runner started or adopted, with every HAPI session id it is known by. */
+export type ChildRegistration = {
+  pid: number
+  sessionIds: ReadonlyArray<string | undefined>
+  /** Present when the generation was persisted; absent for a child this Runner holds a handle to. */
+  processStartMarker?: string
+}
+
+export type ProcessProbe = {
+  isAlive: (pid: number) => boolean
+  startMarker: (pid: number) => string | null
+}
+
+export type PersistedChild = {
+  requestedSessionId: string
+  confirmedSessionId?: string
+  pid: number
+  processStartMarker: string
+}
+
+/**
+ * Derived liveness (D-080): is some registered process for this HAPI session
+ * still the same live generation? Computed from the OS on every call, never
+ * remembered. A live process whose start marker cannot be read counts as alive
+ * (fail closed: unknown is not evidence of exit); a different marker means the
+ * PID was reused by an unrelated process.
+ */
+export function hasLiveRegisteredChild(
+  sessionId: string,
+  registrations: Iterable<ChildRegistration>,
+  probe: ProcessProbe
+): boolean {
+  for (const registration of registrations) {
+    if (!registration.sessionIds.includes(sessionId)) continue;
+    if (!probe.isAlive(registration.pid)) continue;
+    if (registration.processStartMarker === undefined) return true;
+    if (classifyRecoveredProcessGeneration(true, probe.startMarker(registration.pid), registration.processStartMarker) !== 'exited') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Heartbeat adoption of a verified live child that was not indexed by its HAPI
+ * row (a fresh launch has no existingSessionId). The reverse mapping is what
+ * lets the exit path release the dedupe key (B-037, B-059).
+ */
+export function adoptVerifiedChild(
+  pid: number,
+  persisted: PersistedChild,
+  maps: {
+    pidToRequestedSessionId: Map<number, string>
+    pidToConfirmedSessionId: Map<number, string>
+    existingSessionIdByChildPid: Map<number, string>
+  },
+  spawnSession: SpawnDeduplicator
+): void {
+  maps.pidToRequestedSessionId.set(pid, persisted.requestedSessionId);
+  if (persisted.confirmedSessionId) maps.pidToConfirmedSessionId.set(pid, persisted.confirmedSessionId);
+  maps.existingSessionIdByChildPid.set(pid, persisted.requestedSessionId);
+  spawnSession.recoverChild(
+    persisted.requestedSessionId,
+    persisted.confirmedSessionId
+      ? { type: 'success', sessionId: persisted.confirmedSessionId }
+      : { type: 'error', errorMessage: `Session ${persisted.requestedSessionId} is still starting` }
+  );
+}
+
+/** Release every dedupe key an exited child was known by, unless another live child still holds it. */
+export function releaseExitedChildDedupe(
+  sessionIds: Iterable<string | undefined>,
+  spawnSession: SpawnDeduplicator,
+  stillLive: (sessionId: string) => boolean
+): void {
+  for (const sessionId of new Set(sessionIds)) {
+    if (sessionId && !stillLive(sessionId)) spawnSession.onChildExited(sessionId);
+  }
 }
 
 export function classifyRecoveredProcessGeneration(
@@ -299,13 +408,21 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
     // PID aliases are generation-local and must not survive runner restart,
     // because the OS may reuse a PID for an unrelated process.
     const verifiedPidExitTombstones = new Set<string>();
-    const persistVerifiedExits = () => {
+    // The in-memory set stays authoritative. A failed write (for example ENOSPC)
+    // is never swallowed: it is reported, retried on every heartbeat and flushed
+    // at shutdown, so an exit proof survives a Runner restart (B-062, D-080).
+    let exitTombstonesDirty = false;
+    const persistVerifiedExits = (): boolean => {
       const tmp = `${exitTombstoneFile}.${process.pid}.tmp`;
       try {
         writeFileSync(tmp, JSON.stringify([...verifiedExitTombstones]));
         renameSync(tmp, exitTombstoneFile);
+        exitTombstonesDirty = false;
+        return true;
       } catch (error) {
-        logger.debug('[RUNNER RUN] Failed to persist verified exit tombstones:', error);
+        exitTombstonesDirty = true;
+        logger.warn('[RUNNER RUN] Failed to persist verified exit tombstones; will retry:', error);
+        return false;
       }
     };
     const rememberVerifiedExit = (id: string) => {
@@ -363,13 +480,18 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
         return new Map<number, PersistedResumeProcess>();
       }
     })();
-    const persistResumeProcesses = () => {
+    let resumeProcessesDirty = false;
+    const persistResumeProcesses = (): boolean => {
       const tmp = `${resumeProcessFile}.${process.pid}.tmp`;
       try {
         writeFileSync(tmp, JSON.stringify([...persistedResumeProcesses.values()]));
         renameSync(tmp, resumeProcessFile);
+        resumeProcessesDirty = false;
+        return true;
       } catch (error) {
-        logger.debug('[RUNNER RUN] Failed to persist resume processes:', error);
+        resumeProcessesDirty = true;
+        logger.warn('[RUNNER RUN] Failed to persist resume processes; will retry:', error);
+        return false;
       }
     };
     for (const [pid, record] of [...persistedResumeProcesses]) {
@@ -390,6 +512,12 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
       }
     }
     persistResumeProcesses();
+    // Wrappers from an earlier Runner generation cannot know this Runner's
+    // control token. Snapshot their verified process generations now: only
+    // they may send a token-less /session-started, and only as themselves.
+    const legacySessionReporters = new Map<number, string>([...persistedResumeProcesses.values()]
+      .filter(record => pidToRequestedSessionId.has(record.pid))
+      .map(record => [record.pid, record.processStartMarker]));
 
     // Webhook timeout tolerance. Opus 1M + --resume can legitimately take
     // longer than the default 15s to reach the "Session started" webhook
@@ -1011,7 +1139,46 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
       }
     };
 
-    spawnSession = createSpawnDeduplicator(spawnSessionOnce);
+    // "Is this HAPI session still running?" is derived from the OS on every question
+    // (D-080): the registrations below only say which processes to ask about.
+    const processProbe: ProcessProbe = { isAlive: isProcessAlive, startMarker: getProcessStartMarker };
+    const childRegistrations = (): ChildRegistration[] => {
+      const pids = new Set<number>([
+        ...pidToTrackedSession.keys(),
+        ...existingSessionIdByChildPid.keys(),
+        ...pidToRequestedSessionId.keys(),
+        ...pidToConfirmedSessionId.keys(),
+        ...persistedResumeProcesses.keys(),
+      ]);
+      return [...pids].map((pid): ChildRegistration => {
+        const tracked = pidToTrackedSession.get(pid);
+        const persisted = persistedResumeProcesses.get(pid);
+        return {
+          pid,
+          processStartMarker: persisted?.processStartMarker,
+          sessionIds: [
+            existingSessionIdByChildPid.get(pid),
+            pidToRequestedSessionId.get(pid),
+            pidToConfirmedSessionId.get(pid),
+            persisted?.requestedSessionId,
+            persisted?.confirmedSessionId,
+            tracked?.requestedHappySessionId,
+            tracked?.happySessionId,
+            ...Object.keys(tracked?.sharedSessions ?? {}),
+          ],
+        };
+      });
+    };
+    const hasLiveChildFor = (sessionId: string): boolean =>
+      hasLiveRegisteredChild(sessionId, childRegistrations(), processProbe);
+    const isChildLive = async (sessionId: string): Promise<boolean> => {
+      if (hasLiveChildFor(sessionId)) return true;
+      // Codex shared roots host sessions that the per-process maps do not index.
+      const { findRuntime } = await import('@/codex/shared/registry');
+      const runtime = await findRuntime(sessionId);
+      return Boolean(runtime && runtimeMayBeAlive(runtime));
+    };
+    spawnSession = createSpawnDeduplicator(spawnSessionOnce, isChildLive);
     for (const [pid, record] of persistedResumeProcesses) {
       const verified = pidToRequestedSessionId.get(pid) === record.requestedSessionId;
       existingSessionIdByChildPid.set(pid, record.requestedSessionId);
@@ -1178,26 +1345,37 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
       if (confirmedSessionId) rememberVerifiedExit(confirmedSessionId);
       rememberVerifiedExit(`PID-${pid}`);
       logger.debug(`[RUNNER RUN] Removing exited process PID ${pid} from tracking`);
-      const existingSessionId = existingSessionIdByChildPid.get(pid);
-      if (existingSessionId) {
-        spawnSession.onChildExited(existingSessionId);
-        existingSessionIdByChildPid.delete(pid);
-      }
+      // A crashed wrapper leaves its provider child holding the saved session (T-208).
+      void import('./providerOrphans').then(({ reapProviderOrphans }) => reapProviderOrphans(pid)).catch(() => {});
+      // Every HAPI id this child was known by must stop answering spawn requests,
+      // not only the one reached through existingSessionIdByChildPid (B-037, B-059).
+      const releasedSessionIds = [
+        existingSessionIdByChildPid.get(pid),
+        requestedSessionId,
+        confirmedSessionId,
+        ...Object.keys(session?.sharedSessions ?? {}),
+      ];
+      existingSessionIdByChildPid.delete(pid);
       pidToTrackedSession.delete(pid);
       pidToAwaiter.delete(pid);
       pidToErrorAwaiter.delete(pid);
       pidToRequestedSessionId.delete(pid);
       pidToConfirmedSessionId.delete(pid);
       if (persistedResumeProcesses.delete(pid)) persistResumeProcesses();
+      releaseExitedChildDedupe(releasedSessionIds, spawnSession, hasLiveChildFor);
     };
 
     // Start control server
-    const { port: controlPort, stop: stopControlServer } = await startRunnerControlServer({
+    const { port: controlPort, token: controlToken, stop: stopControlServer } = await startRunnerControlServer({
       getChildren: getCurrentChildren,
       stopSession,
       spawnSession,
       requestShutdown: () => requestShutdown('hapi-cli'),
-      onHappySessionWebhook
+      onHappySessionWebhook,
+      authorizeLegacySessionReport: (report) => authorizeLegacySessionReport(report, legacySessionReporters, {
+        startMarker: getProcessStartMarker,
+        peerPid: findLoopbackPeerPid
+      })
     });
 
     // Baseline mtime at runner-process start. Immutable: per Codex review #814
@@ -1239,6 +1417,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
       sharedCodexRuntime: true,
       pid: process.pid,
       httpPort: controlPort,
+      httpAuthToken: controlToken,
       startTime: new Date().toLocaleString(),
       startedWithCliVersion: packageJson.version,
       startedWithCliMtimeMs,
@@ -1298,6 +1477,20 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
     const {dispatchNativeRoomTask}=await import('./roomNativeTask');
     const nativeRoomLedger = RoomLaunchLedger.open(join(configuration.happyHomeDir,
       'room-native-launches', 'launches.db'));
+
+    // Keep a second link to every Room-bound Claude transcript, now and every six hours (T-208).
+    const keepClaudeTranscripts = async () => {
+      const { preserveClaudeSession, claudeRetentionDays } = await import('./claudeSessionVault');
+      const sessions = nativeRoomLedger.boundSessions('claude');
+      const counts: Record<string, number> = {};
+      for (const session of sessions) {
+        const outcome = await preserveClaudeSession(session.nativeSessionId);
+        counts[outcome] = (counts[outcome] ?? 0) + 1;
+      }
+      logger.debug('[RUNNER CLAUDE VAULT] Checked Room-bound Claude transcripts', { sessions: sessions.length, ...counts, retentionDays: await claudeRetentionDays() });
+    };
+    void keepClaudeTranscripts().catch(error => logger.debug('[RUNNER CLAUDE VAULT] Check failed', error));
+    setInterval(() => { void keepClaudeTranscripts().catch(() => {}); }, 6 * 60 * 60 * 1000).unref();
     const runnerGeneration = newRunnerGeneration();
     const nativeRoomPathPolicy = new MachinePathPolicy({ workspaceRoots });
     const verifiedNativeGone = async (id: string): Promise<boolean> => {
@@ -1346,13 +1539,27 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
           runnerGeneration: record.receipt.runnerGeneration
         } };
       },
+      nativeRoomDiagnostics: async request => {
+        const { nativeRoomDiagnostics } = await import('./nativeDiagnostics');
+        return nativeRoomDiagnostics(nativeRoomLedger, request);
+      },
       renameNativeRoomSession: async request => {
         const { renameNativeRoomSession } = await import('./nativeRoomRename');
         return renameNativeRoomSession(nativeRoomLedger, request);
       },
       stopNativeRoomSession: request => nativeRoomLedger.stopOnce(request, stopSession,
         verifiedNativeGone),
-      purgeNativeRoomLedger: request => nativeRoomLedger.purgeRoom(request, stopSession),
+      purgeNativeRoomLedger: async request => {
+        // A permanently deleted Room gives up the Runner's own second link too; the provider's file is not touched here.
+        const kept = nativeRoomLedger.boundSessions('claude', request.roomId);
+        const result = await nativeRoomLedger.purgeRoom(request, stopSession);
+        if (result.state === 'complete') {
+          const { forgetClaudeSession } = await import('./claudeSessionVault');
+          const still = new Set(nativeRoomLedger.boundSessions('claude').map(session => session.nativeSessionId));
+          for (const session of kept) if (!still.has(session.nativeSessionId)) await forgetClaudeSession(session.nativeSessionId);
+        }
+        return result;
+      },
       stopSession,
       requestShutdown: () => requestShutdown('hapi-app')
     });
@@ -1437,6 +1644,10 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
         logger.debug(`[RUNNER RUN] Health check started at ${new Date().toLocaleString()}`);
       }
 
+      // Retry proof files that could not be written earlier (B-062).
+      if (exitTombstonesDirty) persistVerifiedExits();
+      if (resumeProcessesDirty) persistResumeProcesses();
+
       // Prune stale sessions
       const pidsToCheck = new Set([
         ...pidToTrackedSession.keys(),
@@ -1459,14 +1670,7 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
             logger.debug(`[RUNNER RUN] Removing stale session with reused PID ${pid}`);
             onChildExited(pid);
           } else if (generation === 'verified' && pidToRequestedSessionId.get(pid) !== persisted.requestedSessionId) {
-            pidToRequestedSessionId.set(pid, persisted.requestedSessionId);
-            if (persisted.confirmedSessionId) pidToConfirmedSessionId.set(pid, persisted.confirmedSessionId);
-            spawnSession.recoverChild(
-              persisted.requestedSessionId,
-              persisted.confirmedSessionId
-                ? { type: 'success', sessionId: persisted.confirmedSessionId }
-                : { type: 'error', errorMessage: `Session ${persisted.requestedSessionId} is still starting` }
-            );
+            adoptVerifiedChild(pid, persisted, { pidToRequestedSessionId, pidToConfirmedSessionId, existingSessionIdByChildPid }, spawnSession);
           }
         }
       }
@@ -1635,6 +1839,11 @@ export async function startRunner(options: { workspaceRoots?: string[] } = {}): 
 
       // Give time for metadata update to send
       await new Promise(resolve => setTimeout(resolve, 100));
+
+      // Exit proofs and resume records live in memory first; write them once more
+      // so a restart can still prove which processes exited (B-062).
+      persistVerifiedExits();
+      persistResumeProcesses();
 
       apiMachine.shutdown();
       nativeRoomLedger.close();

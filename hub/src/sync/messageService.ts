@@ -24,7 +24,7 @@ type MessagePosition = { at: number; seq: number }
 
 function messagePosition(message: StoredMessageForDelivery): MessagePosition {
     return {
-        at: message.invokedAt ?? message.createdAt,
+        at: message.createdAt,
         seq: message.seq
     }
 }
@@ -216,8 +216,8 @@ export class MessageService {
         const storedMessages = this.store.messages.getAllMessages(sessionId)
             .filter(isExportVisibleStoredMessage)
             .sort((a, b) => {
-                const aAt = a.invokedAt ?? a.createdAt
-                const bAt = b.invokedAt ?? b.createdAt
+                const aAt = a.createdAt
+                const bAt = b.createdAt
                 return aAt !== bAt ? aAt - bAt : a.seq - b.seq
             })
 
@@ -327,7 +327,7 @@ export class MessageService {
         for (const row of queuedRows) byId.set(row.id, row)
 
         let stored = [...byId.values()].sort((a, b) => {
-            const at = (a.invokedAt ?? a.createdAt) - (b.invokedAt ?? b.createdAt)
+            const at = a.createdAt - b.createdAt
             return at !== 0 ? at : a.seq - b.seq
         })
 
@@ -339,7 +339,7 @@ export class MessageService {
         let oldest = pageRows[0] ?? null
         let oldestSeq: number | null = oldest?.seq ?? null
         let oldestPositionAt: number | null = oldest
-            ? oldest.invokedAt ?? oldest.createdAt
+            ? oldest.createdAt
             : null
 
         let hasMore = oldestSeq !== null && oldestPositionAt !== null
@@ -359,7 +359,7 @@ export class MessageService {
             for (const row of queuedRows) byId.set(row.id, row)
 
             stored = [...byId.values()].sort((a, b) => {
-                const at = (a.invokedAt ?? a.createdAt) - (b.invokedAt ?? b.createdAt)
+                const at = a.createdAt - b.createdAt
                 return at !== 0 ? at : a.seq - b.seq
             })
             messages = toVisibleDecryptedMessages(stored)
@@ -367,7 +367,7 @@ export class MessageService {
             oldest = pageRows[0] ?? null
             oldestSeq = oldest?.seq ?? null
             oldestPositionAt = oldest
-                ? oldest.invokedAt ?? oldest.createdAt
+                ? oldest.createdAt
                 : null
             hasMore = oldestSeq !== null && oldestPositionAt !== null
                 && this.store.messages.getMessagesByPosition(
@@ -851,6 +851,8 @@ export class MessageService {
             deliveryMode?: MessageDeliveryMode
             nativeRoomNotice?: boolean
             nativeRoomCredentialId?: string
+            nativeRoomMaintenance?: 'auto-compact' | 'manual-compact' | 'continue'
+            resumeTodoVersion?: number
         }
     ): Promise<{ actualSessionId: string; createdAt: number }> {
         // Defence-in-depth invariant for non-REST callers (Telegram bot, MCP,
@@ -886,6 +888,8 @@ export class MessageService {
             meta: {
                 sentFrom,
                 deliveryMode,
+                ...(payload.nativeRoomMaintenance ? { nativeRoomMaintenance: payload.nativeRoomMaintenance } : {}),
+                ...(payload.resumeTodoVersion === undefined ? {} : { resumeTodoVersion: payload.resumeTodoVersion }),
                 ...(payload.nativeRoomNotice ? { nativeRoomNotice: true } : {}),
                 ...(payload.nativeRoomCredentialId ? { nativeRoomCredentialId: payload.nativeRoomCredentialId } : {})
             }
@@ -962,6 +966,9 @@ export class MessageService {
      * see the row in the next mature-scan tick and the user's prompt would be
      * silently dropped.  See HAPI Bot R4 finding.
      *
+     * Room credentials also require an actual provider receipt. A wrapper
+     * exit cannot turn a queued Room prompt into a consumed prompt.
+     *
      * Returns the list of localIds that were stamped and the invokedAt timestamp,
      * or null if no messages needed sweeping.
      */
@@ -971,8 +978,12 @@ export class MessageService {
     ): { localIds: string[]; invokedAt: number } | null {
         const queued = this.store.messages.getImmediateQueuedLocalMessages(sessionId)
         const localIds = queued
-            .filter(m => !(m.content && typeof m.content === 'object' && 'meta' in m.content
-                && (m.content.meta as { nativeRoomNotice?: boolean } | null)?.nativeRoomNotice))
+            .filter(m => {
+                const meta = m.content && typeof m.content === 'object' && 'meta' in m.content
+                    ? m.content.meta as { nativeRoomNotice?: boolean; nativeRoomCredentialId?: string } | null
+                    : null
+                return !meta?.nativeRoomNotice && !meta?.nativeRoomCredentialId
+            })
             .map((m) => m.localId)
             .filter((id): id is string => typeof id === 'string')
         if (localIds.length === 0) return null

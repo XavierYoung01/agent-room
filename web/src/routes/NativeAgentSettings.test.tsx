@@ -12,6 +12,27 @@ const member={id:'m',displayName:'Manager',kind:'manager',provider:'claude',exec
 const delegation={revision:7,policy:{managerMayCreateTaskAgents:false,allowedProviders:['claude'],allowedWorkspaceRoots:['/private'],maxConcurrent:2,maxPerAssignment:1,maxTotal:9,maxTokensPerTask:23000,allowUnknownProviderResource:false}} as NativeRoomState['delegation']
 function mount(m=member,busy=false){const callbacks={onConfig:vi.fn(),onContext:vi.fn(),onDelegation:vi.fn(),onRelease:vi.fn(),onStop:vi.fn()};render(<NativeAgentSettings member={m} busy={busy} workspace="/private" delegation={delegation} {...callbacks}/>);return callbacks}
 describe('native state and settings',()=>{
+    it('shows the saved standing setting for offline workers and lets the owner toggle both directions', () => {
+        const onStandingChange = vi.fn()
+        const worker = { ...member, kind: 'worker', state: 'offline', session: null } satisfies NativeRoomMember
+        const props = { delegation, workspace: '/private', busy: false, onStandingChange,
+            onConfig: vi.fn(), onContext: vi.fn(), onDelegation: vi.fn(), onRelease: vi.fn(), onStop: vi.fn() }
+        const { rerender } = render(<NativeAgentSettings {...props} member={worker}/>)
+        const standingSwitch = () => screen.getByRole('switch', { name: 'Standing Agent' }) as HTMLInputElement
+        expect(standingSwitch().checked).toBe(true)
+        fireEvent.click(standingSwitch())
+        expect(onStandingChange).toHaveBeenLastCalledWith(false)
+
+        const temporary = { ...worker, profile: { ...worker.profile!, lifecycle: 'task' as const } }
+        rerender(<NativeAgentSettings {...props} member={temporary}/>)
+        expect(standingSwitch().checked).toBe(false)
+        fireEvent.click(standingSwitch())
+        expect(onStandingChange).toHaveBeenLastCalledWith(true)
+        rerender(<NativeAgentSettings {...props} member={temporary} busy/>)
+        expect(standingSwitch().disabled).toBe(true)
+        rerender(<NativeAgentSettings {...props} member={member}/>)
+        expect(screen.queryByRole('switch', { name: 'Standing Agent' })).toBeNull()
+    })
     it('allows online old wrappers to rename without requiring resume',()=>{
         const rename=vi.fn()
         render(<NativeAgentSettings member={member} delegation={delegation} busy={false} workspace="/private"

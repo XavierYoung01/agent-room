@@ -3,6 +3,14 @@ import * as Popover from '@radix-ui/react-popover'
 import { CheckIcon, ChevronDownIcon } from '@/components/icons'
 
 export type ChoiceOption = { value:string; label:string; disabled?:boolean; description?:string }
+/** A portaled list opened inside a modal Dialog needs its own scroll lock: the Dialog's lock cancels every wheel and touch move
+ *  outside its content, so the list could not be scrolled (same rule as ChoiceMultiSelect). A Radix Popover's own
+ *  role="dialog" content takes no scroll lock, so a list inside only a Popover stays non-modal. */
+function insideModalDialog(element:Element|null):boolean {
+    for(let dialog=element?.closest('[role="dialog"]')??null;dialog;dialog=dialog.parentElement?.closest('[role="dialog"]')??null)
+        if(!dialog.parentElement?.hasAttribute('data-radix-popper-content-wrapper'))return true
+    return false
+}
 export function ChoiceSelect({label,value,options,onChange,disabled=false,placeholder='Choose',className=''}:{label:string;value:string;options:ChoiceOption[];onChange:(value:string)=>void;disabled?:boolean;placeholder?:string;className?:string}) {
     const [open,setOpen]=useState(false),id=useId()
     const trigger=useRef<HTMLButtonElement>(null),list=useRef<HTMLDivElement>(null)
@@ -23,7 +31,7 @@ export function ChoiceSelect({label,value,options,onChange,disabled=false,placeh
         }
         if(next!==undefined&&next>=0){event.preventDefault();buttons[next]?.focus()}
     }
-    return <Popover.Root open={open} onOpenChange={setOpen}><Popover.Trigger asChild>
+    return <Popover.Root modal={insideModalDialog(trigger.current)} open={open} onOpenChange={setOpen}><Popover.Trigger asChild>
         <button ref={trigger} type="button" role="combobox" aria-label={label} aria-haspopup="listbox" aria-controls={id} aria-expanded={open} disabled={disabled||!options.length} className={`ui-field flex items-center gap-2 text-left ${className}`}
             onKeyDown={event=>{if(event.key==='ArrowDown'||event.key==='ArrowUp'){event.preventDefault();setOpen(true)}}}>
             <span className="min-w-0 flex-1 truncate" title={selected?.label}>{selected?.label??placeholder}</span><ChevronDownIcon aria-hidden="true" className={`h-4 w-4 shrink-0 text-[var(--app-hint)] ${open?'rotate-180':''}`}/>

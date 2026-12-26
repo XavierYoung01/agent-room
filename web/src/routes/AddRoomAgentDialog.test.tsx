@@ -116,3 +116,22 @@ it('prefills a failed setup, retains the saved key server-side and keeps edits o
     expect(screen.getByLabelText('Model ID')).toHaveValue('updated-qwen')
     expect(mocks.nativeRoom).toHaveBeenCalledWith('room','launches/old-attempt/retry',expect.objectContaining({provider:'pi',workspace:'/saved/work',role:'worker',piConnection:expect.objectContaining({apiKey:undefined,model:'updated-qwen'})}))
 })
+
+it('creates or adopts an Antigravity Agent with provider=agy',async()=>{
+    mocks.nativeRoom.mockImplementation(async(_room,path)=>path==='saved-sessions'?{sessions:[{...session,title:'Antigravity session'}],nextOffset:null}:{member:{id:'agy-member'}})
+    const actions=setup('permanent')
+    fireEvent.click(screen.getByText('Choose fixture'))
+    fireEvent.click(screen.getByRole('combobox',{name:'Provider'}))
+    fireEvent.click(screen.getByRole('option',{name:'Antigravity'}))
+    fireEvent.click(screen.getByRole('button',{name:'Existing conversation'}))
+    fireEvent.click(await screen.findByRole('button',{name:/Antigravity session/}))
+    fireEvent.click(screen.getByRole('button',{name:'Open conversation'}))
+    await waitFor(()=>expect(actions.onCreated).toHaveBeenCalledWith('agy-member'))
+    expect(mocks.nativeRoom).toHaveBeenCalledWith('room','agents',expect.objectContaining({
+        provider:'agy',
+        workspace:'/private/fixture',
+        machineId:'local',
+        confirmPreviousProcessEnded:true,
+        resume:{nativeSessionId:session.nativeSessionId,providerStoreFingerprint:session.providerStoreFingerprint}
+    }))
+})

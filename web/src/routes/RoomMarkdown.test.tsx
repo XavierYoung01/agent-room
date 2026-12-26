@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it } from 'vitest'
-import { cleanup, render } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { I18nProvider } from '@/lib/i18n-context'
 import { MarkdownRenderer } from '@/components/MarkdownRenderer'
 import { RoomMarkdown } from './RoomMarkdown'
+import { RoomFilePreviewProvider } from '@/lib/roomFilePreview'
 
 const emphasis = '你看到的“后期增长不高”，前面其实已经放进了很大的增长。'
 const reported = `**${emphasis}**10 月 8 日模型的基准路径。`
@@ -66,5 +67,37 @@ describe('Chinese Markdown emphasis across chat surfaces', () => {
         expect(container.querySelector('td strong')?.textContent).toBe('有效。')
         expect(container.querySelector('img')).toBeNull()
         expect(container.querySelector('a[href^="javascript:"]')).toBeNull()
+    })
+})
+
+describe('event-scoped file controls in Room Markdown', () => {
+    afterEach(cleanup)
+    it.each([
+        ['[Read README](README.md)', 'Read README', 'README.md'],
+        ['[Absolute](/workspace/README.md#intro)', 'Absolute', '/workspace/README.md'],
+        ['`docs/guide.md:12`', 'docs/guide.md:12', 'docs/guide.md'],
+        ['`/workspace/README.markdown`', '/workspace/README.markdown', '/workspace/README.markdown'],
+        ['`README`', 'README', 'README'],
+        ['[PDF](paper.pdf)', 'PDF', 'paper.pdf'], ['[Image](image.png)', 'Image', 'image.png']
+    ])('opens %s through the explicit event provider', (text, label, path) => {
+        const open = vi.fn()
+        render(<RoomFilePreviewProvider open={open}><RoomMarkdown text={text} /></RoomFilePreviewProvider>)
+        expect(open).not.toHaveBeenCalled()
+        fireEvent.click(screen.getByRole('button', { name: label }))
+        expect(open).toHaveBeenCalledExactlyOnceWith(path)
+    })
+    it('keeps HTTP links, code samples, HTML, and JavaScript outside local-file preview', () => {
+        const open = vi.fn()
+        const { container } = render(<RoomFilePreviewProvider open={open}><RoomMarkdown text={
+            '[Site](https://example.test/README.md)\n\n`cat README.md`\n\n```sh\ncat docs/guide.md\n```\n\n<script>window.pwned=true</script>\n\n[bad](javascript:README.md)'
+        } /></RoomFilePreviewProvider>)
+        expect(screen.getByRole('link', { name: 'Site' })).toHaveAttribute('href', 'https://example.test/README.md')
+        expect(screen.queryByRole('button')).toBeNull()
+        expect(container.querySelector('script')).toBeNull()
+        expect(open).not.toHaveBeenCalled()
+    })
+    it('does not enable local-file controls without an author-scoped provider', () => {
+        render(<RoomMarkdown text={'[README](README.md) and `/workspace/README.md`'} />)
+        expect(screen.queryByRole('button')).toBeNull()
     })
 })

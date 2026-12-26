@@ -79,6 +79,8 @@ export async function runAgentSession(opts: {
         'mcp',
         '--url',
         happyServer.url,
+        '--token-file',
+        happyServer.bridgeTokenFile(),
         '--tools',
         happyServer.toolNames.join(',')
     ]);

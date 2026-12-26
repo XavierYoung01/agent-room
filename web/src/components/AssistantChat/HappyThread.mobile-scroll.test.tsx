@@ -360,6 +360,84 @@ describe('explicit tail scrolling', () => {
 })
 
 describe('history loading feedback lifecycle', () => {
+    it('cancels a pending outline prepend when real manual scrolling returns toward newer messages', async () => {
+        let apply!: (version: number) => boolean
+        let finish!: (value: unknown) => void
+        const load = vi.fn().mockImplementation((beforeApply) => {
+            apply = beforeApply
+            return new Promise(resolve => { finish = resolve })
+        })
+        const cancel = vi.fn()
+        const view = renderThread(vi.fn(), 0, {
+            hasLoadedMessages: true, hasMoreMessages: true, onLoadMore: load,
+            onCancelLoadMore: cancel, outlineOpen: true
+        })
+        const sentinel = view.container.querySelector('.chat-scroll-content > [aria-hidden="true"]')!
+        vi.spyOn(sentinel, 'getBoundingClientRect').mockImplementation(() => ({
+            top: -view.viewport.scrollTop, bottom: 1 - view.viewport.scrollTop
+        } as DOMRect))
+        view.viewport.scrollTop = 600
+        act(() => vi.advanceTimersByTime(1800))
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Load older messages|加载更早消息/ })) })
+        expect(load).toHaveBeenCalledTimes(1)
+        fireEvent.wheel(view.viewport, { deltaY: 100 })
+        view.viewport.scrollTop = 702
+        fireEvent.scroll(view.viewport)
+        expect(cancel).toHaveBeenCalledOnce()
+        act(() => vi.advanceTimersByTime(500))
+        expect(screen.queryByRole('status')).toBeNull()
+        await act(async () => {
+            expect(apply(1)).toBe(false)
+            finish({ kind: 'stopped', reason: 'invalidated' })
+        })
+        expect(view.viewport.scrollTop).toBe(702)
+        expect(screen.getByRole('button', { name: /Load older messages|加载更早消息/ })).not.toBeDisabled()
+    })
+
+    it('keeps outline history through bottom-anchor restoration and permits the next page, then explicitly returns to the tail', async () => {
+        let apply!: (version: number) => boolean
+        let finish!: (value: unknown) => void
+        const load = vi.fn().mockImplementation((beforeApply) => {
+            apply = beforeApply
+            return new Promise(resolve => { finish = resolve })
+        })
+        const mode = vi.fn()
+        const view = renderThread(mode, 0, {
+            hasLoadedMessages: true, hasMoreMessages: true, onLoadMore: load, outlineOpen: true
+        })
+        view.viewport.scrollTop = view.viewport.scrollHeight - view.viewport.clientHeight
+        act(() => vi.advanceTimersByTime(1800))
+        mode.mockClear()
+
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Load older messages|加载更早消息/ })) })
+        expect(load).toHaveBeenCalledTimes(1)
+        expect(mode).toHaveBeenLastCalledWith('history')
+        fireEvent.scroll(view.viewport)
+        expect(mode).not.toHaveBeenCalledWith('tail')
+        expect(screen.getByRole('button', { name: /Loading…|加载中/ })).toBeDisabled()
+
+        await act(async () => {
+            expect(apply(1)).toBe(true)
+            finish({ kind: 'applied', historyVersion: 1, hasMore: true, addedRenderableCount: 200 })
+        })
+        view.rerenderThread(0, { historyVersion: 1, messagesVersion: 2 })
+        fireEvent.scroll(view.viewport)
+        expect(mode).not.toHaveBeenCalledWith('tail')
+        expect(screen.getByRole('button', { name: /Load older messages|加载更早消息/ })).not.toBeDisabled()
+
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Load older messages|加载更早消息/ })) })
+        expect(load).toHaveBeenCalledTimes(2)
+        await act(async () => {
+            expect(apply(2)).toBe(true)
+            finish({ kind: 'applied', historyVersion: 2, hasMore: true, addedRenderableCount: 200 })
+        })
+        view.rerenderThread(0, { historyVersion: 2, messagesVersion: 3, outlineOpen: false })
+        fireEvent.scroll(view.viewport)
+        expect(mode).not.toHaveBeenCalledWith('tail')
+        view.rerenderThread(1)
+        expect(mode).toHaveBeenLastCalledWith('tail')
+    })
+
     it('loads another page from a new wheel event at the unchanged top after the previous page settles', async () => {
         let complete!: () => void
         const load=vi.fn().mockImplementation((beforeApply:(version:number)=>boolean)=>new Promise(resolve=>{

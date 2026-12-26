@@ -1,10 +1,15 @@
 import { managerAgentAction } from '../../rooms/managerAgentAction'
+import { providerResourceStatus } from '../../rooms/providerResource'
 import { verifyRoomWorkspace } from '../../rooms/workspace'
 import { AgentLifecycleActionSchema, parseAgentLifecycleCommand } from '../../rooms/agentLifecycle'
 import { roomMentionHandles, roomMemberHandle, roomMemberHandles } from '../../rooms/mentions'
 import type { SyncEngine } from '../../sync/syncEngine'
 import { RoomTaskAgentRequestSchema } from '@hapi/protocol/roomAgentPolicy'
 import { launchReservedNativeTaskThroughRpc, enrollReservedNativeTaskThroughRpc } from '../../rooms/nativeTaskLaunch'
+import {
+    appliedConfigOf, configReport, latestCodexSol, loadClaudeCatalog, loadCodexCatalog, resolveRequestedAgentConfig,
+    ROOM_CREATION_DEFAULTS_DESCRIPTION, type RequestedAgentConfig, type RoomCatalogSources, type RoomCreatableProvider
+} from '../../rooms/roomModelCatalog'
 import { Hono } from 'hono'
 import { z } from 'zod'
 import { RoomEventPageQuerySchema, RoomReminderEventSchema, RoomWorkerPostSchema, type RoomAgentInventoryItem } from '@hapi/protocol/rooms'
@@ -62,7 +67,12 @@ export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManag
         if (!input.success) throw new RoomValidationError('Invalid Room tool request')
         let request: ReturnType<typeof roomToolRequest>
         try { request = roomToolRequest(input.data.name as RemoteRoomToolName,input.data.arguments) }
-        catch { throw new RoomValidationError('Unknown Room tool or invalid arguments; refresh its definition') }
+        catch (error) {
+            // Name the offending argument (for example a misspelled model option) instead of a generic refusal.
+            throw new RoomValidationError(error instanceof z.ZodError
+                ? `Invalid arguments for ${input.data.name}: ${error.issues.slice(0,5).map(issue => `${issue.path.join('.') || 'arguments'} ${issue.message}`).join('; ')}`
+                : 'Unknown Room tool or invalid arguments; refresh its definition')
+        }
         const response = await app.request('http://room-tools.local'+request.path, {
             method:request.method,headers:{authorization:'Bearer '+credential,'content-type':'application/json'},
             ...('body' in request ? {body:JSON.stringify(request.body)} : {})
@@ -96,22 +106,82 @@ export function createRoomToolRoutes(store: Store, getSseManager: () => SSEManag
             return result
         })
     })
+    // Native catalogs only (T-189): a Codex list through the Runner, or a running Claude Agent's own model list.
+    const catalogSources = (engine: SyncEngine): RoomCatalogSources => ({
+        listCodexModelsForMachine: machineId => engine.listCodexModelsForMachine(machineId),
+        listCodexModelsForSession: sessionId => engine.listCodexModelsForSession(sessionId),
+        listClaudeModelsForSession: sessionId => engine.listClaudeModelsForSession(sessionId)
+    })
+    /** Running Claude Agents that can report the provider's model list, most relevant first: the Manager, this Room, then this machine. */
+    const claudeCatalogDonors = (engine: SyncEngine, context: { namespace: string; memberId: string; machineId: string }, members: Array<{ id: string; provider: string; sessionId: string | null; state: string; archivedAt?: number | null }>): string[] => {
+        const running = (sessionId: string | null | undefined) => sessionId && engine.getSessionByNamespace(sessionId, context.namespace)?.active ? sessionId : null
+        const manager = members.find(member => member.id === context.memberId)
+        const room = members.filter(member => member.provider === 'claude' && member.id !== context.memberId && member.state !== 'removed' && !member.archivedAt).map(member => member.sessionId)
+        const machine = engine.getSessionsByNamespace(context.namespace)
+            .filter(session => session.active && session.metadata?.flavor === 'claude' && session.metadata?.machineId === context.machineId).map(session => session.id)
+        return [manager?.provider === 'claude' ? manager.sessionId : null, ...room, ...machine].map(running).filter((id): id is string => Boolean(id))
+    }
+    app.get('/room-tools/models', c => run(c, async credential => {
+        const query = z.object({ provider: z.enum(['claude', 'codex']).optional(), agent: z.string().min(1).max(120).optional() }).strict().safeParse(c.req.query())
+        if (!query.success) throw new RoomValidationError('Invalid model query: use provider (claude or codex) and/or agent (a handle from room_members)')
+        const context = store.rooms.nativeManagerContext(credential), engine = getEngine?.()
+        if (!engine) throw new RoomConflictError('Native Runner unavailable')
+        const members = store.rooms.readForWorker(credential, Number.MAX_SAFE_INTEGER, 1).snapshot.members
+        const sources = catalogSources(engine)
+        if (query.data.agent) {
+            const handle = query.data.agent.replace(/^@/, '').toLocaleLowerCase()
+            const matches = members.filter(member => member.state !== 'removed' && roomMemberHandles(member).includes(handle))
+            if (matches.length !== 1) throw new RoomValidationError('Unknown or ambiguous Agent handle; use one from room_members')
+            const member = matches[0]!
+            if (member.provider !== 'claude' && member.provider !== 'codex') throw new RoomValidationError('Model choices are only available for Claude and Codex Agents')
+            if (query.data.provider && query.data.provider !== member.provider) throw new RoomValidationError(`${roomMemberHandle(member)} is a ${member.provider} Agent, not ${query.data.provider}`)
+            const session = member.sessionId ? engine.getSessionByNamespace(member.sessionId, context.namespace) : undefined
+            const running = Boolean(member.sessionId && session?.active)
+            const catalog = running
+                ? member.provider === 'codex' ? await loadCodexCatalog(sources, { sessionId: member.sessionId! }) : await loadClaudeCatalog(sources, [member.sessionId!])
+                : { provider: member.provider, available: false as const, reason: 'This Agent is not running, so it cannot report its own model list. Ask without agent for the provider list.' }
+            return { agent: { handle: roomMemberHandle(member), provider: member.provider, state: member.state, running,
+                current: appliedConfigOf(member.provider, session), catalog } }
+        }
+        const providers: RoomCreatableProvider[] = query.data.provider ? [query.data.provider] : ['codex', 'claude']
+        const catalogs = await Promise.all(providers.map(provider => provider === 'codex'
+            ? loadCodexCatalog(sources, { machineId: context.machineId })
+            : loadClaudeCatalog(sources, claudeCatalogDonors(engine, context, members))))
+        const codexCatalog = catalogs.find(catalog => catalog.provider === 'codex')
+        const sol = codexCatalog && latestCodexSol(codexCatalog)
+        return { catalogs, whenOmitted: { ...ROOM_CREATION_DEFAULTS_DESCRIPTION,
+            ...(sol ? { codex: { ...ROOM_CREATION_DEFAULTS_DESCRIPTION.codex, model: sol.id,
+                effort: sol.supportedEfforts.includes('medium') ? 'medium' : sol.defaultEffort } } : {}) },
+            usage: 'Pass model and effort to room_create_agent using these exact ids; effort must be one of that model\'s supportedEfforts.' }
+    }))
     app.post('/room-tools/:creating{task-agent|create-agent}', async c => {
         const input=RoomTaskAgentRequestSchema.safeParse(await c.req.json().catch(()=>null))
-        if (!input.success) return c.json({error:'Invalid task-agent request'},422)
+        if (!input.success) return c.json({error:'Invalid task-agent request: '+input.error.issues.slice(0,3).map(issue=>`${issue.path.join('.')||'request'} ${issue.message}`).join('; ')},422)
         return run(c,async credential=> {
             const context=store.rooms.nativeManagerContext(credential), engine=getEngine?.()
             if (!engine) throw new RoomConflictError('Native Runner unavailable')
-            const limits=store.rooms.reachLimitStatuses(context.namespace,context.roomId).filter(s=>s.provider===input.data.provider)
-            const resource=limits.some(s=>s.phase==='limited'||s.phase==='recheck_due')?'limited':
-                limits.some(s=>s.phase==='recovered')?'available':'unknown'
+            const resource=providerResourceStatus(store.rooms,context.namespace,context.roomId,input.data.provider)
             const verifiedWorkspace = await verifyRoomWorkspace(input.data.workspace)
+            // A chosen model/effort is checked against the native catalog BEFORE anything is reserved or launched; a replay of an
+            // existing command skips this and returns its recorded outcome.
+            let requestedConfig: RequestedAgentConfig | undefined
+            if ((input.data.model !== undefined || input.data.effort !== undefined) &&
+                !store.rooms.native.getReservation(context.namespace,context.roomId,input.data.commandId)) {
+                const sources = catalogSources(engine)
+                const catalog = input.data.provider === 'codex'
+                    ? await loadCodexCatalog(sources, { machineId: context.machineId })
+                    : await loadClaudeCatalog(sources, claudeCatalogDonors(engine, context, store.rooms.readForWorker(credential, Number.MAX_SAFE_INTEGER, 1).snapshot.members))
+                requestedConfig = resolveRequestedAgentConfig(input.data.provider, catalog, { model: input.data.model, effort: input.data.effort })
+            }
             const created=store.rooms.native.reserveTaskAgent(context.namespace,context.roomId,context.credentialId,input.data,resource,verifiedWorkspace)
             if (!created.inserted) {const handoff=store.rooms.taskHandoffStatus(credential,input.data.commandId);return c.req.path.endsWith('/create-agent')?{inserted:false,creationState:created.reservation.state,handoff}:{reservation:created.reservation,inserted:false,taskInput:handoff}}
             await launchReservedNativeTaskThroughRpc(store.rooms.native,context.namespace,context.roomId,input.data.commandId,context.machineId,engine)
-            const member=await enrollReservedNativeTaskThroughRpc(store.rooms,context.namespace,context.roomId,input.data.commandId,engine)
+            const member=await enrollReservedNativeTaskThroughRpc(store.rooms,context.namespace,context.roomId,input.data.commandId,engine,requestedConfig?{requestedConfig}:{})
             const handoff=store.rooms.taskHandoffStatus(credential,input.data.commandId)
-            return c.req.path.endsWith('/create-agent')?{member,inserted:true,handoff}:{member,inserted:true,taskInput:handoff}
+            if (!c.req.path.endsWith('/create-agent')) return {member,inserted:true,taskInput:handoff}
+            // Read back what the native session confirmed, so the Manager never has to assume its choice took effect.
+            const config=configReport(input.data.provider,{model:input.data.model,effort:input.data.effort},appliedConfigOf(input.data.provider,member.sessionId?engine.getSessionByNamespace(member.sessionId,context.namespace):undefined))
+            return {member,inserted:true,handoff,config}
         })
     })
     app.post('/room-tools/read-confirmation', async c => {

@@ -1,3 +1,4 @@
+import { ROOM_LAUNCH_REASONS } from '@hapi/protocol/roomLaunchReason'
 import { formatMessageTimestamp, formatMessageTimestampTitle } from '@/chat/presentation'
 import { VoiceInputErrorNotice } from '@/components/ChatInput/VoiceInputErrorNotice'
 import { CreateRoomDialog } from './CreateRoomDialog'
@@ -23,12 +24,13 @@ import { ConversationEmptyState } from '@/components/ConversationEmptyState'
 import { isRoomConversationMessage, isRoomSystemNotice } from '@hapi/protocol/roomMessageReads'
 import { RoomMessageReaders } from './RoomMessageReaders'
 import { RoomAgentSidebar } from './RoomAgentSidebar'
+import { RoomMessageStar, useRoomMessageStars } from './RoomMessageStar'
 import { NativeRoomWorkingAgents } from './NativeRoomAgents'
 import { RoomSupervision } from './RoomSupervision'
 import { RoomArtifactNotice } from './RoomArtifactNotice'
 import { RoomCompletionNotice } from './RoomCompletionNotice'
 import { isOwnerAddressedMessage, parseMessageIntent } from '@/lib/roomMessageIntent'
-import { RoomMarkdown } from './RoomMarkdown'
+import { RoomEventFilePreview, RoomEventMarkdown } from './RoomEventFilePreview'
 import { RoomImageCard } from './RoomImageCard'
 import { RoomDictationInput } from './RoomDictationInput'
 import { RoomAvatar, RoomHumanAvatar, RoomSupervisionAvatar } from './RoomIdentity'
@@ -39,6 +41,13 @@ import { roomMessageDisplayText } from '@/lib/roomReplies'
 import { roomProcessingByEvent, type VisibleProcessing } from '@/lib/roomProcessing'
 import { Spinner } from '@/components/Spinner'
 import { MoreVerticalIcon, SearchIcon, SettingsIcon } from '@/components/icons'
+
+/** The Runner's explanation of a failed start, when it gave one the table knows. */
+function launchFailureText(reason: unknown): string {
+    const code = reason && typeof reason === 'object' ? (reason as { code?: unknown }).code : undefined
+    return typeof code === 'string' && code !== 'unknown' && Object.hasOwn(ROOM_LAUNCH_REASONS, code)
+        ? ' ' + ROOM_LAUNCH_REASONS[code as keyof typeof ROOM_LAUNCH_REASONS].text : ''
+}
 
 const uuid = () => crypto.randomUUID()
 const roomToolbarButton = 'ui-icon-button relative'
@@ -105,6 +114,8 @@ export function eventText(event: RoomEvent, members: RoomMember[]): string {
     if (event.kind === 'member_added') return `${String(event.payload.displayName ?? 'A coworker')} joined the room.`
     if (event.kind === 'member_renamed') return `${String(event.payload.from ?? 'A coworker')} is now ${String(event.payload.displayName ?? 'renamed')}.`
     if (event.kind === 'member_removed') return `${String(event.payload.displayName ?? 'A coworker')} was kicked from the room. See the member lifecycle record for its process outcome.`
+    if (event.kind === 'member_controlled' && (event.payload.action === 'Agent resume failed' || event.payload.action === 'Agent start failed'))
+        return `${String(event.payload.displayName ?? 'Agent')}: ${event.payload.action === 'Agent resume failed' ? 'resume' : 'start'} failed. The Runner confirmed ${event.payload.proof === 'not_started' ? 'the session was not started' : 'the started process exited'}; nothing is running.${launchFailureText(event.payload.reason)}`
     if (event.kind === 'member_controlled') return `${String(event.payload.action ?? 'Control')} applied.`
     if (event.kind === 'delivery_updated') {
         const recipient = members.find(member => member.id === event.recipientIds[0])?.displayName ?? 'agent'
@@ -261,9 +272,9 @@ function RoomProcessingIndicator({ status }: { status: VisibleProcessing }) {
     </div>
 }
 
-function RoomConversation(props: { roomId: string; members: RoomMember[]; historicalMembers?: import('@hapi/protocol/rooms').RoomMemberIdentity[]; events: RoomEvent[]; questions: RoomClaudeQuestion[]; codexQuestions: RoomCodexQuestion[]; nativePrompts: RoomNativePrompt[]; questionsLoaded: boolean; roomAgents: Array<{ member: RoomMember; agent: RoomAgentInventoryItem | null }>; jumpRequest?: { roomId: string; eventId: string; nonce: string } | null; readOnly?: boolean; canUpdateProcessing?: boolean }) {
+function RoomConversation(props: { roomId: string; nextBeforeSeq: number | null; members: RoomMember[]; historicalMembers?: import('@hapi/protocol/rooms').RoomMemberIdentity[]; events: RoomEvent[]; questions: RoomClaudeQuestion[]; codexQuestions: RoomCodexQuestion[]; nativePrompts: RoomNativePrompt[]; questionsLoaded: boolean; roomAgents: Array<{ member: RoomMember; agent: RoomAgentInventoryItem | null }>; jumpRequest?: { roomId: string; eventId: string; nonce: string } | null; readOnly?: boolean; canUpdateProcessing?: boolean }) {
     const rt = useRoomText()
-    const { api } = useAppContext()
+    const { api, user } = useAppContext()
     const queryClient = useQueryClient()
     const avatarMembers=useMemo(()=>[...props.members,...(props.historicalMembers??[])],[props.members,props.historicalMembers])
     const { composerEnterBehavior } = useComposerEnterBehavior()
@@ -273,13 +284,13 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
     const imagePicker = useRef<HTMLInputElement>(null)
     const timeline = useRef<HTMLDivElement>(null)
     const timelineContent = useRef<HTMLDivElement>(null)
-    const earlierScroll = useRef<{ height: number; top: number } | null>(null)
+    const earlierScroll = useRef<{ height: number; top: number; beforeSeq: number | null } | null>(null)
     const followedRoom = useRef<string | null>(null)
     const handledJump = useRef<typeof props.jumpRequest>(null)
     const followLatest = useRef(true)
     const observedSeq = useRef(0)
     const [newUpdates, setNewUpdates] = useState(0)
-    const [displayLimit, setDisplayLimit] = useState(120)
+    const [displayLimit, setDisplayLimit] = useState(40)
     const [composerHeight, setComposerHeight] = useState(0)
     const [dictationError, setDictationError] = useState<string | null>(null)
     const [text, setText] = useState(() => localStorage.getItem(draftKey) ?? '')
@@ -291,6 +302,10 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
     const [referenceEventIds, setReferenceEventIds] = useState<string[]>([])
     const [revealEventId, setRevealEventId] = useState<string | null>(null)
     const [highlightedEventId, setHighlightedEventId] = useState<string | null>(null)
+    const [filePreview, setFilePreview] = useState<{ roomId: string; eventId: string; path: string } | null>(null)
+    const openFilePreview = useCallback((eventId: string, path: string) => {
+        setFilePreview({ roomId: props.roomId, eventId, path })
+    }, [props.roomId])
     const [referenceError, setReferenceError] = useState<string | null>(null)
     const [attachments, setAttachments] = useState<RoomAttachment[]>([])
     const attachmentsRef = useRef<RoomAttachment[]>([])
@@ -311,6 +326,7 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
         const formerRoom = currentRoomId.current
         currentRoomId.current = props.roomId
         setReferenceEventIds([])
+        setFilePreview(null)
         for (const item of attachmentsRef.current) {
             canceledAttachments.current.add(item.key)
             URL.revokeObjectURL(item.previewUrl)
@@ -375,7 +391,9 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
         for (const reader of messageReaders.data?.readers ?? []) result.set(reader.eventId, [...(result.get(reader.eventId) ?? []), reader])
         return result
     }, [messageReaders.data])
-    const ownerReadKey = queryKeys.roomOwnerMentionReads(props.roomId)
+    const ownerStars = useRoomMessageStars(props.roomId, Boolean(props.canUpdateProcessing && !props.readOnly))
+    const starredIds = useMemo(() => new Set(ownerStars.data?.eventIds ?? []), [ownerStars.data])
+    const ownerReadKey = [...queryKeys.roomOwnerMentionReads(props.roomId), user?.id]
     const ownerReads = useQuery({ queryKey: ownerReadKey, queryFn: () => api.getRoomMessageReads(props.roomId), staleTime: 30_000 })
     const ownerSeen = useMemo(() => new Set(ownerReads.data?.eventIds ?? []), [ownerReads.data])
     const markRead = useMutation({
@@ -405,14 +423,34 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
         const first = displayedEvents[0]
         windowAnchor.current = first ? { roomId: props.roomId, eventId: first.id } : null
     }, [props.roomId, renderableEvents, displayedEvents, displayLimit])
-    useEffect(() => { setDisplayLimit(120); earlierScroll.current = null }, [props.roomId])
+    const expandHistory = (beforeSeq: number | null) => {
+        const element = timeline.current
+        earlierScroll.current = element ? { height: element.scrollHeight, top: element.scrollTop, beforeSeq } : null
+        followLatest.current = false
+        setDisplayLimit(limit => limit + 120)
+    }
+    const earlier = useMutation({
+        mutationFn: (beforeSeq: number) => api.getRoomEventHistory(props.roomId, beforeSeq),
+        onSuccess: (page, beforeSeq) => {
+            const key = queryKeys.roomEvents(props.roomId)
+            const current = queryClient.getQueryData<RoomEventHistory>(key)
+            if (current?.nextBeforeSeq !== beforeSeq) return
+            expandHistory(page.nextBeforeSeq)
+            queryClient.setQueryData(key, mergeRoomEventHistory(current, page))
+        }
+    })
     useLayoutEffect(() => {
         const previous = earlierScroll.current
         const element = timeline.current
-        if (!previous || !element) return
+        if (!previous || !element || previous.beforeSeq !== props.nextBeforeSeq) return
         element.scrollTop = previous.top + element.scrollHeight - previous.height
         earlierScroll.current = null
-    }, [displayLimit])
+    }, [displayLimit, props.nextBeforeSeq])
+    // A search or reference can reveal an isolated older card. Keep the paging
+    // control at the start of the continuous history, below any such cards.
+    const beforeSeq = props.nextBeforeSeq
+    const isolatedCount = beforeSeq === null ? 0 : displayedEvents.filter(event => event.seq < beforeSeq).length
+    const hasHidden = renderableEvents.length > displayedEvents.length
     const processingByEvent = useMemo(() => roomProcessingByEvent(props.events), [props.events])
     const revealEvent = useCallback(async (eventId: string) => {
         setReferenceError(null)
@@ -420,9 +458,11 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
         if (eventById.has(eventId)) return
         try {
             const { event } = await api.getRoomEvent(props.roomId, eventId)
+            // Supervision records store a sequence number, while the DOM uses the canonical ID.
+            setRevealEventId(current => current === eventId ? event.id : current)
             queryClient.setQueryData<RoomEventHistory>(queryKeys.roomEvents(props.roomId), previous => {
                 if (!previous || previous.events.some(item => item.id === event.id)) return previous
-                return { ...previous, events: [...previous.events, event].sort((a, b) => a.seq - b.seq) }
+                return mergeRoomEventHistory(previous, { events: [event] })
             })
         } catch {
             setRevealEventId(null)
@@ -597,8 +637,7 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
             // Show the committed message immediately. Keep the page cursor so
             // intervening receipt events are still fetched rather than skipped.
             queryClient.setQueryData<RoomEventHistory>(queryKeys.roomEvents(props.roomId), previous =>
-                mergeRoomEventHistory(previous, { events: [result.event],
-                    nextAfterSeq: previous?.nextAfterSeq ?? 0, hasMore: false }))
+                previous && mergeRoomEventHistory(previous, { events: [result.event] }))
             setText(current => current === submitted.text ? '' : current)
             updateAttachments(current => {
                 for (const item of current) if (item.image && submitted.imageIds.includes(item.image.id)) URL.revokeObjectURL(item.previewUrl)
@@ -633,7 +672,10 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
         </article>
         return <article id={`room-event-${event.id}`} tabIndex={-1} key={event.id} className={`mx-auto max-w-3xl scroll-mt-4 rounded-xl outline-none ${highlightedEventId === event.id ? 'ring-2 ring-[var(--app-link)]' : ''}`}>
                     <div className="flex items-center gap-2">{event.payload.provider === 'room-supervision' ? <RoomSupervisionAvatar /> : actor ? <RoomAvatar member={actor} members={avatarMembers} size={26} /> : event.actor.kind === 'human' ? <RoomHumanAvatar name={event.actor.displayName} /> : null}<strong className="min-w-0 truncate text-sm" title={event.actor.displayName}>{event.actor.displayName}</strong><time dateTime={new Date(event.createdAt).toISOString()} title={formatMessageTimestampTitle(new Date(event.createdAt))} className="shrink-0 text-xs text-[var(--app-hint)]">{formatMessageTimestamp(new Date(event.createdAt))}</time><span className="ml-auto text-xs text-[var(--app-hint)]">#{event.seq}</span></div>
-                    <div className={`ui-chat-copy relative mt-1 rounded-xl px-4 py-3 border border-[var(--app-border)] ${event.payload.provider === 'room-supervision' ? 'room-message-supervision' : event.actor.kind === 'human' ? 'bg-[var(--app-chat-user-surface-bg)]' : event.actor.kind === 'manager' ? 'room-message-manager' : event.actor.kind === 'worker' ? 'room-message-agent' : 'room-message-system'}`}>{ownerUnread ? <span aria-label={rt("Unread message")} className="absolute right-2 top-2 h-2 w-2 rounded-full bg-red-500" /> : null}{(Array.isArray(event.payload.referenceEventIds) ? event.payload.referenceEventIds.filter((id): id is string => typeof id === 'string').slice(0,20) : event.causeEventId ? [event.causeEventId] : []).map(id => { const source=eventById.get(id); return <a key={id} href={`#room-event-${id}`} onClick={click => { click.preventDefault(); void revealEvent(id) }} className="mb-2 block truncate rounded-md border-l-2 border-[var(--app-border)] pl-2 text-xs text-[var(--app-hint)] hover:text-[var(--app-link)] focus-visible:ring-2 focus-visible:ring-[var(--app-link)]" aria-label={`References event ${id}`}>↳ {source ? `#${source.seq} ${source.actor.displayName}: ${eventExcerpt(source, props.members)}` : rt("Referenced message")}</a> })}{event.kind === 'message' && event.payload.text ? <><RoomMarkdown text={parseMessageIntent(roomMessageDisplayText(event, cited ?? null)).text} /></> : event.kind !== 'message' && event.payload.provider === 'room-supervision' ? <RoomSupervision event={event} events={props.events} onJump={id => { void revealEvent(id) }} /> : event.kind !== 'message' ? <span className="whitespace-pre-wrap">{eventText(event, props.members)}</span> : null}{event.kind === 'message' && Array.isArray(event.payload.images) ? <div className="mt-2 flex flex-wrap gap-2">{(event.payload.images as RoomImage[]).map(image => <RoomImageCard key={image.id} image={image} />)}</div> : null}</div>
+                    <div className={`ui-chat-copy relative mt-1 rounded-xl px-4 py-3 border border-[var(--app-border)] ${event.payload.provider === 'room-supervision' ? 'room-message-supervision' : event.actor.kind === 'human' ? 'bg-[var(--app-chat-user-surface-bg)]' : event.actor.kind === 'manager' ? 'room-message-manager' : event.actor.kind === 'worker' ? 'room-message-agent' : 'room-message-system'}`}>{ownerUnread ? <span aria-label={rt("Unread message")} className="absolute right-2 top-2 h-2 w-2 rounded-full bg-red-500" /> : null}{(Array.isArray(event.payload.referenceEventIds) ? event.payload.referenceEventIds.filter((id): id is string => typeof id === 'string').slice(0,20) : event.causeEventId ? [event.causeEventId] : []).map(id => { const source=eventById.get(id); return <a key={id} href={`#room-event-${id}`} onClick={click => { click.preventDefault(); void revealEvent(id) }} className="mb-2 block truncate rounded-md border-l-2 border-[var(--app-border)] pl-2 text-xs text-[var(--app-hint)] hover:text-[var(--app-link)] focus-visible:ring-2 focus-visible:ring-[var(--app-link)]" aria-label={`References event ${id}`}>↳ {source ? `#${source.seq} ${source.actor.displayName}: ${eventExcerpt(source, props.members)}` : rt("Referenced message")}</a> })}{event.kind === 'message' && event.payload.text ? <><RoomEventMarkdown event={event} text={parseMessageIntent(roomMessageDisplayText(event, cited ?? null)).text} onOpenFile={openFilePreview} /></> : event.kind !== 'message' && event.payload.provider === 'room-supervision' ? <RoomSupervision event={event} events={props.events} onJump={id => { void revealEvent(id) }} /> : event.kind !== 'message' ? <span className="whitespace-pre-wrap">{eventText(event, props.members)}</span> : null}{event.kind === 'message' && Array.isArray(event.payload.images) ? <div className="mt-2 flex flex-wrap gap-2">{(event.payload.images as RoomImage[]).map(image => <RoomImageCard key={image.id} image={image} />)}</div> : null}
+                        {!props.readOnly && props.canUpdateProcessing && ownerStars.data && isOwnerAddressedMessage(event, props.roomId)
+                            ? <div className="mt-1 flex justify-end"><RoomMessageStar roomId={props.roomId} eventId={event.id} starred={starredIds.has(event.id)} /></div> : null}
+                    </div>
                     {questionId && !props.readOnly ? <div className="mt-2 flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/25 bg-amber-500/[.06] px-3 py-2 text-xs" aria-label={isCodexQuestion ? rt("Codex question status") : rt("Claude question controls")}>
                         {isCodexQuestion ? <span className="min-w-0 flex-1 text-[var(--app-fg)]">{codexResolved ? rt("The native Codex request was resolved. See the cited event.") : event.payload.humanOnly === true ? rt("Human choice required. Inspect the owner card when available, or use the Codex terminal.") : Date.now() > Number(event.payload.expiresAt ?? 0) ? "Manager answer window ended. Inspect the native Codex menu." : `Manager may answer until ${new Date(Number(event.payload.expiresAt)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}; you can answer in the terminal first.`}</span> : event.payload.humanOnly === true ? <span className="text-amber-800 dark:text-amber-200">{rt("Human choice required. The native Claude menu is available now.")}</span> : pendingQuestion ? <><span className="min-w-0 flex-1 text-[var(--app-fg)]">Waiting for Manager until {new Date(pendingQuestion.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}. You can take over at any time.</span><button type="button" disabled={takeOverQuestion.isPending} onClick={() => takeOverQuestion.mutate(questionId)} className="rounded-lg border border-amber-500/40 bg-[var(--app-bg)] px-3 py-1.5 font-semibold text-amber-800 transition hover:bg-amber-500/10 disabled:opacity-50 dark:text-amber-200">{takeOverQuestion.isPending && takeOverQuestion.variables === questionId ? rt("Returning…") : rt("I’ll answer in terminal")}</button></> : <span className="text-[var(--app-hint)]">{props.questionsLoaded ? 'Manager wait ended. Check the Claude terminal for the current question.' : rt("Checking question status…")}</span>}
                         {takeOverQuestion.isError && takeOverQuestion.variables === questionId ? <span role="alert" className="w-full text-red-600">{takeOverQuestion.error.message}</span> : null}
@@ -654,14 +696,16 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
                     {markRead.isError && markRead.variables === event.id ? <p role="alert" className="mt-1 text-right text-xs text-[var(--ui-warning)]">{rt("Could not mark read. Try again.")}</p> : null}
                 </article> }), [
         displayedEvents, props.members, avatarMembers, eventById, props.roomId, highlightedEventId,
-        processingByEvent, props.readOnly, props.canUpdateProcessing, ownerReads.data, ownerSeen, markRead.isPending, markRead.isError, markRead.variables, markRead.mutate,
+        processingByEvent, props.readOnly, props.canUpdateProcessing, ownerReads.data, ownerSeen, ownerStars.data, starredIds, markRead.isPending, markRead.isError, markRead.variables, markRead.mutate,
         props.questions, props.questionsLoaded, props.roomAgents, props.nativePrompts,
         props.codexQuestions, props.events, receipts, readersByEvent, deliveryAttention.data, revealEvent, handOffToEvent, referenceEventIds,
         takeOverQuestion.isPending, takeOverQuestion.variables, takeOverQuestion.isError,
-        takeOverQuestion.error, takeOverQuestion.mutate
+        takeOverQuestion.error, takeOverQuestion.mutate, openFilePreview
     ])
     return (
         <section className="flex min-h-0 flex-1 flex-col" aria-label={rt("Room conversation")}>
+            <RoomEventFilePreview roomId={props.roomId} eventId={filePreview?.roomId === props.roomId ? filePreview.eventId : null}
+                path={filePreview?.roomId === props.roomId ? filePreview.path : null} onClose={() => setFilePreview(null)} />
             {activeAgents.length ? <div className="border-b border-emerald-500/20 bg-emerald-500/[.06] px-4 py-2 md:px-8" aria-live="polite">
                 <div className="mx-auto flex max-w-3xl items-center gap-2 overflow-x-auto text-xs">
                     <span className="relative h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
@@ -678,14 +722,14 @@ function RoomConversation(props: { roomId: string; members: RoomMember[]; histor
             }} className="app-scroll-y min-h-0 flex-1 px-4 py-6 md:px-8" aria-label={rt("Room messages")} aria-live="polite">
                 {referenceError ? <p role="alert" className="mx-auto mb-3 max-w-3xl text-xs text-red-600">{referenceError}</p> : null}
                 <div ref={timelineContent} className="mx-auto w-full max-w-3xl space-y-5">
-                {renderableEvents.length > displayedEvents.length ? <button type="button" onClick={() => {
-                    const element = timeline.current
-                    earlierScroll.current = element ? { height: element.scrollHeight, top: element.scrollTop } : null
-                    followLatest.current = false
-                    setDisplayLimit(limit => limit + 120)
-                }} className="mx-auto block min-h-11 rounded-lg border border-[var(--app-border)] px-4 text-sm font-semibold text-[var(--app-link)] focus-visible:ring-2 focus-visible:ring-[var(--app-link)]">{rt("Show 120 earlier messages")}</button> : null}
-                {eventItems}
-                {!renderableEvents.some(isRoomConversationMessage) ? <ConversationEmptyState /> : null}
+                {eventItems.slice(0, isolatedCount)}
+                {earlier.isError ? <p role="alert" className="text-center text-sm text-[var(--ui-warning)]">{rt("Could not load earlier messages. Try again.")}</p> : null}
+                {hasHidden || beforeSeq !== null ? <button type="button" disabled={earlier.isPending} onClick={() => {
+                    if (hasHidden) expandHistory(beforeSeq)
+                    else if (beforeSeq !== null) earlier.mutate(beforeSeq)
+                }} className="mx-auto block min-h-11 rounded-lg border border-[var(--app-border)] px-4 text-sm font-semibold text-[var(--app-link)] focus-visible:ring-2 focus-visible:ring-[var(--app-link)]">{rt(earlier.isPending ? "Loading…" : "Show earlier messages")}</button> : null}
+                {eventItems.slice(isolatedCount)}
+                {beforeSeq === null && !renderableEvents.some(isRoomConversationMessage) ? <ConversationEmptyState /> : null}
                 </div>
             </div>
             </div>
@@ -770,7 +814,7 @@ export function RoomPurgeDialog(props: { room: RoomRecord; open: boolean; onOpen
         <Dialog.Content className="ui-centered-dialog fixed left-1/2 top-1/2 z-50 max-h-[90dvh] w-[min(92vw,32rem)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto ui-dialog ui-form p-5">
             <Dialog.Title className="ui-dialog-title break-words">{rt("Delete")}{props.room.name} permanently?</Dialog.Title>
             <Dialog.Description className="mt-2 text-sm text-[var(--app-hint)]">{rt("This stops Room-owned Agents and permanently removes this Room's data and Agent Room's old backups. Claude/Codex history and external Agents remain.")}</Dialog.Description>
-            {job ? <p role="status" className="mt-4 rounded-lg border border-[var(--app-border)] p-3 text-sm">{rt("Deletion:")}{job.state}. {job.lastError ?? (job.state==='blocked'?'Could not confirm that an owned Agent stopped. Room data is retained; the uncertain stop is not repeated automatically.':'')} {job.attachedMembersNotStopped ? `${job.attachedMembersNotStopped} external Agent(s) were not stopped.` : ''}</p> : null}
+            {job ? <p role="status" className="mt-4 rounded-lg border border-[var(--app-border)] p-3 text-sm">{rt(job.state==='backups_pending'?'Cleaning old Room history…':job.state==='logs_pending'?'Finishing deletion…':'Deletion in progress')}. {job.lastError ?? (job.state==='blocked'?'Could not confirm that an owned Agent stopped. Room data is retained; the uncertain stop is not repeated automatically.':'')} {job.attachedMembersNotStopped ? `${job.attachedMembersNotStopped} external Agent(s) were not stopped.` : ''}</p> : null}
             {status.error && props.room.lifecycleState === 'deleting' ? <p role="alert" className="mt-3 text-sm text-red-600">{rt("Could not read deletion status:")}{status.error.message}</p> : null}
             {submit.error || retry.error || retain.error ? <p role="alert" className="mt-3 text-sm text-red-600">{submit.error?.message ?? retry.error?.message ?? retain.error?.message}</p> : null}
             {job?.state === 'blocked' ? <div className="mt-3 space-y-3 rounded-lg border border-amber-500/30 p-3 text-sm">
@@ -836,7 +880,7 @@ export function RoomLifecycleControls(props: { room: RoomRecord; members?: RoomM
         <Dialog.Portal><Dialog.Overlay className="fixed inset-0 z-40 bg-black/40" /><Dialog.Content onEscapeKeyDown={event=>{if(mutation.isPending)event.preventDefault()}} onInteractOutside={event=>{if(mutation.isPending)event.preventDefault()}} className="ui-dialog ui-centered-dialog fixed left-1/2 top-1/2 z-50 w-[min(92vw,28rem)] -translate-x-1/2 -translate-y-1/2 p-5">
             <Dialog.Title className="ui-dialog-title break-words">{rt("Archive room")} “{props.room.name}”?</Dialog.Title>
             <Dialog.Description className="mt-2 text-sm text-[var(--app-hint)]">{rt("Stops Agents and pauses Room messages. Conversations are kept for restoring.")}</Dialog.Description>
-            {'archiveState' in (mutation.data??{}) && (mutation.data as {archiveState?:string}).archiveState==='waiting'?<div role="status" className="mt-3 rounded-lg border border-[var(--app-border)] p-3 text-sm"><p>{rt("Archive is waiting for Agents to stop. Check again; an uncertain stop is not repeated.")}</p>{((mutation.data as {pendingAgents?:Array<{displayName:string;state:string}>}).pendingAgents??[]).map((agent,index)=><p key={index} className="mt-1 text-xs text-[var(--app-hint)]">{agent.displayName} · {rt(agent.state==='unknown'?"Stop not confirmed":"Waiting")}</p>)}</div>:null}
+            {'archiveState' in (mutation.data??{}) && (mutation.data as {archiveState?:string}).archiveState==='waiting'?<div role="status" className="mt-3 rounded-lg border border-[var(--app-border)] p-3 text-sm"><p>{rt("Archive is waiting for Agent status to be confirmed. Check again; no uncertain operation is repeated.")}</p>{((mutation.data as {pendingAgents?:Array<{displayName:string;state:string}>}).pendingAgents??[]).map((agent,index)=><p key={index} className="mt-1 text-xs text-[var(--app-hint)]">{agent.displayName} · {rt(agent.state==='launch-unconfirmed'?"Launch not confirmed":agent.state==='unknown'?"Stop not confirmed":"Waiting")}</p>)}</div>:null}
                             {mutation.error ? <p role="alert" className="mt-2 text-xs text-[var(--ui-danger)]">{mutation.error.message}</p> : null}
             <div className="mt-4 flex justify-end gap-2"><Dialog.Close asChild><button type="button" disabled={mutation.isPending} className="ui-button">{rt("Cancel")}</button></Dialog.Close><button type="button" disabled={mutation.isPending} onClick={() => mutation.mutate()} className="ui-button ui-button-primary">{mutation.isPending ? rt("Archiving…") : 'archiveState' in (mutation.data??{}) && (mutation.data as {archiveState?:string}).archiveState==='waiting' ? rt("Check again") : rt("Confirm")}</button></div>
         </Dialog.Content></Dialog.Portal>
@@ -853,14 +897,23 @@ function SelectedRoom(props: { roomId: string; rooms: RoomRecord[]; inventory: R
     const [jumpRequest, setJumpRequest] = useState<{ roomId: string; eventId: string; nonce: string } | null>(null)
     const jumpToSearchResult = (eventId: string) => setJumpRequest({ roomId: props.roomId, eventId, nonce: uuid() })
     const snapshot = useQuery({ queryKey: queryKeys.room(props.roomId), queryFn: () => api.getRoom(props.roomId) })
-    const events = useQuery({ queryKey: queryKeys.roomEvents(props.roomId), queryFn: async () => {
-        const key = queryKeys.roomEvents(props.roomId)
-        const loaded = await loadRoomEventHistory(afterSeq => api.getRoomEvents(props.roomId, afterSeq),
-            queryClient.getQueryData<RoomEventHistory>(key))
-        return mergeRoomEventHistory(loaded, queryClient.getQueryData<RoomEventHistory>(key))
-    } })
+    const events = useQuery({
+        queryKey: queryKeys.roomEvents(props.roomId),
+        queryFn: ({ queryKey }) => loadRoomEventHistory(api, props.roomId,
+            () => queryClient.getQueryData<RoomEventHistory>(queryKey))
+    })
+    // An SSE invalidation can coalesce with the first in-flight history request.
+    // Catch up if the parallel snapshot already knows about a later commit.
+    const snapshotSeq = snapshot.data?.snapshot.room.eventSeq
+    const loadedSeq = events.data?.nextAfterSeq
+    const refreshEvents = events.refetch
+    useEffect(() => {
+        if (snapshotSeq !== undefined && loadedSeq !== undefined && snapshotSeq > loadedSeq) {
+            void refreshEvents({ cancelRefetch: false })
+        }
+    }, [snapshotSeq, loadedSeq, refreshEvents])
     const nativeManager = snapshot.data?.snapshot.members.some(member => member.id === snapshot.data?.snapshot.room.managerMemberId && member.executionBackend === 'native-hapi') ?? false
-    const questions = useQuery({ queryKey: queryKeys.roomClaudeQuestions(props.roomId), queryFn: () => api.getRoomClaudeQuestions(props.roomId), refetchInterval: 2_000, refetchIntervalInBackground: false, enabled: !nativeManager })
+    const questions = useQuery({ queryKey: queryKeys.roomClaudeQuestions(props.roomId), queryFn: () => api.getRoomClaudeQuestions(props.roomId), refetchInterval: 2_000, refetchIntervalInBackground: false, enabled: snapshot.data?.snapshot.room.lifecycleState === 'active' && !nativeManager })
     const nativePrompts = useQuery({ queryKey: ['room-native-prompts', props.roomId], queryFn: () => api.getRoomNativePrompts(props.roomId), refetchInterval: 2_000, retry: false,
         enabled: snapshot.data?.snapshot.room.lifecycleState === 'active' && !nativeManager })
     const codexQuestions = useQuery({ queryKey: ['room-codex-questions', props.roomId], queryFn: () => api.getRoomCodexQuestions(props.roomId), refetchInterval: 2_000, retry: false,
@@ -891,7 +944,7 @@ function SelectedRoom(props: { roomId: string; rooms: RoomRecord[]; inventory: R
         {mobileBackdrop}
         <div className="flex min-h-0 flex-1">{roomSidebar}<div className="flex min-h-0 min-w-0 flex-1 flex-col">
         <p role="status" className="border-b border-amber-500/20 bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-200">{currentRoom.lifecycleState === 'deleted' ? 'Archived room. History is read-only. Manager and agents are not stopped; Room messages, wake and automation are paused.' : currentRoom.lifecycleState === 'deleting' ? 'Room deletion is in progress. History remains read-only. Check each Agent result; blocked targets are not confirmed stopped.' : 'Room closed. History is read-only. External Agents and project files were not deleted; unconfirmed cleanup results remain visible.'}</p>
-        <RoomConversation roomId={props.roomId} members={members} historicalMembers={snapshot.data.snapshot.historicalMembers} events={events.data?.events ?? []} questions={[]} codexQuestions={[]} nativePrompts={[]} questionsLoaded roomAgents={[]} jumpRequest={jumpRequest} readOnly />
+        <RoomConversation key={props.roomId} roomId={props.roomId} nextBeforeSeq={events.data?.nextBeforeSeq ?? null} members={members} historicalMembers={snapshot.data.snapshot.historicalMembers} events={events.data?.events ?? []} questions={[]} codexQuestions={[]} nativePrompts={[]} questionsLoaded roomAgents={[]} jumpRequest={jumpRequest} readOnly />
         </div></div>
     </div>
     const roomAgents: Array<{member:RoomMember;agent:RoomAgentInventoryItem|null}> = []
@@ -903,7 +956,7 @@ function SelectedRoom(props: { roomId: string; rooms: RoomRecord[]; inventory: R
                 {roomSidebar}
                 <div className="flex min-h-0 min-w-0 flex-1 flex-col">
                 <NativeRoomWorkingAgents room={currentRoom} />
-                <RoomConversation roomId={props.roomId} members={members} historicalMembers={snapshot.data.snapshot.historicalMembers} events={events.data?.events ?? []} questions={nativeManager?[]:questions.data?.questions ?? []} codexQuestions={nativeManager?[]:codexQuestions.data?.questions ?? []} nativePrompts={nativeManager?[]:nativePrompts.data?.prompts ?? []} questionsLoaded={nativeManager||questions.isSuccess} roomAgents={roomAgents} jumpRequest={jumpRequest} canUpdateProcessing={user?.id === currentRoom.ownerUserId} />
+                <RoomConversation key={props.roomId} roomId={props.roomId} nextBeforeSeq={events.data?.nextBeforeSeq ?? null} members={members} historicalMembers={snapshot.data.snapshot.historicalMembers} events={events.data?.events ?? []} questions={nativeManager?[]:questions.data?.questions ?? []} codexQuestions={nativeManager?[]:codexQuestions.data?.questions ?? []} nativePrompts={nativeManager?[]:nativePrompts.data?.prompts ?? []} questionsLoaded={nativeManager||questions.isSuccess} roomAgents={roomAgents} jumpRequest={jumpRequest} canUpdateProcessing={user?.id === currentRoom.ownerUserId} />
                 </div>
                 <div className={`${agentsOpen ? 'flex' : 'hidden'} fixed inset-y-0 right-0 z-40 w-[min(20rem,90vw)] bg-[var(--app-bg)] shadow-xl lg:relative lg:inset-auto lg:z-auto lg:w-64 lg:shrink-0 lg:shadow-none`}><RoomAgentSidebar key={currentRoom.id} room={currentRoom} events={events.data?.events??[]} onJump={jumpToSearchResult} onClose={() => setAgentsOpen(false)} /></div>
             </div>
@@ -925,7 +978,7 @@ export default function RoomsPage({background=false,roomId}:{background?:boolean
     useEffect(() => {
         if (!background && !creating && !selectedRoomId && firstRoomId) void navigate({ to: '/rooms/$roomId', params: { roomId: firstRoomId }, replace: true })
     }, [background, creating, firstRoomId, navigate, selectedRoomId])
-    if (rooms.isLoading) return <div className="flex h-full items-center justify-center text-sm text-[var(--app-hint)]">{rt("Loading rooms…")}</div>
+    if (rooms.isLoading && !selectedRoomId) return <div className="flex h-full items-center justify-center text-sm text-[var(--app-hint)]">{rt("Loading rooms…")}</div>
     if (rooms.error) return <div role="alert" className="p-6 text-sm text-red-600">{rooms.error.message}</div>
     if (!background && !creating && !selectedRoomId && firstRoomId) return <div className="flex h-full items-center justify-center text-sm text-[var(--app-hint)]">{rt("Opening room…")}</div>
     return (

@@ -26,7 +26,7 @@ async function clearMonitor(roomId: string, commandId: string): Promise<void> {
 
 /** External steps only advance an already durable, owner-authorized deletion job. */
 export async function advanceRoomPurge(purge: RoomPurgeStore, namespace: string, roomId: string,
-    ownerUserId: number, engine: SyncEngine | null) {
+    ownerUserId: number, engine: SyncEngine | null, deferSharedHistory = false) {
     let job = purge.get(namespace, roomId, ownerUserId)
     if (job.state === 'stopping' || job.state === 'blocked') {
         for (const command of job.stops) {
@@ -77,6 +77,7 @@ export async function advanceRoomPurge(purge: RoomPurgeStore, namespace: string,
         purge.finishFiles(roomId)
         job = purge.get(namespace, roomId, ownerUserId)
     }
+    if (deferSharedHistory && (job.state === 'backups_pending' || job.state === 'logs_pending')) return job
     if (job.state === 'backups_pending') {
         try { await removeAgentRoomHistory(); removeAgentRoomBackups(); purge.backupsCleared(roomId) }
         catch (error) { purge.error(roomId, error instanceof Error ? error.message : String(error)) }

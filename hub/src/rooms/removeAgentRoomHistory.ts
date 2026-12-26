@@ -8,6 +8,7 @@ import { RoomConflictError } from './errors'
 
 type Entry = { path: string; stat: Stats; remove: boolean }
 const runtimeFile = (name: string) => /\.(?:[cm]?js|tsx?|py|sh|swift)$/.test(name) || name === 'room-image-normalize'
+const keepBuildFile = (name: string) => runtimeFile(name) || name === 'PACKAGE.json' || name === 'TOOLS.json'
 const ps = promisify(execFile)
 async function processMarker(pid: number): Promise<string> {
     const { stdout } = await ps('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
@@ -58,7 +59,10 @@ class HistoryPlan {
         let stat: Stats
         try { stat = await lstat(path) }
         catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error }
-        if (stat.isSymbolicLink() || (!stat.isFile() && !stat.isDirectory()))
+        // Historical build trees can contain links and test pipes. Unlink the
+        // entry itself without opening it or following a target.
+        if (!stat.isFile() && !stat.isDirectory() &&
+            !(remove && (stat.isSymbolicLink() || stat.isFIFO())))
             throw new RoomConflictError('Agent Room history contains an unsafe path')
         const prior = this.entries.get(path)
         if (prior && (prior.stat.ino !== stat.ino || prior.stat.dev !== stat.dev))
@@ -89,8 +93,8 @@ class HistoryPlan {
         let now: Stats
         try { now = await lstat(entry.path) }
         catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error }
-        if (now.isSymbolicLink() || now.ino !== entry.stat.ino || now.dev !== entry.stat.dev ||
-            now.isDirectory() !== entry.stat.isDirectory())
+        if (now.ino !== entry.stat.ino || now.dev !== entry.stat.dev ||
+            (now.mode & constants.S_IFMT) !== (entry.stat.mode & constants.S_IFMT))
             throw new RoomConflictError('Agent Room history path changed during cleanup')
         return true
     }
@@ -108,7 +112,7 @@ class HistoryPlan {
     summary() {
         this.retainParents()
         const selected = [...this.entries.values()].filter(entry => entry.remove)
-        return { files: selected.filter(entry => entry.stat.isFile()).length,
+        return { files: selected.filter(entry => !entry.stat.isDirectory()).length,
             directories: selected.filter(entry => entry.stat.isDirectory()).length }
     }
 
@@ -166,10 +170,16 @@ async function historyPlan(stateDir: string): Promise<HistoryPlan> {
     const builds = join(root, 'builds')
     for (const name of await plan.children(builds)) {
         const build = join(builds, name)
+        const buildEntry = await plan.inspect(build, false)
+        if (!buildEntry) continue
+        if (buildEntry.stat.isFile()) {
+            if (!keepBuildFile(name)) await plan.inspect(build, true)
+            continue
+        }
         for (const child of await plan.children(build)) {
             const path = join(build, child)
             if (['candidate-final', 'staged', '__pycache__'].includes(child)) continue
-            if (runtimeFile(child) || ['PACKAGE.json', 'TOOLS.json'].includes(child)) continue
+            if (keepBuildFile(child)) continue
             const entry = await plan.inspect(path, true)
             if (entry?.stat.isDirectory()) await plan.tree(path, () => false, true)
         }

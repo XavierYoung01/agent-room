@@ -60,13 +60,20 @@ describe('conversation outline', () => {
         expect(truncateOutlineLabel('a '.repeat(80), 20)).toBe('a a a a a a a a a...')
     })
 
-    it('filters queued user messages that are not yet locatable in the thread', () => {
+    it('includes all user messages already present in the timeline regardless of delivery confirmation', () => {
         const items = buildConversationOutline([
             userBlock('queued', 'Queued prompt', 1000, { status: 'queued', invokedAt: null }),
+            userBlock('uncertain', 'Unconfirmed prompt', 1100, { status: 'uncertain', invokedAt: null }),
+            userBlock('sending', 'Sending prompt', 1200, { status: 'sending', invokedAt: null }),
+            userBlock('failed', 'Failed prompt', 1300, { status: 'failed', invokedAt: null }),
             userBlock('sent', 'Visible prompt', 2000, { status: 'sent', invokedAt: 2500 }),
         ])
 
         expect(items.map((item) => item.id)).toEqual([
+            'outline:user-text:queued',
+            'outline:user-text:uncertain',
+            'outline:user-text:sending',
+            'outline:user-text:failed',
             'outline:user-text:sent'
         ])
     })

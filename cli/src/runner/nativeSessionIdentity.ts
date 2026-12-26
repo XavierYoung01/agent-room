@@ -13,6 +13,14 @@ export function nativeCodexBindingFromRunnerWebhook(agent: string, metadata: Met
         return id && /^[0-9a-f-]{36}$/i.test(id) && fingerprint && /^[0-9a-f]{64}$/.test(fingerprint)
             ? {nativeSessionId:id,providerStoreFingerprint:fingerprint} : undefined
     }
+    if (agent === 'agy') {
+        if (metadata?.startedBy !== 'runner' || metadata.hostPid !== childPid ||
+            metadata.agyNativeIdentitySource !== 'acp-session') return undefined
+        const id = metadata.agySessionId, fingerprint = metadata.agyStoreFingerprint
+        return id && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id) &&
+            fingerprint && /^[0-9a-f]{64}$/.test(fingerprint)
+            ? { nativeSessionId: id, providerStoreFingerprint: fingerprint } : undefined
+    }
     if (agent === 'claude') {
         if (metadata?.startedBy !== 'runner' || metadata.hostPid !== childPid ||
             metadata.claudeNativeIdentitySource !== 'sdk-session-start') return undefined

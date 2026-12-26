@@ -6,7 +6,8 @@
 
 import { FileHandle } from 'node:fs/promises'
 import { readFile, writeFile, mkdir, open, unlink, rename, chmod } from 'node:fs/promises'
-import { existsSync, writeFileSync, readFileSync, unlinkSync } from 'node:fs'
+import { existsSync, writeFileSync, readFileSync, unlinkSync, renameSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import { withSettingsFileLock } from '@hapi/protocol/settingsFileLock'
 import { configuration } from '@/configuration'
 import { isProcessAlive } from '@/utils/process';
@@ -36,6 +37,12 @@ export interface RunnerLocallyPersistedState {
   sharedCodexRuntime?: boolean;
   pid: number;
   httpPort: number;
+  /**
+   * Bearer token for the loopback control server. Absent only in state written
+   * by a Runner from before control authentication; clients then send no token.
+   * The state file is written 0600 because of this field.
+   */
+  httpAuthToken?: string;
   startTime: string;
   startedWithCliVersion: string;
   startedWithCliMtimeMs?: number;
@@ -178,10 +185,24 @@ export async function readRunnerState(): Promise<RunnerLocallyPersistedState | n
 }
 
 /**
- * Write runner state to local file (synchronously for atomic operation)
+ * Write runner state to local file (synchronously for atomic operation).
+ * It holds the control-server token, so a fresh 0600 file replaces any older
+ * (possibly 0644) state file by rename.
  */
 export function writeRunnerState(state: RunnerLocallyPersistedState): void {
-  writeFileSync(configuration.runnerStateFile, JSON.stringify(state, null, 2), 'utf-8');
+  const temporary = `${configuration.runnerStateFile}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, JSON.stringify(state, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    renameSync(temporary, configuration.runnerStateFile);
+  } catch (error) {
+    try { unlinkSync(temporary); } catch { /* already renamed or never created */ }
+    throw error;
+  }
+}
+
+/** Runner state safe to print: the control token is never shown. */
+export function redactRunnerState(state: RunnerLocallyPersistedState): RunnerLocallyPersistedState {
+  return state.httpAuthToken ? { ...state, httpAuthToken: '[redacted]' } : state;
 }
 
 /**

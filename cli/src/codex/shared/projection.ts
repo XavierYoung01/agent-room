@@ -78,6 +78,12 @@ export class SharedCodexProjection {
             if(p.threadId===this.threadId && (method==='thread/compacted'||(method==='item/completed'&&record(p.item).type==='contextCompaction')))
                 this.session.updateMetadata(m=>({...m,nativeRoomContext:null}));
         }
+        if (!this.parentThreadId && this.session.nativeRoomEnrollment && p.threadId === this.threadId &&
+            method === 'turn/plan/updated' && Array.isArray(p.plan)) {
+            const work = { nativeSessionId: this.threadId, updatedAt: Date.now(),
+                unfinished: p.plan.some(step => record(step).status === 'inProgress' || record(step).status === 'in_progress') };
+            this.session.updateMetadata(m => ({...m, nativeRoomWork: work}));
+        }
         const item = record(p.item);
         if (!this.parentThreadId && p.threadId === this.threadId && string(item.id)) {
             const key = `${string(p.turnId) ?? 'thread'}:${item.id}`;

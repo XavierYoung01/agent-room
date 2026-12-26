@@ -26,6 +26,63 @@ function setup() {
     return { store, app, room, other, post }
 }
 
+describe('Room entry', () => {
+    it('returns a bounded tail, earlier pages and live updates with separate cursors', async () => {
+        const { store, app, room, other, post } = setup()
+        try {
+            const owner = await headers()
+            const path = `/api/rooms/${room.id}/event-history`
+            const read = (query: string) => app.request(path + query, { headers: owner })
+            const first = post(room.id, 'earlier')
+            post(other.id, 'elsewhere')
+            const second = post(room.id, 'newer')
+            const latest = post(room.id, 'latest')
+            const response = await read('?limit=2')
+            expect(response.status).toBe(200)
+            expect(response.headers.get('cache-control')).toContain('no-store')
+            expect(await response.json()).toEqual({ events: [second, latest], nextAfterSeq: latest.seq, nextBeforeSeq: second.seq })
+            const update = post(room.id, 'arrived while paging')
+            const older = await read(`?limit=2&beforeSeq=${second.seq}`)
+            expect(await older.json()).toMatchObject({ events: [{ kind: 'room_created' }, first], nextBeforeSeq: null })
+            const live = await app.request(`/api/rooms/${room.id}/events?afterSeq=${latest.seq}`, { headers: owner })
+            expect(await live.json()).toEqual({ events: [update], nextAfterSeq: update.seq, hasMore: false })
+            for (const query of ['?limit=201', '?beforeSeq=0', '?beforeSeq=1.5', '?afterSeq=1']) {
+                expect((await read(query)).status).toBe(400)
+            }
+            expect((await app.request(path)).status).toBe(401)
+            const foreign = await new SignJWT({ uid: 1, ns: 'other' }).setProtectedHeader({ alg: 'HS256' }).sign(secret)
+            expect((await app.request(path, { headers: { authorization: `Bearer ${foreign}` } })).status).toBe(404)
+            store.rooms.deleteRoom('default', room.id, 1, { commandId: commandId(), confirmation: room.name })
+            expect((await app.request(path, { headers: await headers(2) })).status).toBe(404)
+            expect((await read('')).status).toBe(200)
+        } finally { store.close() }
+    })
+
+    it('includes only unread or starred owner previews on request, even outside the timeline', async () => {
+        const { store, app, room, other, post } = setup()
+        try {
+            const starred = post(room.id, '@owner saved')
+            const read = post(room.id, '@owner already read')
+            const unseen = post(room.id, 'x'.repeat(900) + ' @房主 请确认')
+            post(other.id, '@owner other')
+            post(room.id, '@manager inline `@owner`')
+            post(room.id, '@manager\n> @owner quoted')
+            store.rooms.postHumanMessage('default', room.id, 1, { commandId: commandId(), text: '@owner me', recipientIds: [] })
+            store.rooms.markOwnerMentionsRead('default', room.id, 1, [starred.id, read.id])
+            store.rooms.setOwnerMessageStar('default', room.id, 1, starred.id, true)
+            const path = `/api/rooms/${room.id}/message-reads?inbox=1`
+            expect((await app.request(path, { headers: await headers(2) })).status).toBe(403)
+            const response = await app.request(path, { headers: await headers() })
+            expect(response.status).toBe(200)
+            const body = await response.json() as { eventIds: string[]; inbox: { id: string; payload: { text: string } }[] }
+            expect(body.eventIds.sort()).toEqual([starred.id, read.id].sort())
+            expect(body.inbox.map(item => item.id)).toEqual([starred.id, unseen.id])
+            expect(body.inbox[1]!.payload.text.length).toBeLessThan(900)
+            expect(store.rooms.ownerMentionReads('default', room.id, 1)).not.toContain(unseen.id)
+        } finally { store.close() }
+    })
+})
+
 describe('@owner mention read state', () => {
     it('clears all existing mentions beyond the loaded window, persists the result, and stays in one room', async () => {
         const { store, app, room, other, post } = setup()
@@ -33,7 +90,7 @@ describe('@owner mention read state', () => {
         const stranger = await headers(2)
         const mentions = Array.from({ length: 205 }, (_, i) => post(room.id, `@owner history ${i}`))
         const otherMention = post(other.id, '@owner other room')
-        const plain = post(room.id, 'ordinary message')
+        const plain = post(room.id, '@manager ordinary message')
         const human = store.rooms.postHumanMessage('default', room.id, 1, { commandId: commandId(), text: '@owner self', recipientIds: [] }).event
         expect((await app.request(`/api/rooms/${room.id}/owner-mention-reads/all`, { method: 'POST', headers: stranger })).status).toBe(403)
         expect((await app.request(`/api/rooms/${other.id}/owner-mention-reads`, { headers: owner })).status).toBe(200)
@@ -57,8 +114,8 @@ describe('@owner mention read state', () => {
         const { store, app, room, other, post } = setup()
         const mention = post(room.id, '@owner please pick an option')
         const chinese = post(room.id, '@房主请确认发布')
-        const plain = post(room.id, 'No mention here')
-        const coded = post(room.id, 'The handle is `@owner`')
+        const plain = post(room.id, '@manager no owner mention here')
+        const coded = post(room.id, '@manager The handle is `@owner`')
         const human = store.rooms.postHumanMessage('default', room.id, 1, { commandId: commandId(), text: '@owner note to self', recipientIds: [] }).event
         const elsewhere = post(other.id, '@owner in another room')
         const read = () => app.request(`/api/rooms/${room.id}/owner-mention-reads`, { headers: owner })
@@ -147,5 +204,39 @@ describe('Room incoming-message read state', () => {
         }
         expect(store.rooms.ownerMentionReads('default', room.id, 1)).toEqual([])
         store.close()
+    })
+})
+
+describe('room message stars', () => {
+    it('stores the owner’s stars independently of read state and supports idempotent changes', async () => {
+        const { app, store, room, other, post } = setup()
+        const owner = await headers()
+        const stranger = await headers(2)
+        const first = post(room.id, '@owner first')
+        const second = post(room.id, '@房主第二条')
+        const human = store.rooms.postHumanMessage('default', room.id, 1, { commandId: commandId(), text: '@owner note to self', recipientIds: [] }).event
+        const elsewhere = post(other.id, '@owner elsewhere')
+        const path = `/api/rooms/${room.id}/message-stars`
+        const read = (auth = owner) => app.request(path, { headers: auth })
+        const set = (eventId: string, starred: boolean, auth = owner) => app.request(`${path}/${eventId}`, {
+            method: 'PUT', headers: auth, body: JSON.stringify({ starred })
+        })
+        try {
+            expect(await (await read()).json()).toEqual({ eventIds: [] })
+            expect((await read(stranger)).status).toBe(403)
+            expect((await set(first.id, true, stranger)).status).toBe(403)
+            expect((await set(elsewhere.id, true)).status).toBe(422)
+            expect((await set(human.id, true)).status).toBe(422)
+            expect(await (await set(first.id, true)).json()).toEqual({ eventIds: [first.id] })
+            expect(await (await set(second.id, true)).json()).toEqual({ eventIds: [second.id, first.id] })
+            expect(await (await set(first.id, true)).json()).toEqual({ eventIds: [second.id, first.id] })
+            expect(store.rooms.ownerMentionReads('default', room.id, 1)).toEqual([])
+            expect(await (await app.request(`/api/rooms/${room.id}/message-reads/all`, { method: 'POST', headers: owner })).json()).toEqual({ marked: 2 })
+            expect(await (await read()).json()).toEqual({ eventIds: [second.id, first.id] })
+            expect(await (await set(first.id, false)).json()).toEqual({ eventIds: [second.id] })
+            expect(await (await set(first.id, false)).json()).toEqual({ eventIds: [second.id] })
+        } finally {
+            store.close()
+        }
     })
 })

@@ -1,6 +1,12 @@
 import {afterEach,describe,it,expect} from 'bun:test'
 import {Database} from 'bun:sqlite'
 import {RoomStore} from './store'
+import {Hono} from 'hono'
+import type {Store} from '../store'
+import type {WebAppEnv} from '../web/middleware/auth'
+import {createRoomsRoutes} from '../web/routes/rooms'
+import {RoomDeliveryPump} from './hapiDeliveryAdapter'
+import {RoomDeliveryDispatcher} from './dispatcher'
 const uuid=()=>crypto.randomUUID(),fingerprint='a'.repeat(64),dbs:Database[]=[]
 afterEach(()=>{for(const db of dbs.splice(0))db.close()})
 function fixture() {
@@ -39,4 +45,81 @@ describe('automatic private-chat release version',()=>{
   expect(f.store.nativeDeliveryBindingValid(post.deliveries[0])).toBe(true)
   expect(f.db.prepare('SELECT state,attempt_count FROM room_deliveries WHERE id=?').get(post.deliveries[0].id)).toEqual({state:'pending',attempt_count:0})
  })
+})
+
+
+function controlApi(f: ReturnType<typeof fixture>, wake: () => void) {
+    const app = new Hono<WebAppEnv>()
+    app.use('*', async (c, next) => {
+        c.set('namespace', c.req.header('ns') ?? 'test')
+        c.set('userId', Number(c.req.header('uid') ?? 1))
+        await next()
+    })
+    app.route('/', createRoomsRoutes({ rooms: f.store } as Store, () => null,
+        undefined, undefined, () => null, wake))
+    return (held: boolean, extra: Record<string, unknown> = {}, headers: Record<string, string> = {}) =>
+        app.request(`/rooms/${f.room.id}/native/agents/${f.r.memberId}/control`, {
+            method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+            body: JSON.stringify({ held, expectedControlEpoch: 0, ...extra })
+        })
+}
+
+describe('Room delivery resumes after native chat control releases', () => {
+    it('wakes an idle pump through the real HTTP route and delivers only untouched pending input', async () => {
+        const f = fixture()
+        const unknownPost = f.post('@manager unknown earlier input')
+        const unknown = f.store.claimNextDelivery()!
+        f.store.markDeliveryUnknown(unknown.id, unknown.attemptId!, 'original transport uncertain')
+        const acceptedPost = f.post('@manager accepted earlier input')
+        const accepted = f.store.claimNextDelivery()!
+        f.store.markDeliveryAccepted(accepted.id, accepted.attemptId!, accepted.id)
+        const sendingPost = f.post('@manager currently sending input')
+        const sending = f.store.claimNextDelivery()!
+        // Existing in-flight attempts remain fenced when control is released.
+        f.db.prepare("UPDATE room_members SET automation_held=1,state='held' WHERE id=?").run(f.r.memberId)
+        const pendingPost = f.post('@manager queued while private chat was open')
+        const sent: string[] = []
+        const pump = new RoomDeliveryPump(new RoomDeliveryDispatcher(f.store, {
+            send: async delivery => { sent.push(delivery.id); return { status: 'accepted', receipt: delivery.id } }
+        }), f.store)
+        pump.wake()
+        await pump.waitForIdle()
+        expect(sent).toEqual([])
+        expect(f.store.nextEligibleDeliveryAt()).toBeNull()
+        let wakes = 0
+        const post = controlApi(f, () => { wakes++; pump.wake() })
+        const response = await post(false)
+        expect(response.status).toBe(200)
+        expect(await response.json()).toMatchObject({ held: false })
+        await pump.waitForIdle()
+        expect(wakes).toBe(1)
+        expect(sent).toEqual([pendingPost.deliveries[0].id])
+        expect(f.store.getDeliveryById(pendingPost.deliveries[0].id)).toMatchObject({ state: 'accepted', attemptCount: 1 })
+        expect(f.store.getDeliveryById(unknownPost.deliveries[0].id)).toMatchObject({ state: 'unknown', attemptCount: 1 })
+        expect(f.store.getDeliveryById(acceptedPost.deliveries[0].id)).toMatchObject({ state: 'accepted', attemptCount: 1 })
+        expect(f.store.getDeliveryById(sendingPost.deliveries[0].id)).toMatchObject({ state: 'sending', attemptCount: 1, attemptId: sending.attemptId })
+        expect((await post(false)).status).toBe(200)
+        await pump.waitForIdle()
+        expect(sent).toEqual([pendingPost.deliveries[0].id])
+    })
+
+    it('does not wake for a hold, stale automatic cleanup, or rejected release', async () => {
+        const f = fixture()
+        let wakes = 0
+        const post = controlApi(f, () => { wakes++ })
+        const first = await post(true)
+        const firstHold = await first.json() as { controlUpdatedAt: number }
+        expect(first.status).toBe(200)
+        expect(wakes).toBe(0)
+        expect((await post(true)).status).toBe(200)
+        const stale = await post(false, { expectedControlUpdatedAt: firstHold.controlUpdatedAt })
+        expect(await stale.json()).toMatchObject({ held: true, stale: true })
+        expect((await post(false, { expectedControlEpoch: 1 })).status).toBe(409)
+        expect((await post(false, {}, { uid: '2' })).status).toBe(403)
+        expect((await post(false, {}, { ns: 'other' })).status).toBe(404)
+        expect(wakes).toBe(0)
+        expect(f.db.prepare('SELECT automation_held FROM room_members WHERE id=?').get(f.r.memberId)).toMatchObject({ automation_held: 1 })
+        expect((await post(false)).status).toBe(200)
+        expect(wakes).toBe(1)
+    })
 })

@@ -11,11 +11,12 @@ import type { NativeRoomMember, NativeRoomState } from './NativeRoomAgents'
 type Policy = NonNullable<NativeRoomMember['profile']>['contextPolicy']
 type Delegation = NativeRoomState['delegation']['policy']
 
-export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,onContext,onDelegation,onRelease,onStop,onSessionRename,sessionName,runtime,skills,managerTransfer}:{
+export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,onStandingChange,onContext,onDelegation,onRelease,onStop,onRestart,onSessionRename,sessionName,runtime,skills,managerTransfer}:{
     member:NativeRoomMember;delegation:NativeRoomState['delegation']|undefined;busy:boolean;workspace:string|null
     sessionName?:{title?:string|null;loading:boolean;error:boolean}
     onConfig:(mode:PermissionMode)=>void;onContext:(policy:Policy)=>void;onDelegation:(policy:Delegation)=>void
-    onRelease:()=>void;onStop:()=>void;onSessionRename?:(title:string)=>void;runtime?:ReactNode;skills?:ReactNode;managerTransfer?:ReactNode
+    onStandingChange?:(standing:boolean)=>void
+    onRelease:()=>void;onStop:()=>void;onRestart?:()=>void;onSessionRename?:(title:string)=>void;runtime?:ReactNode;skills?:ReactNode;managerTransfer?:ReactNode
 }) {
     const rt = useRoomText()
     const provider = nativeMemberProvider(member)
@@ -44,6 +45,13 @@ export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,o
             {sessionName?.error?<p role="status" className="px-3 pb-2 text-xs text-[var(--app-hint)]">{rt('Session name unavailable.')}</p>:null}
         </SettingsSection>:null}
         <SettingsSection>
+            {member.kind !== 'manager' && member.profile && onStandingChange ? <SettingsSwitch
+                label={rt("Standing Agent")}
+                description={rt("Eligible for automatic recovery after the host restarts.")}
+                checked={member.profile.lifecycle === 'permanent'}
+                disabled={busy}
+                onChange={onStandingChange}
+            /> : null}
             {provider!=='pi'?<SettingsRow label={rt("Permissions")} description={provider==='codex'&&member.session?.thinking?rt("Applies to the next turn."):undefined} trailing={
                 <ChoiceSelect label={rt("Agent permission mode")} value={member.session?.permissionMode??''} placeholder={rt("Not reported")} disabled={disabled}
                     className="w-40" options={roomPermissionOptions(provider,member.session)} onChange={value=>onConfig(value as PermissionMode)}/>
@@ -74,6 +82,9 @@ export function NativeAgentSettings({member,delegation,busy,workspace,onConfig,o
                 disabled={busy||!workspace||!delegation} onChange={value=>{if(delegation)onDelegation({...delegation.policy,allowedProviders:value==='either'?['claude','codex']:[value as 'claude'|'codex']})}}/>}/>
         </SettingsSection>:null}
         {member.kind==='manager'?managerTransfer:null}
-        <div className="flex justify-end border-t border-[var(--app-border)] pt-4"><button type="button" className="ui-button text-red-700 dark:text-red-300" disabled={disabled} onClick={onStop}>{rt("Stop session")}</button></div>
+        <div className="flex flex-wrap justify-end gap-2 border-t border-[var(--app-border)] pt-4">
+            {onRestart && <button type="button" className="ui-button" disabled={disabled} onClick={onRestart}>{rt("Restart session")}</button>}
+            <button type="button" className="ui-button text-red-700 dark:text-red-300" disabled={disabled} onClick={onStop}>{rt("Stop session")}</button>
+        </div>
     </div>
 }

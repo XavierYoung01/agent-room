@@ -101,6 +101,26 @@ it('rejects a missing saved session before spawn without retrying the failed res
     f.ledger.close()
 })
 
+it('proves an attested resume preflight failed without spawning, so inspection can unblock retry', async () => {
+    const f = fixture()
+    await f.ledger.runOnce({ ...f.request, commandId: randomUUID(), launchNonce: randomUUID() },
+        async () => ({ hapiSessionId: 'hapi-resume', nativeSessionId, providerStoreFingerprint,
+            machineId: f.request.machineId, runnerGeneration: f.request.runnerGeneration }))
+    const request = { ...f.request, resume: { nativeSessionId, providerStoreFingerprint } }
+    let spawned = 0
+    try {
+        expect((await dispatchNativeRoomTask(f.ledger, request, async () => true,
+            async () => { spawned++; throw Error('must not spawn') },
+            async () => { throw Error('native preflight rejected session') })).state).toBe('unknown_attempt')
+        const proof = await f.ledger.inspectResumeFailure(request, async () => {
+            throw Error('not-started proof must not depend on an exit tombstone')
+        })
+        expect(proof).toMatchObject({ reason: 'not_started', hapiSessionId: 'hapi-resume',
+            nativeSessionKey: nativeSessionId, commandId: request.commandId })
+        expect(spawned).toBe(0)
+    } finally { f.ledger.close() }
+})
+
 it('stops only the exact native receipt once and preserves a neighboring real process', async () => {
     const { spawn } = await import('node:child_process')
     const f=fixture(), target=spawn('/bin/sleep',['60']), neighbor=spawn('/bin/sleep',['60'])

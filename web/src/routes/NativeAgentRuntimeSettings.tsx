@@ -3,6 +3,7 @@ import { nativeMemberProvider } from '@/lib/nativeRoomStatus'
 import { useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { RoomClaudeModelsResult } from '@hapi/protocol/roomAgentPolicy'
+import { useAgyModels } from '@/hooks/queries/useAgyModels'
 import { useCodexModels } from '@/hooks/queries/useCodexModels'
 import type { ApiClient, NativeAgentConfig } from '@/api/client'
 import { SettingsRow, SettingsSwitch } from '@/components/settings/SettingsPrimitives'
@@ -22,6 +23,11 @@ export function NativeAgentRuntimeSettings({ api, roomId, member, busy, onConfig
         [api, roomId, member.id, member.sessionId, member.controlEpoch])
     // Read this exact live provider connection; machine discovery has its own five-minute cache.
     const catalog = useCodexModels({ api: scoped, sessionId: member.sessionId, machineId: null, enabled: provider === 'codex' && Boolean(session?.active) })
+    const agyCatalog = useAgyModels({
+        api,
+        machineId: member.machineId ?? session?.metadata?.machineId ?? null,
+        enabled: provider === 'agy' && Boolean(session?.active)
+    })
     const claudeCatalog = useQuery({
         queryKey: ['native-claude-models', roomId, member.id, member.sessionId, member.controlEpoch],
         queryFn: () => api.nativeRoom<RoomClaudeModelsResult | {success:false}>(roomId, `agents/${member.id}/claude-models`),
@@ -29,12 +35,18 @@ export function NativeAgentRuntimeSettings({ api, roomId, member, busy, onConfig
     })
     const claudeModels = claudeCatalog.data?.success && claudeCatalog.data.source === 'provider-api' ? claudeCatalog.data.models : []
     if(provider==='pi')return <PiConnectionSettings api={api} roomId={roomId} member={member} busy={busy}/>
-    const unavailable = provider === 'claude' ? !claudeModels.length || Boolean(claudeCatalog.error) : !catalog.models.length || Boolean(catalog.error)
+    const unavailable = provider === 'claude'
+        ? !claudeModels.length || Boolean(claudeCatalog.error)
+        : provider === 'agy'
+            ? !agyCatalog.availableModels.length || Boolean(agyCatalog.error)
+            : !catalog.models.length || Boolean(catalog.error)
     const disabled = busy || !session?.active
     const modelOptions: Array<{value:string|null;label:string;disabled?:boolean}> = provider === 'claude'
         ? claudeModels.map(model => ({value:model.value === 'default' ? null : model.value,label:model.displayName}))
-        : [...(catalog.models.filter(model => model.isDefault).length === 1 ? [{value:null,label:rt('Default')}] : []),
-            ...catalog.models.map(model => ({value:model.id,label:model.displayName ?? model.id}))]
+        : provider === 'agy'
+            ? [{value:null,label:rt('Default')}, ...agyCatalog.availableModels.map(model => ({value:model.modelId,label:model.name ?? model.modelId}))]
+            : [...(catalog.models.filter(model => model.isDefault).length === 1 ? [{value:null,label:rt('Default')}] : []),
+                ...catalog.models.map(model => ({value:model.id,label:model.displayName ?? model.id}))]
     // Echo a reported current value, but never offer it as an unadvertised choice.
     if (session?.model && !modelOptions.some(option => option.value === session.model))
         modelOptions.push({value:session.model,label:session.model,disabled:true})
@@ -42,7 +54,8 @@ export function NativeAgentRuntimeSettings({ api, roomId, member, busy, onConfig
         ?? (session?.model ? claudeModels.find(model => model.resolvedModel === session.model) : undefined)
     const codexModel = catalog.models.find(model => session?.model ? model.id === session.model : model.isDefault)
     const nativeEfforts = provider === 'claude' ? claudeModel?.supportedEffortLevels
-        : codexModel?.supportedReasoningEfforts
+        : provider === 'codex' ? codexModel?.supportedReasoningEfforts
+        : undefined
     const currentEffort = provider === 'claude' ? session?.effort : session?.modelReasoningEffort
     const efforts: Array<{value:string|null;label:string;disabled?:boolean}> = [
         {value:null,label:'Default'}, ...(nativeEfforts ?? []).map(value => ({value,label:value.charAt(0).toUpperCase()+value.slice(1)}))
@@ -55,12 +68,18 @@ export function NativeAgentRuntimeSettings({ api, roomId, member, busy, onConfig
             <ChoiceSelect label={rt('Agent model')} className="w-40" value={value(session?.model)} options={selectOptions(modelOptions)}
                 disabled={disabled || unavailable} onChange={model => onConfig({ model: model === '__default' ? null : model })} />
         } />
-        {unavailable && !(provider === 'claude' ? claudeCatalog.isFetching : catalog.isLoading) ? <p role="status" className="px-3 py-2 text-xs text-[var(--app-hint)]">{rt('Model catalog unavailable.')}</p> : null}
-        <SettingsRow label={rt('Reasoning effort')} trailing={
+        {provider === 'claude' ? <div className="flex items-center gap-2 px-3 py-2">
+            <p role="status" className="min-w-0 flex-1 text-xs text-[var(--app-hint)]">{claudeCatalog.data?.success ? rt(claudeCatalog.data.freshness === 'live'
+                ? 'Live native model list.' : 'This Agent provides its startup model list. Live refresh becomes available after a normal session resume.') : null}</p>
+            <button type="button" className="ui-button ui-button-ghost shrink-0" disabled={disabled || claudeCatalog.isFetching}
+                onClick={() => { void claudeCatalog.refetch() }}>{rt(claudeCatalog.isFetching ? 'Refreshing…' : 'Refresh model list')}</button>
+        </div> : null}
+        {unavailable && !(provider === 'claude' ? claudeCatalog.isFetching : provider === 'agy' ? agyCatalog.isFetching : catalog.isLoading) ? <p role="status" className="px-3 py-2 text-xs text-[var(--app-hint)]">{rt('Model catalog unavailable.')}</p> : null}
+        {provider !== 'agy' ? <SettingsRow label={rt('Reasoning effort')} trailing={
             <ChoiceSelect label={rt('Agent reasoning effort')} className="w-40" value={value(provider === 'claude' ? session?.effort : session?.modelReasoningEffort)}
                 placeholder={rt('Not reported')} options={selectOptions(efforts)} disabled={disabled || unavailable || !nativeEfforts?.length} onChange={effort => onConfig(provider === 'claude'
                     ? { effort: effort === '__default' ? null : effort } : { modelReasoningEffort: effort === '__default' ? null : effort })} />
-        } />
+        } /> : null}
         {provider === 'codex' && session?.metadata?.capabilities?.concurrentClients ? <SettingsRow label={rt('Collaboration mode')} trailing={
             <ChoiceSelect label={rt('Agent collaboration mode')} className="w-40" value={session.collaborationMode ?? 'default'} disabled={disabled}
                 options={[{ value: 'default', label: rt('Default') }, { value: 'plan', label: rt('Plan') }]}

@@ -27,6 +27,7 @@ import { inheritedSandbox, settingsMatch } from './settings';
 import { ensureRoomProtocol } from './roomProtocol';
 import type { RoomCodexContextSetup } from '@hapi/protocol/roomAgentPolicy';
 import { roomNativeCompactLimit } from './contextSetup';
+import { resumeThread } from './limits';
 import { planImplementationMessageId, planProposalForItem, planProposalForTurn } from './plan';
 
 type RuntimeSettings = NonNullable<Parameters<ApiSessionClient['keepAlive']>[2]>;
@@ -59,6 +60,11 @@ export class SharedCodexRoot {
     private work: Promise<unknown> = Promise.resolve();
     private notifications = Promise.resolve();
     private currentTurn: string | undefined;
+    private roomCompact?: { localId: string; turnId?: string; boundary: boolean; completed: boolean };
+    private publishRoomCompact(localId: string, state: 'running' | 'completed' | 'failed' | 'unconfirmed') {
+        const receipt = { localId, state, nativeSessionId: this.threadId, observedAt: Date.now() };
+        this.session.updateMetadata(m => ({ ...m, nativeRoomCompaction: receipt }));
+    }
     private latestTurn?: { id: string; status: string; planId?: string };
     private publishedPlanId: string | null | undefined;
     private submittingPlan = false;
@@ -130,7 +136,7 @@ export class SharedCodexRoot {
                     await this.queue.notice(id, buildUserInputFromMessage(text), waiting ? undefined : this.currentTurn);
                     return;
                 }
-                const resolved = text.trim().startsWith('/') ? await this.queue.command(id, () => this.command(text)) : text;
+                const resolved = text.trim().startsWith('/') ? await this.queue.command(id, () => this.command(text, id)) : text;
                 if (resolved === null) { this.session.emitMessagesConsumed([id], { clearQueuedThinkingGrace: true }); return; }
                 await this.queue.enqueue(id, buildUserInputFromMessage(resolved), this.interrupted);
             }).catch(error => this.notice(`Message not confirmed: ${error instanceof Error ? error.message : error}. Inspect the queue before retrying.`));
@@ -240,7 +246,7 @@ export class SharedCodexRoot {
             completedRequests: { ...state.completedRequests, ...Object.fromEntries(Object.entries(state.requests ?? {}).map(([id, request]) =>
                 [id, { ...request, completedAt: Date.now(), status: 'canceled' as const }])) }
         }));
-        if (subscribe) response = record(await this.client.request('thread/resume', this.session.nativeRoomEnrollment ? this.config({threadId}) : {threadId}));
+        if (subscribe) response = record(await resumeThread(p => this.client.request('thread/resume', p), this.session.nativeRoomEnrollment ? this.config({threadId}) : {threadId}));
         this.acceptSettings(response); this.acceptSettings(this.host.settingsFor(threadId) ?? {});
         await this.projection.history(response.thread); await this.refresh(); await this.refreshChildren(true);
     }
@@ -294,6 +300,32 @@ export class SharedCodexRoot {
         this.publishPlan();
     }
     private async notification(method: string, params: unknown, modelAtReceipt?: string): Promise<void> {
+        const compact = this.roomCompact;
+        const details = record(params);
+        if (compact && details.threadId === this.threadId && method === 'thread/compacted' &&
+            (!compact.turnId || !details.turnId || compact.turnId === details.turnId)) {
+            this.roomCompact = undefined;
+            this.publishRoomCompact(compact.localId, 'completed');
+        } else if (compact && details.threadId === this.threadId) {
+            const turn = record(details.turn);
+            const turnId = string(details.turnId) ?? string(turn.id);
+            if (turnId && (!compact.turnId || compact.turnId === turnId)) {
+                const boundary = method === 'item/completed' && record(details.item).type === 'contextCompaction';
+                if (boundary || method === 'turn/started' || method === 'turn/completed') compact.turnId = turnId;
+                if (boundary) compact.boundary = true;
+                if (method === 'turn/completed') {
+                    if (turn.status === 'completed') compact.completed = true;
+                    else {
+                        this.roomCompact = undefined;
+                        this.publishRoomCompact(compact.localId, 'failed');
+                    }
+                }
+                if (this.roomCompact && compact.boundary && compact.completed) {
+                    this.roomCompact = undefined;
+                    this.publishRoomCompact(compact.localId, 'completed');
+                }
+            }
+        }
         if (!this.threadId || this.closed) return;
         const p = record(params);
         if (method === 'thread/started') {
@@ -393,7 +425,7 @@ export class SharedCodexRoot {
                     this.permissions = new SharedCodexPermissions(this.session, this.client, `${this.host.generation}:${randomUUID()}`);
                     this.client.setServerRequestHandler(request => { void this.receiveRequest(request); });
                     const settingsRevision = this.settingsRevision;
-                    const response = record(await this.client.request('thread/resume', this.session.nativeRoomEnrollment ? this.config({threadId:this.threadId}) : {threadId:this.threadId}));
+                    const response = record(await resumeThread(p => this.client.request('thread/resume', p), this.session.nativeRoomEnrollment ? this.config({threadId:this.threadId}) : {threadId:this.threadId}));
                     const observedSettings = this.settingsRevision !== settingsRevision;
                     this.acceptSettings(response);
                     if (!observedSettings) this.acceptSettings(this.host.settingsFor(this.threadId) ?? {});
@@ -575,13 +607,34 @@ export class SharedCodexRoot {
         const child = await this.host.create('thread/start', this.freshParams());
         await child.initialSettings({ collaborationMode: this.settings.collaborationMode }); return child;
     }
-    private async command(text: string): Promise<string | null> {
+    private async command(text: string, localId?: string): Promise<string | null> {
         const command = text.trim();
         if(this.session.nativeRoomEnrollment && /^\/(clear|new|fork|resume)(\s|$)/.test(command))throw new Error('Room member identity is immutable; use Room lifecycle controls');
         if (command === '/clear' || command === '/new') {
             const child = await this.newConversation(); this.notice(`New conversation: /sessions/${child.session.sessionId}`); return null;
         }
-        if (command === '/compact') { if(this.currentTurn)throw new Error('Wait for the native turn to finish before compacting'); await this.client.request('thread/compact/start', { threadId: this.threadId }); return null; }
+        if (command === '/compact') {
+            if (this.currentTurn || this.roomCompact) throw new Error('Wait for the native turn to finish before compacting');
+            if (localId && this.session.nativeRoomEnrollment) {
+                const pending = {localId, boundary: false, completed: false};
+                this.roomCompact = pending;
+                setTimeout(() => {
+                    if (this.closed || this.roomCompact !== pending) return;
+                    this.roomCompact = undefined;
+                    this.publishRoomCompact(localId, 'unconfirmed');
+                }, 5 * 60_000).unref();
+                this.publishRoomCompact(localId, 'running');
+            }
+            try { await this.client.request('thread/compact/start', { threadId: this.threadId }); }
+            catch (error) {
+                if (localId && this.roomCompact?.localId === localId) {
+                    this.roomCompact = undefined;
+                    this.publishRoomCompact(localId, 'unconfirmed');
+                }
+                throw error;
+            }
+            return null;
+        }
         if (command === '/exit') { this.notice('/exit closes a native terminal, not this Web view. Use End session to archive this conversation.'); return null; }
         if (!command.startsWith('/')) return text;
         const slash = resolveCodexSlashCommand(text, { commands: await listSlashCommands('codex', this.bootstrap.workingDirectory),

@@ -30,7 +30,7 @@ vi.mock('../codexAppServerClient', () => ({
         async disconnect() { this.initialized = false; }
         async request(method: string, params: Record<string, unknown> = {}) {
             if (method === 'thread/read' || method === 'thread/resume') return { ...this.settings, thread: structuredClone(this.thread) };
-            if (method === 'thread/name/set') return {};
+            if (method === 'thread/name/set' || method === 'thread/compact/start') return {};
             if (method === 'thread/list') return { data: [] };
             if (method === 'thread/queue/list') return { data: this.queue };
             if (method === 'thread/settings/update') {
@@ -136,6 +136,20 @@ describe('shared plan actions', () => {
         expect(f.metadata().nativeRoomCompactConfig).toEqual({nativeSessionId:'thread',model:'mock',policyRevision:3,tokenLimit:206720,source:'cold-resume'})
         expect(f.root.config({threadId:'unrelated'}).config).not.toHaveProperty('model_auto_compact_token_limit')
     })
+    it('confirms maintenance only on the bound thread and matching completed turn', async () => {
+        const f = await fixture({nativeSessionId:'thread',revision:1,policy:{mode:'off'},model:'mock',windowTokens:100000})
+        const root = f.root as unknown as {command(text:string, localId:string):Promise<null>}
+        await root.command('/compact', 'request')
+        expect(f.metadata().nativeRoomCompaction).toMatchObject({localId:'request',state:'running'})
+        f.native.notify('turn/started', {threadId:'thread',turn:{id:'compact-turn'}})
+        f.native.notify('thread/compacted', {threadId:'sibling',turnId:'compact-turn'})
+        f.native.notify('item/completed', {threadId:'thread',turnId:'compact-turn',item:{id:'boundary',type:'contextCompaction'}})
+        await vi.waitFor(() => expect(f.send).toHaveBeenCalledWith(expect.objectContaining({type:'context_compacted'}), expect.any(String)))
+        expect(f.metadata().nativeRoomCompaction?.state).toBe('running')
+        f.native.notify('turn/completed', {threadId:'thread',turn:{id:'compact-turn',status:'completed'}})
+        await vi.waitFor(() => expect(f.metadata().nativeRoomCompaction).toMatchObject({localId:'request',nativeSessionId:'thread',state:'completed'}))
+    })
+
     it('reports Yolo only when native sandbox AND approval policy confirm it', async () => {
         const f = await fixture()
         f.root.acceptSettings({model:'mock',sandboxPolicy:{type:'dangerFullAccess'},approvalPolicy:'on-request'})

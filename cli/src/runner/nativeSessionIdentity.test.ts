@@ -42,3 +42,11 @@ it('requires Pi get_state identity, store and the exact Runner child before issu
     expect(nativeCodexBindingFromRunnerWebhook('pi',{...pi,piNativeIdentitySource:undefined},42)).toBeUndefined()
     expect(nativeCodexBindingFromRunnerWebhook('pi',{...pi,piStoreFingerprint:undefined},42)).toBeUndefined()
 })
+
+it('requires Antigravity acp-session identity, store and the exact Runner child before issuing a receipt',()=>{
+    const agy={...metadata,agySessionId:nativeId,agyStoreFingerprint:providerStoreFingerprint,agyNativeIdentitySource:'acp-session' as const}
+    expect(nativeCodexBindingFromRunnerWebhook('agy',agy,42)).toEqual({nativeSessionId:nativeId,providerStoreFingerprint})
+    expect(nativeCodexBindingFromRunnerWebhook('agy',agy,43)).toBeUndefined()
+    expect(nativeCodexBindingFromRunnerWebhook('agy',{...agy,agyNativeIdentitySource:undefined},42)).toBeUndefined()
+    expect(nativeCodexBindingFromRunnerWebhook('agy',{...agy,agyStoreFingerprint:undefined},42)).toBeUndefined()
+})

@@ -241,11 +241,12 @@ it('migrates a nonempty legacy two-provider ledger without changing its launch o
     const db=new Database(file)
     db.transaction(()=>{
         const sql=(db.prepare("SELECT sql FROM sqlite_master WHERE name='room_launches'").get() as {sql:string}).sql
-        db.exec(sql.replace('CREATE TABLE "room_launches"','CREATE TABLE legacy_launches').replace('CREATE TABLE room_launches','CREATE TABLE legacy_launches').replace("'codex','claude','pi'","'codex','claude'"))
+        db.exec(sql.replace('CREATE TABLE "room_launches"','CREATE TABLE legacy_launches').replace('CREATE TABLE room_launches','CREATE TABLE legacy_launches').replace("'codex','claude','pi','agy'","'codex','claude'"))
         db.exec('INSERT INTO legacy_launches SELECT * FROM room_launches; DROP TABLE room_launches; ALTER TABLE legacy_launches RENAME TO room_launches')
     })();db.close()
     const upgraded=RoomLaunchLedger.open(file)
     try{expect(upgraded.get(legacy.roomId,legacy.commandId)).toEqual(before)
         const pi={...request(),provider:'pi' as const};expect((await upgraded.runOnce(pi,async()=>receipt)).state).toBe('bound')
+        const agy={...request(),provider:'agy' as const};expect((await upgraded.runOnce(agy,async()=>({...receipt,hapiSessionId:'hapi-agy',nativeSessionId:randomUUID()}))).state).toBe('bound')
     }finally{upgraded.close()}
 })

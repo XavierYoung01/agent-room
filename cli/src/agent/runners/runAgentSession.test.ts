@@ -74,6 +74,7 @@ vi.mock('@/claude/utils/startHappyServer', () => ({
         harness.startHappyServerOptions = options
         return {
             url: 'http://127.0.0.1:1234',
+            bridgeTokenFile: () => '/private/hapi-mcp-test/token',
             toolNames: ['change_title', 'display_image', 'display_video', 'display_media', 'skill_lookup'],
             stop: harness.stopServer
         }
@@ -166,6 +167,8 @@ describe('runAgentSession', () => {
             'mcp',
             '--url',
             'http://127.0.0.1:1234',
+            '--token-file',
+            '/private/hapi-mcp-test/token',
             '--tools',
             'change_title,display_image,display_video,display_media,skill_lookup'
         ])

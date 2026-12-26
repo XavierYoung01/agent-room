@@ -26,7 +26,7 @@ function calculateContextSize(usage: UsageData): number {
  * `isSidechain` is the signal that survives both.
  */
 function isUsageVisibleInParentContext(msg: NormalizedMessage): boolean {
-    if (msg.isSidechain) return false
+    if (msg.isSidechain || msg.contextUsageEligible === false || msg.model === '<synthetic>') return false
     return msg.usage?.scope_role !== 'child'
 }
 
@@ -44,6 +44,7 @@ export type LatestUsage = {
      * heuristic when the usage carries no explicit context_window.
      */
     model: string | null
+    nativeSessionId?: string | null
     timestamp: number
 }
 
@@ -187,6 +188,7 @@ export function reduceChatBlocks(
                 contextSize: calculateContextSize(msg.usage),
                 contextWindow: msg.usage.context_window ?? null,
                 model: msg.model ?? null,
+                nativeSessionId: msg.nativeSessionId,
                 timestamp: msg.createdAt
             }
             break

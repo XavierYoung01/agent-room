@@ -26,3 +26,37 @@ describe('native Claude model catalog',()=>{
   invalid()
  })
 })
+
+it('uses fresh read-only list_models control rather than cached SDK initialization', async () => {
+    const supportedModels = vi.fn().mockResolvedValue([{ value: 'cached', displayName: 'Cached' }])
+    const request = vi.fn().mockResolvedValueOnce({ response: { models: [{ value: 'first', displayName: 'First' }] } })
+        .mockResolvedValueOnce({ response: { models: [{ value: 'second', displayName: 'Second' }] } })
+    const release = bindNativeModelCatalog('live-native', { supportedModels, request })
+    try {
+        expect(await listNativeClaudeModels('live-native')).toMatchObject({ freshness: 'live', models: [{ value: 'first' }] })
+        expect(await listNativeClaudeModels('live-native')).toMatchObject({ freshness: 'live', models: [{ value: 'second' }] })
+        expect(request).toHaveBeenCalledWith({ subtype: 'list_models' })
+        expect(supportedModels).not.toHaveBeenCalled()
+    } finally { release() }
+})
+
+it('marks old SDK initialization snapshots honestly without an observation timestamp', async () => {
+    const release = bindNativeModelCatalog('old-native', { supportedModels: vi.fn().mockResolvedValue([{ value: 'old', displayName: 'Old' }]) })
+    try {
+        const result = await listNativeClaudeModels('old-native')
+        expect(result.freshness).toBe('startup')
+        expect(result.observedAt).toBeUndefined()
+    } finally { release() }
+})
+
+it('falls back only for an unsupported native request and fails closed for real failures', async () => {
+    const supportedModels = vi.fn().mockResolvedValue([{ value: 'old', displayName: 'Old' }])
+    const request = vi.fn().mockRejectedValueOnce(new Error('Unknown control request: list_models'))
+        .mockRejectedValueOnce(new Error('Disconnected'))
+    const release = bindNativeModelCatalog('compat-native', { supportedModels, request })
+    try {
+        expect((await listNativeClaudeModels('compat-native')).freshness).toBe('startup')
+        await expect(listNativeClaudeModels('compat-native')).rejects.toThrow('Disconnected')
+        expect(supportedModels).toHaveBeenCalledTimes(1)
+    } finally { release() }
+})

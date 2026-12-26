@@ -14,7 +14,9 @@ import type {
     RoomCapabilities,
     RoomDelivery,
     RoomEvent,
+    RoomEventHistoryPage,
     RoomEventKind,
+    RoomInboxMessage,
     RoomImage,
     RoomMember,
     RoomMemberCreate,
@@ -49,7 +51,7 @@ import { roomMentionHandles, requireKnownMentionHandles, requireVisibleRecipient
 import { RoomAuthorizationError, RoomConflictError, RoomNotFoundError, RoomValidationError } from './errors'
 import { removeRoomImageFile } from './roomImages'
 import { ROOM_PURGE_TABLE_SQL, ROOM_PURGE_INDEX_SQL, RoomPurgeStore } from './roomPurge'
-import { NATIVE_LIFECYCLE_SCHEMA_SQL, NATIVE_LIFECYCLE_ARCHIVE_SQL, NATIVE_DOCUMENT_WORKFLOW_SQL, NATIVE_PI_SCHEMA_SQL, NATIVE_LAUNCH_SETUP_SQL, NATIVE_MANAGER_ACTION_SQL, RoomNativeLifecycleStore, inspectNativeLifecycleSchema,
+import { NATIVE_LIFECYCLE_SCHEMA_SQL, NATIVE_LIFECYCLE_ARCHIVE_SQL, NATIVE_DOCUMENT_WORKFLOW_SQL, NATIVE_PI_SCHEMA_SQL, NATIVE_AGY_RESERVATION_UPGRADE_SQL, NATIVE_LAUNCH_SETUP_SQL, NATIVE_MANAGER_ACTION_SQL, RoomNativeLifecycleStore, inspectNativeLifecycleSchema,
     type RoomNativeTaskReservation } from './nativeLifecycle'
 import { buildRoomReplyCommand } from './onboarding'
 import type { RoomNativeEnrollmentInspectionRequest } from '@hapi/protocol/roomAgentPolicy'
@@ -64,7 +66,7 @@ type MemberRow = {
     id: string; room_id: string; kind: 'manager' | 'worker'; display_name: string; role: string
     origin: 'owned' | 'attached'
     execution_backend: RoomMember['executionBackend']
-    provider: 'qwen' | 'claude' | 'codex' | 'pi' | 'system'; session_id: string | null; machine_id: string | null
+    provider: 'qwen' | 'claude' | 'codex' | 'pi' | 'agy' | 'system'; session_id: string | null; machine_id: string | null
     state: RoomMember['state']; capabilities_json: string; control_epoch: number; automation_held: number
     created_at: number; updated_at: number
 }
@@ -253,6 +255,9 @@ function mapArtifact(row: ArtifactRow): RoomArtifact {
         mimeType: row.mime_type, size: row.size, createdAt: row.created_at }
 }
 
+/** Role of a native Room's Manager row until the owner's chosen session claims it. */
+const NATIVE_MANAGER_PLACEHOLDER_ROLE = 'Manager awaiting owner session choice'
+
 export class RoomStore {
     private readonly projectedReaderHeads = new Map<string, number>()
     readonly native: RoomNativeLifecycleStore
@@ -272,10 +277,36 @@ export class RoomStore {
             (roomId,commandId,payload)=>{this.insertEvent(roomId,commandId,{id:'system:agent-lifecycle',kind:'system',displayName:'Agent lifecycle'},'member_controlled',payload)})
         this.purge = new RoomPurgeStore(db, this.native)
         this.native.quarantineUnsettledStarts()
+        this.repairAdoptedManagerProvider()
         // A copied database used for review must never delete files from the live default media root.
         if (process.env.AGENT_ROOM_MEDIA_ROOT) this.recoverInterruptedRoomImages()
         this.recoverInterruptedTerminalControls()
         this.recoverInterruptedDeliveries()
+    }
+
+    /** Earlier releases claimed a Manager placeholder that adopted an existing conversation without recording
+     * the launched provider. The leftover provider "system" makes the identity check read the bound session as
+     * Codex, so a Claude, Pi or Agy Manager rejected every owner action ("Native member session identity
+     * changed") and Room tool or delivery check. A Codex Manager still validates through that same reading and
+     * keeps working, so it is left exactly as it is. Only the bound, active Manager is repaired, to the
+     * provider its launch receipt already proves; the exact-session check itself is unchanged. */
+    private repairAdoptedManagerProvider(): void {
+        const broken = this.db.prepare(`SELECT m.id,m.room_id roomId,t.provider FROM room_members m
+            JOIN room_native_task_reservations t ON t.room_id=m.room_id AND t.member_id=m.id
+                AND t.agent_role='manager' AND t.state='active' AND t.hapi_session_id=m.session_id
+            WHERE m.kind='manager' AND m.execution_backend='native-hapi' AND m.provider='system'
+                AND t.provider IN ('claude','pi','agy')`).all() as Array<{ id: string; roomId: string; provider: string }>
+        if (broken.length === 0) return
+        this.db.transaction(() => {
+            const now = Date.now()
+            for (const row of broken) {
+                this.db.prepare(`UPDATE room_members SET provider=?,updated_at=?,
+                    role=CASE WHEN role=? THEN 'manager' ELSE role END
+                    WHERE id=? AND room_id=? AND provider='system'`)
+                    .run(row.provider, now, NATIVE_MANAGER_PLACEHOLDER_ROLE, row.id, row.roomId)
+                this.db.prepare('UPDATE room_rooms SET roster_version=roster_version+1 WHERE id=?').run(row.roomId)
+            }
+        })()
     }
 
     private initSchema(): void {
@@ -370,6 +401,12 @@ export class RoomStore {
             CREATE UNIQUE INDEX IF NOT EXISTS room_manager_supervisions_one_active ON room_manager_supervisions(room_id) WHERE state='active';
             CREATE TABLE IF NOT EXISTS room_owner_mention_reads (
                 room_id TEXT NOT NULL, user_id INTEGER NOT NULL, event_id TEXT NOT NULL, read_at INTEGER NOT NULL,
+                PRIMARY KEY(room_id, user_id, event_id),
+                FOREIGN KEY(room_id) REFERENCES room_rooms(id) ON DELETE CASCADE,
+                FOREIGN KEY(event_id) REFERENCES room_events(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS room_owner_message_stars (
+                room_id TEXT NOT NULL, user_id INTEGER NOT NULL, event_id TEXT NOT NULL, starred_at INTEGER NOT NULL,
                 PRIMARY KEY(room_id, user_id, event_id),
                 FOREIGN KEY(room_id) REFERENCES room_rooms(id) ON DELETE CASCADE,
                 FOREIGN KEY(event_id) REFERENCES room_events(id) ON DELETE CASCADE
@@ -654,6 +691,13 @@ export class RoomStore {
             this.db.exec(NATIVE_PI_SCHEMA_SQL)
             this.db.exec('UPDATE room_schema_meta SET version=16 WHERE singleton=1')
         })()
+        const reservationSql = (this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='room_native_task_reservations'")
+            .get() as { sql?: string } | undefined)?.sql
+        if (reservationSql && reservationSql.includes("provider IN ('claude','codex','pi')")) {
+            this.db.transaction(() => {
+                this.db.exec(NATIVE_AGY_RESERVATION_UPGRADE_SQL)
+            })()
+        }
         const v16 = this.db.prepare('SELECT version FROM room_schema_meta WHERE singleton=1').get() as {version:number}
         if (v16.version === 16) this.db.transaction(() => {
             if (inspectNativeLifecycleSchema(this.db,16) !== 'exact') throw new Error('Native lifecycle differs before setup migration')
@@ -1171,7 +1215,7 @@ export class RoomStore {
             return members.filter(member=>member.executionBackend==='native-hapi'&&!this.hasConfirmedArchiveStop(member)).map(member=>{
                 const digest=createHash('sha256').update(`archive:${input.commandId}:${member.id}`).digest('hex');
                 const commandId=`${digest.slice(0,8)}-${digest.slice(8,12)}-4${digest.slice(13,16)}-a${digest.slice(17,20)}-${digest.slice(20,32)}`;
-                const stop=this.native.reserveMemberStop(namespace,roomId,userId,member.id,{commandId,expectedControlEpoch:member.controlEpoch,action:'stop'});
+                const stop=this.native.reserveMemberStop(namespace,roomId,userId,member.id,{commandId,expectedControlEpoch:member.controlEpoch,action:'stop',allowCompletedOfflineReceipt:true});
                 if(stop.action!=='stop')throw new RoomConflictError(`${member.displayName} has another unfinished operation; inspect it first`);
                 return {...stop,memberId:member.id,displayName:member.displayName};
             });
@@ -1389,7 +1433,7 @@ export class RoomStore {
                 (id, room_id, kind, origin, execution_backend, display_name, role, provider, state, capabilities_json, created_at, updated_at)
                 VALUES (?, ?, 'manager', 'owned', 'legacy-wt', 'Manager', 'Starting Web Terminal manager', 'system', 'offline', ?, ?, ?)`) 
                 .run(managerId, roomId, json({ message: 'unavailable', interrupt: 'unavailable', resume: 'unavailable', takeover: 'unavailable' }), now, now)
-            if(input.native) this.db.prepare("UPDATE room_members SET execution_backend='native-hapi',role='Manager awaiting owner session choice' WHERE id=?").run(managerId)
+            if(input.native) this.db.prepare("UPDATE room_members SET execution_backend='native-hapi',role=? WHERE id=?").run(NATIVE_MANAGER_PLACEHOLDER_ROLE, managerId)
             else {
             this.db.prepare(`INSERT INTO room_owned_tabs
                 (member_id,room_id,integration_key,provider,permission_mode,generation,cleanup_state,created_at,updated_at)
@@ -1428,6 +1472,20 @@ export class RoomStore {
             JOIN room_members m ON m.id=t.member_id WHERE t.room_id=? AND t.cleanup_state='deleting'`).all(roomId) as Array<{ memberId: string; displayName: string }>
         const historicalMembers=this.db.prepare("SELECT id,kind,provider,display_name displayName,created_at createdAt FROM room_members WHERE room_id=? AND state='removed' ORDER BY created_at,id").all(roomId) as NonNullable<RoomSnapshot['historicalMembers']>
         return { room, members, historicalMembers, pendingDeliveries, ownedCleanupPending }
+    }
+
+    /** Page backwards by indexed sequence, keeping the browser timeline in ascending order. */
+    eventHistory(namespace: string, roomId: string, userId: number, beforeSeq: number | undefined, limit: number): RoomEventHistoryPage {
+        const room = this.requireRoom(namespace, roomId)
+        if (room.lifecycle_state !== 'active' && room.owner_user_id !== userId) throw new RoomNotFoundError('Room not found')
+        const rows = this.db.prepare('SELECT * FROM room_events WHERE room_id=? AND seq<? ORDER BY seq DESC LIMIT ?')
+            .all(roomId, beforeSeq ?? room.event_seq + 1, limit + 1) as EventRow[]
+        const events = rows.slice(0, limit).reverse().map(mapEvent)
+        return {
+            events,
+            nextBeforeSeq: rows.length > limit ? events[0]!.seq : null,
+            nextAfterSeq: events.at(-1)?.seq ?? 0
+        }
     }
 
     listEvents(namespace: string, roomId: string, afterSeq: number, limit: number): { events: RoomEvent[]; nextAfterSeq: number; hasMore: boolean } {
@@ -1795,7 +1853,7 @@ export class RoomStore {
     /** Runs inside the native receipt transaction. A verified launch becomes
      * visible, but no message is queued until an exact credential is injected
      * and the member is explicitly enrolled with its HAPI session. */
-    private materializeNativeTaskMember(reservation: RoomNativeTaskReservation): void {
+    private materializeNativeTaskMember(reservation: RoomNativeTaskReservation): RoomEvent | null {
         if (reservation.state !== 'active' || !reservation.hapiSessionId || !reservation.machineId)
             throw new RoomConflictError('Native task has no verified active session')
         const roomIdentity = this.db.prepare('SELECT namespace FROM room_rooms WHERE id=?')
@@ -1815,7 +1873,13 @@ export class RoomStore {
         const existing=this.db.prepare('SELECT state,control_epoch,execution_backend,session_id,machine_id FROM room_members WHERE id=? AND room_id=?')
             .get(reservation.memberId,reservation.roomId) as {state:string;control_epoch:number;execution_backend:string;session_id:string|null;machine_id:string|null}|undefined
         const priorProfile = this.native.getAgentProfile(room.namespace, reservation.roomId, reservation.memberId)
-        if(existing?.execution_backend==='native-hapi' && (priorProfile || reservation.resume)) {
+        // A Manager placeholder has no Agent profile yet. Adopting an existing conversation (resume) must still
+        // claim it as this provider's Manager; only an Agent materialized before is resumed in place. Taking the
+        // resume path here left provider "system", which every owner/tool identity check reads as Codex.
+        const claimsManagerPlaceholder = reservation.agentRole === 'manager' && !priorProfile
+        const resumesExisting = existing?.execution_backend === 'native-hapi' &&
+            !claimsManagerPlaceholder && (priorProfile || reservation.resume)
+        if (resumesExisting) {
             if(existing.state!=='offline'||existing.control_epoch!==reservation.targetControlEpoch||!reservation.resume)
                 throw new RoomConflictError('Existing native member is not safely resumable at this epoch')
             this.db.prepare("UPDATE room_members SET session_id=NULL,machine_id=NULL,automation_held=0,state='enrollment-needed',updated_at=? WHERE id=?").run(now,reservation.memberId)
@@ -1845,6 +1909,7 @@ export class RoomStore {
             .run(reservation.memberId, reservation.roomId, event.seq)
         this.db.prepare('UPDATE room_rooms SET roster_version=roster_version+1 WHERE id=?')
             .run(reservation.roomId)
+        return resumesExisting ? event : null
     }
 
     /** Stage a credential for one exact bound native task. A lost response is
@@ -2702,7 +2767,9 @@ export class RoomStore {
                 this.insertEvent(room.id,input.commandId,mapMember(manager),'assignment_updated',{...input,status:'closing'},[],{assignmentId:input.assignmentId})
             }
             const targets=this.db.prepare(`SELECT m.id,m.control_epoch FROM room_native_task_reservations t JOIN room_members m ON m.id=t.member_id
-                WHERE t.room_id=? AND t.assignment_id=? AND t.lifecycle='task' AND t.state='active' AND NOT EXISTS (SELECT 1 FROM room_native_agent_profiles p WHERE p.room_id=t.room_id AND p.member_id=t.member_id AND p.archived_at IS NOT NULL)`).all(room.id,input.assignmentId) as Array<{id:string;control_epoch:number}>
+                JOIN room_native_agent_profiles p ON p.room_id=t.room_id AND p.member_id=t.member_id
+                WHERE t.room_id=? AND t.assignment_id=? AND t.state='active' AND p.lifecycle='task' AND p.archived_at IS NULL
+                AND m.kind!='manager'`).all(room.id,input.assignmentId) as Array<{id:string;control_epoch:number}>
             return {...context,ownerUserId:room.owner_user_id,targets,closed:task.status==='closed'}
         })()
     }
@@ -2758,6 +2825,10 @@ export class RoomStore {
             const metadata = JSON.parse(row.metadata) as Record<string, unknown>
             const exact = member.provider === 'pi'
                 ? metadata.piSessionId === row.native_session_key && metadata.piStoreFingerprint === row.provider_store_fingerprint && metadata.piNativeIdentitySource === 'rpc-get-state'
+                : member.provider === 'agy'
+                ? metadata.agySessionId === row.native_session_key &&
+                    metadata.agyStoreFingerprint === row.provider_store_fingerprint &&
+                    metadata.agyNativeIdentitySource === 'acp-session'
                 : member.provider === 'claude'
                 ? metadata.claudeSessionId === row.native_session_key &&
                     metadata.claudeStoreFingerprint === row.provider_store_fingerprint &&
@@ -2823,7 +2894,7 @@ export class RoomStore {
             WHERE t.room_id=? AND t.member_id=? AND t.hapi_session_id=?
               AND t.enrollment_epoch=? AND t.state='active'`)
             .get(delivery.roomId, delivery.memberId, delivery.sessionId, delivery.controlEpoch) as {
-                namespace: string; command_id: string; launch_nonce: string; provider: 'codex' | 'claude' | 'pi';
+                namespace: string; command_id: string; launch_nonce: string; provider: 'codex' | 'claude' | 'pi' | 'agy';
                 workspace: string; machine_id: string | null; runner_generation: string | null;
                 native_session_key: string | null; provider_store_fingerprint: string | null;
                 enrollment_credential_id: string | null; hapi_session_id: string | null;
@@ -3754,7 +3825,7 @@ export class RoomStore {
             const row = this.db.prepare('SELECT * FROM room_events WHERE room_id=? AND command_id=?')
                 .get(context.roomId, input.commandId) as EventRow
             return { ...result, memberId: target.id, handle: roomMemberHandle(target),
-                nextAction: target.state==='offline'?'owner_resume_required' as const:'inspect_status_then_send_followup' as const,
+                nextAction: target.state==='offline'?'resume_agent' as const:'inspect_status_then_send_followup' as const,
                 namespace: context.namespace, event: mapEvent(row), inserted: result.restored }
         })()
     }
@@ -4189,6 +4260,57 @@ export class RoomStore {
         if (room.owner_user_id !== userId) throw new RoomAuthorizationError('Only the room owner has mention read state')
         return (this.db.prepare('SELECT event_id FROM room_owner_mention_reads WHERE room_id=? AND user_id=? ORDER BY read_at')
             .all(roomId, userId) as Array<{ event_id: string }>).map(row => row.event_id)
+    }
+
+    /** Keep the sidebar independent of the timeline window. Match the full message before clipping. */
+    ownerInbox(namespace: string, roomId: string, userId: number): RoomInboxMessage[] {
+        const room = this.requireRoom(namespace, roomId)
+        if (room.owner_user_id !== userId) throw new RoomAuthorizationError('Only the room owner has an inbox')
+        const rows = this.db.prepare(`SELECT e.id, e.seq, e.created_at, e.actor_display_name, e.payload_json
+            FROM room_events e
+            LEFT JOIN room_owner_mention_reads r ON r.room_id=e.room_id AND r.user_id=? AND r.event_id=e.id
+            LEFT JOIN room_owner_message_stars s ON s.room_id=e.room_id AND s.user_id=? AND s.event_id=e.id
+            WHERE e.room_id=? AND e.kind='message' AND e.actor_kind!='human'
+              AND (r.event_id IS NULL OR s.event_id IS NOT NULL) AND instr(e.payload_json, '@')>0
+            ORDER BY e.seq`).all(userId, userId, roomId) as Pick<EventRow, 'id' | 'seq' | 'created_at' | 'actor_display_name' | 'payload_json'>[]
+        const inbox: RoomInboxMessage[] = []
+        for (const row of rows) {
+            const text = parseJson<{ text?: unknown }>(row.payload_json).text
+            if (typeof text !== 'string' || !mentionsRoomOwner(text)) continue
+            inbox.push({ id: row.id, seq: row.seq, createdAt: row.created_at,
+                actor: { displayName: row.actor_display_name }, payload: { text: text.slice(0, 320) } })
+        }
+        return inbox
+    }
+
+    ownerMessageStars(namespace: string, roomId: string, userId: number): string[] {
+        const room = this.requireRoom(namespace, roomId)
+        if (room.owner_user_id !== userId) throw new RoomAuthorizationError('Only the room owner has message stars')
+        return (this.db.prepare(`SELECT event_id FROM room_owner_message_stars
+            WHERE room_id=? AND user_id=? ORDER BY starred_at DESC, rowid DESC`)
+            .all(roomId, userId) as Array<{ event_id: string }>).map(row => row.event_id)
+    }
+
+    setOwnerMessageStar(namespace: string, roomId: string, userId: number, eventId: string, starred: boolean): string[] {
+        return this.db.transaction(() => {
+            const room = this.requireActiveRoom(namespace, roomId)
+            if (room.owner_user_id !== userId) throw new RoomAuthorizationError('Only the room owner has message stars')
+            const row = this.db.prepare(`SELECT payload_json FROM room_events
+                WHERE id=? AND room_id=? AND kind='message' AND actor_kind!='human'`)
+                .get(eventId, roomId) as { payload_json: string } | undefined
+            const value = row ? parseJson<{ text?: unknown }>(row.payload_json).text : undefined
+            if (typeof value !== 'string' || !mentionsRoomOwner(value)) {
+                throw new RoomValidationError('Only messages addressed to the room owner can be starred')
+            }
+            if (starred) {
+                this.db.prepare(`INSERT OR IGNORE INTO room_owner_message_stars(room_id, user_id, event_id, starred_at)
+                    VALUES (?, ?, ?, ?)`).run(roomId, userId, eventId, Date.now())
+            } else {
+                this.db.prepare('DELETE FROM room_owner_message_stars WHERE room_id=? AND user_id=? AND event_id=?')
+                    .run(roomId, userId, eventId)
+            }
+            return this.ownerMessageStars(namespace, roomId, userId)
+        })()
     }
 
     /** Human read confirmation covers only visible messages addressed to this owner. */

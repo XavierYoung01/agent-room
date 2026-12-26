@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import {
-    RoomContextPolicySchema, ROOM_DEFAULT_DELEGATION_POLICY, adviseRoomTaskRoute, authorizeTaskAgent, decideRoomCompaction, RoomTaskAgentRequestSchema,
+    RoomContextPolicySchema, RoomNativeProviderSchema, RoomNativeSavedQuerySchema, RoomPermanentAgentRequestSchema, ROOM_DEFAULT_DELEGATION_POLICY, adviseRoomTaskRoute, authorizeTaskAgent, decideRoomCompaction, RoomTaskAgentRequestSchema,
     type RoomContextObservation, type RoomTaskDelegationPolicy
 } from './roomAgentPolicy'
 
@@ -130,5 +130,18 @@ describe('compact and delegated defaults',()=>{
         expect(authorizeTaskAgent({...normal,capacity:{...normal.capacity,providerResource:'limited' as const}}).allowed).toBe(false)
         for(const capacity of [{...normal.capacity,active:3},{...normal.capacity,total:24}])expect(authorizeTaskAgent({...normal,capacity}).allowed).toBe(true)
         expect(authorizeTaskAgent({...normal,managerControlEpoch:3}).allowed).toBe(false)
+    })
+    it('supports Antigravity (agy) as a native Room provider and saved session query target while keeping manager task delegation restricted', () => {
+        expect(RoomNativeProviderSchema.safeParse('agy').success).toBe(true)
+        expect(RoomPermanentAgentRequestSchema.safeParse({
+            commandId, role: 'worker', displayName: 'Agy Worker', provider: 'agy',
+            workspace: '/work/project', machineId: 'machine-a'
+        }).success).toBe(true)
+        expect(RoomNativeSavedQuerySchema.safeParse({
+            namespace: 'default', machineId: 'machine-a', provider: 'agy', workspace: '/work/project'
+        }).success).toBe(true)
+        expect(RoomTaskAgentRequestSchema.safeParse({
+            commandId, provider: 'agy', workspace: '/work/project', objective: 'Do work'
+        }).success).toBe(false)
     })
 })

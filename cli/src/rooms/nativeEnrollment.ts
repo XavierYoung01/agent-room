@@ -5,6 +5,7 @@ import { RoomNativeEnrollmentInspectionRequestSchema } from '@hapi/protocol/room
 type NativeMetadata = { startedBy?: unknown; machineId?: unknown; codexSessionId?: unknown;
     codexStoreFingerprint?: unknown; claudeSessionId?: unknown; claudeStoreFingerprint?: unknown;
     piSessionId?: unknown; piStoreFingerprint?: unknown; piNativeIdentitySource?: unknown;
+    agySessionId?: unknown; agyStoreFingerprint?: unknown; agyNativeIdentitySource?: unknown;
     claudeNativeIdentitySource?: unknown; capabilities?: { concurrentClients?: unknown } }
 
 /** Process-local Room credential vault. The launch identity is public; only
@@ -50,6 +51,9 @@ export class NativeRoomEnrollment {
     private exactProvider(metadata: NativeMetadata, id: string, store: string): boolean {
         return this.binding.provider === 'pi'
             ? metadata.piSessionId === id && metadata.piStoreFingerprint === store && metadata.piNativeIdentitySource === 'rpc-get-state'
+            : this.binding.provider === 'agy'
+            ? metadata.agySessionId === id && metadata.agyStoreFingerprint === store &&
+                metadata.agyNativeIdentitySource === 'acp-session'
             : this.binding.provider === 'claude'
             ? metadata.claudeSessionId === id && metadata.claudeStoreFingerprint === store &&
                 metadata.claudeNativeIdentitySource === 'sdk-session-start'
@@ -61,7 +65,7 @@ export class NativeRoomEnrollment {
         return this.credential && this.canReceive(this.credential.id) ? this.credential.token : null
     }
 
-    readIdentity(): { token: string; nativeSessionKey: string; provider: 'claude' | 'codex' | 'pi' } | null {
+    readIdentity(): { token: string; nativeSessionKey: string; provider: 'claude' | 'codex' | 'pi' | 'agy' } | null {
         const token = this.currentCredential()
         return token && this.credential ? { token, nativeSessionKey: this.credential.nativeSessionKey, provider: this.binding.provider } : null
     }

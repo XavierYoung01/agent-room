@@ -6,8 +6,8 @@
  * are not part of the native history being forked and would otherwise fire on
  * both the source and the child.
  *
- * Messages are ordered by invocation/display time (then seq) before slicing so
- * a late-seq agent reply that appeared before a queued user turn is retained.
+ * Messages are ordered by immutable creation time (then seq), matching the
+ * visible transcript even when an input is acknowledged after its reply.
  */
 export function selectForkTranscriptPrefix<T extends {
     localId: string | null
@@ -19,7 +19,7 @@ export function selectForkTranscriptPrefix<T extends {
     messageLocalId?: string
 ): T[] {
     const ordered = messages.slice().sort((a, b) => {
-        const byTime = (a.invokedAt ?? a.createdAt) - (b.invokedAt ?? b.createdAt)
+        const byTime = (a.createdAt) - (b.createdAt)
         return byTime !== 0 ? byTime : a.seq - b.seq
     })
     let scoped: T[]

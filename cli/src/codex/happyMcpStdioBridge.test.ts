@@ -5,6 +5,7 @@ type ToolHandler = (args: Record<string, unknown>) => Promise<unknown>
 const harness = vi.hoisted(() => ({
     tools: new Map<string, ToolHandler>(),
     configs: new Map<string, Record<string, unknown>>(),
+    transports: [] as Array<{ url: string; options: unknown }>,
     callTool: vi.fn(async (_request: unknown) => ({
         content: [{ type: 'text', text: 'forwarded' }],
         isError: false
@@ -43,10 +44,15 @@ vi.mock('@modelcontextprotocol/sdk/client/index.js', () => ({
 
 vi.mock('@modelcontextprotocol/sdk/client/streamableHttp.js', () => ({
     StreamableHTTPClientTransport: class {
-        constructor(_url: URL) {}
+        constructor(url: URL, options?: unknown) {
+            harness.transports.push({ url: url.toString(), options })
+        }
     }
 }))
 
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { runHappyMcpStdioBridge } from './happyMcpStdioBridge'
 import { NATIVE_ROOM_MCP_TOOL_NAMES, ROOM_TOOL_SCHEMAS } from '@/rooms/roomMcp'
 import {z} from 'zod'
@@ -56,6 +62,29 @@ describe('runHappyMcpStdioBridge tool forwarding', () => {
         harness.tools.clear()
         harness.configs.clear()
         harness.callTool.mockClear()
+        harness.transports.length = 0
+    })
+
+    it('sends the bearer token from --token-file and never needs it in argv', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'hapi-mcp-bridge-'))
+        try {
+            const tokenFile = join(dir, 'token')
+            writeFileSync(tokenFile, 'bridge-test-token\n', { mode: 0o600 })
+            await runHappyMcpStdioBridge(['--url', 'http://127.0.0.1:43006', '--token-file', tokenFile, '--tools', 'change_title'])
+            await harness.tools.get('change_title')?.({ title: 'x' })
+            expect(harness.transports).toEqual([{
+                url: 'http://127.0.0.1:43006/',
+                options: { requestInit: { headers: { Authorization: 'Bearer bridge-test-token' } } }
+            }])
+        } finally {
+            rmSync(dir, { recursive: true, force: true })
+        }
+    })
+
+    it('connects without a token header for a server started by an older wrapper', async () => {
+        await runHappyMcpStdioBridge(['--url', 'http://127.0.0.1:43006', '--tools', 'change_title'])
+        await harness.tools.get('change_title')?.({ title: 'x' })
+        expect(harness.transports).toEqual([{ url: 'http://127.0.0.1:43006/', options: undefined }])
     })
 
     it('describes display_image as user output rather than image input', async () => {

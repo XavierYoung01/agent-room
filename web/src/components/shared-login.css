@@ -1,0 +1,171 @@
+/* Shared YJW Space login, using the Monitor dashboard palette. */
+.yjw-login {
+  --login-page: #f3f2ee;
+  --login-card: #fdfdfb;
+  --login-input: #fdfdfb;
+  --login-ink: #17171a;
+  --login-label: #56544e;
+  --login-line: #e3e1d9;
+  --login-field-line: #d1cfc5;
+  --login-accent: #246bc1;
+  --login-focus: #2a78d6;
+  --login-danger: #ac3030;
+  --login-shadow: 0 1px 2px rgb(24 22 15 / 4%), 0 6px 24px -12px rgb(24 22 15 / 12%);
+  box-sizing: border-box;
+  min-height: 100vh;
+  min-height: 100dvh;
+  margin: 0;
+  padding: 24px 16px;
+  display: grid;
+  place-items: center;
+  color-scheme: light;
+  background: var(--login-page);
+  color: var(--login-ink);
+  font: 14px/1.45 system-ui, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  .yjw-login {
+    --login-page: #0d0d0c;
+    --login-card: #181817;
+    --login-input: #121211;
+    --login-ink: #f0efec;
+    --login-label: #c3c2b7;
+    --login-line: #2a2a27;
+    --login-field-line: #4c4c47;
+    --login-focus: #3987e5;
+    --login-danger: #ff9696;
+    --login-shadow: 0 1px 2px rgb(0 0 0 / 30%), 0 8px 28px -14px rgb(0 0 0 / 60%);
+    color-scheme: dark;
+  }
+}
+
+.yjw-login *, .yjw-login *::before, .yjw-login *::after {
+  box-sizing: border-box;
+}
+
+.yjw-login .yjw-login-card {
+  width: min(100%, 360px);
+  margin: 0;
+  padding: 28px;
+  border: 1px solid var(--login-line);
+  border-radius: 14px;
+  background: var(--login-card);
+  box-shadow: var(--login-shadow);
+}
+
+.yjw-login .yjw-login-heading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 24px;
+}
+
+.yjw-login .yjw-login-icon {
+  display: block;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  object-fit: contain;
+}
+
+.yjw-login .yjw-login-heading h1 {
+  margin: 0;
+  color: var(--login-ink);
+  font: inherit;
+  font-size: 21px;
+  font-weight: 650;
+}
+
+.yjw-login .yjw-login-form {
+  display: grid;
+  gap: 16px;
+  margin: 0;
+}
+
+.yjw-login .yjw-login-field {
+  display: grid;
+  gap: 6px;
+}
+
+.yjw-login .yjw-login-field label {
+  display: block;
+  margin: 0;
+  color: var(--login-label);
+  font: inherit;
+  font-weight: 600;
+}
+
+.yjw-login .yjw-login-field input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: 42px;
+  min-height: 0;
+  margin: 0;
+  padding: 8px 11px;
+  border: 1px solid var(--login-field-line);
+  border-radius: 8px;
+  background: var(--login-input);
+  color: var(--login-ink);
+  font: inherit;
+  font-size: 16px;
+  box-shadow: none;
+}
+
+.yjw-login .yjw-login-submit {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 42px;
+  margin: 2px 0 0;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: var(--login-accent);
+  color: #fff;
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.yjw-login .yjw-login-submit svg {
+  color: inherit;
+}
+
+.yjw-login .yjw-login-submit:hover:enabled {
+  background: #1b5ba7;
+}
+
+.yjw-login .yjw-login-submit:disabled {
+  cursor: default;
+  opacity: .65;
+}
+
+.yjw-login :is(input, button, a):focus-visible {
+  outline: 2px solid var(--login-focus);
+  outline-offset: 2px;
+}
+
+.yjw-login .yjw-login-form > :is(.login-error, .error, #error, .yjw-login-error) {
+  display: block;
+  margin: 0;
+  padding: 8px 11px;
+  border: 1px solid color-mix(in srgb, var(--login-danger) 30%, var(--login-card));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--login-danger) 8%, var(--login-card));
+  color: var(--login-danger);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.yjw-login .yjw-login-form > :is(#error, .login-error, .error)[data-login-pending]:not(.show, [style]),
+.yjw-login .yjw-login-form > :is(#error, .login-error, .error, .yjw-login-error):empty {
+  display: none;
+}
+
+html[data-keyboard-viewport] .yjw-login {
+  min-height: var(--app-viewport-height);
+}

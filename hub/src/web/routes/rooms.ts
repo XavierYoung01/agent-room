@@ -2,6 +2,7 @@ import { verifyRoomWorkspace } from '../../rooms/workspace'
 import { archiveRoomWithPausedAgents } from '../../rooms/archiveRoom'
 import { localRoomRunner } from '../../rooms/localRunner'
 import { createNativeRoomsRoutes } from './nativeRooms'
+import { createRoomEventFileRoutes } from './roomEventFiles'
 import { Hono } from 'hono'
 import { RoomManagerTransferSchema } from '@hapi/protocol/rooms'
 import { bodyLimit } from 'hono/body-limit'
@@ -14,6 +15,7 @@ import {
     RoomTerminateRequestSchema,
     RoomRestoreRequestSchema,
     RoomRenameRequestSchema,
+    RoomEventHistoryQuerySchema,
     RoomEventPageQuerySchema,
     RoomMessageSearchQuerySchema,
     RoomMessageSpeakersQuerySchema,
@@ -74,16 +76,44 @@ function roomError(c: Parameters<Parameters<Hono<WebAppEnv>['onError']>[0]>[1], 
 
 export function createRoomsRoutes(store: Store, getSseManager: () => SSEManager | null, wakeManager?: (namespace: string, roomId: string) => void, artifactRoot?: string, getSyncEngine?: () => SyncEngine | null, wakeDeliveries?: () => void, ownedWorkers?: WebTerminalOwnedWorkers, startManager?: (namespace: string, roomId: string, userId: number, commandId: string, action: 'start' | 'restart') => Promise<{ launched: boolean; tabId: string }>, terminalControl?: TerminalControlLease, terminalAttachment?: (tabId: string) => Promise<{ attached: boolean; occupied: boolean } | null>, watchTargetRoomId = process.env.AGENT_ROOM_SOCKET_WATCH_ROOM_ID ?? '', codexNative?: CodexNativeRoomChannel | null, accountAuth?: AccountCenterAuth | null, roomTermination?: RoomTermination): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
+    const historyCleanupQueue = new Map<string, { namespace: string; ownerUserId: number }>()
+    let historyCleanupActive = false
+    const drainHistoryCleanup = () => {
+        if (historyCleanupActive) return
+        const next = historyCleanupQueue.entries().next().value
+        if (!next) return
+        const [roomId, { namespace, ownerUserId }] = next
+        historyCleanupActive = true
+        void advanceRoomPurge(store.rooms.purge, namespace, roomId, ownerUserId,
+            getSyncEngine?.() ?? null).catch(error => {
+            store.rooms.purge.error(roomId, error instanceof Error ? error.message : String(error))
+        }).finally(() => {
+            historyCleanupQueue.delete(roomId)
+            historyCleanupActive = false
+            drainHistoryCleanup()
+        })
+    }
+    const advanceDeletion = async (namespace: string, roomId: string, ownerUserId: number) => {
+        const job = await advanceRoomPurge(store.rooms.purge, namespace, roomId, ownerUserId,
+            getSyncEngine?.() ?? null, true)
+        if (job.state === 'backups_pending' || job.state === 'logs_pending') {
+            historyCleanupQueue.set(roomId, { namespace, ownerUserId })
+            drainHistoryCleanup()
+        }
+        return job
+    }
     app.use('*', async(c,next)=> {
         const path=c.req.path
         if(/\/(terminals|terminal-controls|codex-native|claude-native|owned-workers|manager\/start)(\/|$)/.test(path))
             return c.json({error:'Room uses native sessions. Terminal integration has been removed.'},410)
         return next()
     })
-    app.route('/', createNativeRoomsRoutes(store, getSyncEngine ?? (() => null)))
+    app.route('/', createNativeRoomsRoutes(store, getSyncEngine ?? (() => null), wakeDeliveries))
+    app.route('/', createRoomEventFileRoutes(store, getSyncEngine ?? (() => null)))
     const broadcast = (namespace: string, event: { roomId: string; id: string; seq: number }) => {
         getSseManager()?.broadcast({ type: 'room-event', namespace, roomId: event.roomId, eventId: event.id, seq: event.seq })
     }
+    store.rooms.native.onResumeEventCommitted = broadcast
 
     app.get('/rooms', (c) => c.json({
         rooms: store.rooms.listRooms(c.get('namespace')),
@@ -128,7 +158,7 @@ export function createRoomsRoutes(store: Store, getSseManager: () => SSEManager 
                     throw new RoomConflictError('Upgrade and connect the target native Runner before deleting this Room')
             }
             const reserved = store.rooms.purge.request(c.get('namespace'), c.req.param('id'), c.get('userId'), parsed.data)
-            const job = await advanceRoomPurge(store.rooms.purge, c.get('namespace'), c.req.param('id'), c.get('userId'), getSyncEngine?.() ?? null)
+            const job = await advanceDeletion(c.get('namespace'), c.req.param('id'), c.get('userId'))
             return c.json({ inserted: reserved.inserted, job }, job.state === 'complete' ? 200 : 202)
         } catch (error) { return roomError(c, error) }
     })
@@ -139,7 +169,7 @@ export function createRoomsRoutes(store: Store, getSseManager: () => SSEManager 
     app.post('/rooms/:id/purge/retry', async c => {
         if (!sameOrigin(c)) return c.json({ error: 'Cross-origin request denied' }, 403)
         try {
-            const job = await advanceRoomPurge(store.rooms.purge, c.get('namespace'), c.req.param('id'), c.get('userId'), getSyncEngine?.() ?? null)
+            const job = await advanceDeletion(c.get('namespace'), c.req.param('id'), c.get('userId'))
             return c.json({ job }, job.state === 'complete' ? 200 : 202)
         } catch (error) { return roomError(c, error) }
     })
@@ -153,7 +183,7 @@ export function createRoomsRoutes(store: Store, getSseManager: () => SSEManager 
         if (!parsed.success) return c.json({ error: 'Explicit session retention confirmation required' }, 422)
         try {
             store.rooms.purge.retainSession(c.get('namespace'), c.req.param('id'), c.get('userId'), parsed.data)
-            const job = await advanceRoomPurge(store.rooms.purge, c.get('namespace'), c.req.param('id'), c.get('userId'), getSyncEngine?.() ?? null)
+            const job = await advanceDeletion(c.get('namespace'), c.req.param('id'), c.get('userId'))
             return c.json({ job }, job.state === 'complete' ? 200 : 202)
         } catch (error) { return roomError(c, error) }
     })
@@ -282,6 +312,16 @@ export function createRoomsRoutes(store: Store, getSseManager: () => SSEManager 
         try { return c.json({ attention: store.rooms.listDeliveryAttention(c.get('namespace'), c.req.param('id'),
             c.get('userId'), parsed.data.deliveryIds) }) }
         catch (error) { return roomError(c, error) }
+    })
+
+    app.get('/rooms/:id/event-history', c => {
+        const parsed = RoomEventHistoryQuerySchema.safeParse(c.req.query())
+        if (!parsed.success) return c.json({ error: 'Invalid history query' }, 400)
+        try {
+            c.header('Cache-Control', 'private, no-store')
+            return c.json(store.rooms.eventHistory(c.get('namespace'), c.req.param('id'), c.get('userId'),
+                parsed.data.beforeSeq, parsed.data.limit))
+        } catch (error) { return roomError(c, error) }
     })
 
     app.get('/rooms/:id/events', (c) => {
@@ -537,9 +577,13 @@ export function createRoomsRoutes(store: Store, getSseManager: () => SSEManager 
         try { c.header('Cache-Control','no-store'); return c.json({readers:store.rooms.messageReaders(c.get('namespace'),c.req.param('id'),c.get('userId'),ids)}) }
         catch(error) { return roomError(c,error) }
     })
-    app.get('/rooms/:id/message-reads' , c => {
-        try { c.header('Cache-Control','no-store'); return c.json({eventIds:store.rooms.ownerMentionReads(c.get('namespace'),c.req.param('id'),c.get('userId'))}) }
-        catch(error) { return roomError(c,error) }
+    app.get('/rooms/:id/message-reads', c => {
+        try {
+            c.header('Cache-Control', 'private, no-store')
+            const args = [c.get('namespace'), c.req.param('id'), c.get('userId')] as const
+            const eventIds = store.rooms.ownerMentionReads(...args)
+            return c.json(c.req.query('inbox') === '1' ? { eventIds, inbox: store.rooms.ownerInbox(...args) } : { eventIds })
+        } catch (error) { return roomError(c, error) }
     })
     app.post('/rooms/:id/message-reads', async c => {
         const parsed=RoomOwnerMentionReadsSchema.safeParse(await c.req.json().catch(()=>null))
@@ -550,6 +594,23 @@ export function createRoomsRoutes(store: Store, getSseManager: () => SSEManager 
     app.post('/rooms/:id/message-reads/all', c => {
         try { return c.json(store.rooms.markMessagesRead(c.get('namespace'),c.req.param('id'),c.get('userId'))) }
         catch(error) { return roomError(c,error) }
+    })
+
+    app.get('/rooms/:id/message-stars', c => {
+        try {
+            c.header('Cache-Control', 'no-store')
+            return c.json({ eventIds: store.rooms.ownerMessageStars(c.get('namespace'), c.req.param('id'), c.get('userId')) })
+        } catch (error) { return roomError(c, error) }
+    })
+    app.put('/rooms/:id/message-stars/:eventId', roomBodyLimit, async c => {
+        const eventId = z.string().uuid().safeParse(c.req.param('eventId'))
+        const body = z.object({ starred: z.boolean() }).strict().safeParse(await c.req.json().catch(() => null))
+        if (!eventId.success || !body.success) return c.json({ error: 'Expected a message UUID and a starred flag' }, 400)
+        try {
+            const eventIds = store.rooms.setOwnerMessageStar(c.get('namespace'), c.req.param('id'), c.get('userId'),
+                eventId.data, body.data.starred)
+            return c.json({ eventIds })
+        } catch (error) { return roomError(c, error) }
     })
 
     app.get('/rooms/:id/reply-dismissals', c => {

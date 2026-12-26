@@ -13,6 +13,7 @@ import { isBunCompiled, projectPath } from '@/projectPath';
 import { isProcessAlive, getHapiRunnerProcessIdentity, killProcess } from '@/utils/process';
 import { configuration } from '@/configuration';
 import { hashRunnerCliApiToken, hashRunnerExtraHeaders, isRunnerStateCompatibleWithIdentity } from './runnerIdentity';
+import { runnerControlAuthorization } from './controlAuth';
 
 export function getInstalledCliMtimeMs(): number | undefined {
   if (isBunCompiled()) {
@@ -55,9 +56,13 @@ async function runnerPost(path: string, body?: any): Promise<{ error?: string } 
 
   try {
     const timeout = process.env.HAPI_RUNNER_HTTP_TIMEOUT ? parseInt(process.env.HAPI_RUNNER_HTTP_TIMEOUT) : 10_000;
+    // State from a Runner predating control authentication has no token; that
+    // Runner accepts requests without one. A current Runner rejects them (401).
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (state.httpAuthToken) headers.Authorization = runnerControlAuthorization(state.httpAuthToken);
     const response = await fetch(`http://127.0.0.1:${state.httpPort}${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(body || {}),
       // Mostly increased for stress test
       signal: AbortSignal.timeout(timeout)

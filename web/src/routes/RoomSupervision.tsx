@@ -11,7 +11,7 @@ export function RoomSupervision({ event, events, onJump }: { event: RoomEvent; e
     return <section aria-label={`Supervision round ${summary.round}`} className="text-sm">
         <header className="flex flex-wrap items-center justify-between gap-2">
             <strong>{rt("Round")} {summary.round}</strong>
-            {source ? <button type="button" onClick={() => onJump(source.id)} className="text-xs text-[var(--app-link)] hover:underline">{rt("Following #")}{source.seq}</button> : summary.sourceSeq ? <span className="text-xs text-[var(--app-hint)]">{rt("Following #")}{summary.sourceSeq}</span> : null}
+            {summary.sourceSeq ? <button type="button" onClick={() => onJump(source?.id ?? String(summary.sourceSeq))} className="text-xs text-[var(--app-link)] hover:underline">{rt("Following #")}{summary.sourceSeq}</button> : null}
         </header>
         <p className="mt-1 text-xs text-[var(--app-hint)]">{rt(summary.wakeDescription)}</p>
         {summary.members.length ? <ul className="mt-3 divide-y divide-[var(--app-border)] border-y border-[var(--app-border)]">{summary.members.map(member => <li key={member.name} className="py-2">

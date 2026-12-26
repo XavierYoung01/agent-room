@@ -43,8 +43,9 @@ import { loadEmbeddedAssetMap, type EmbeddedWebAsset } from './embeddedAssets'
 import { isBunCompiled } from '../utils/bunCompiled'
 import type { Store } from '../store'
 import { HapiRoomDeliveryAdapter, RoomDeliveryPump } from '../rooms/hapiDeliveryAdapter'
+import { ClaudeInputReceiptReconciler, readLocalClaudeInputHistory } from '../rooms/claudeInputReceipts'
 import { RoomDeliveryDispatcher } from '../rooms/dispatcher'
-import type { AccountCenterAuth } from '../auth/accountCenterAuth'
+import { isAccountJwtSessionActive, type AccountCenterAuth } from '../auth/accountCenterAuth'
 
 // Normalise upstream close codes before forwarding to the browser client.
 // Codes 1005/1006/1015 are reserved and cannot be sent in a close frame;
@@ -208,7 +209,7 @@ function serveEmbeddedAsset(asset: EmbeddedWebAsset): Response {
         'Content-Type': asset.mimeType
     }
 
-    if (asset.path === '/sw.js') {
+    if (asset.path === '/sw.js' || asset.path === '/index.html') {
         headers['Cache-Control'] = 'no-store, no-cache, must-revalidate'
         headers['CDN-Cache-Control'] = 'no-store'
         headers['Cloudflare-CDN-Cache-Control'] = 'no-store'
@@ -236,6 +237,9 @@ function createWebApp(options: {
     const nativeFallback=process.env.AGENT_ROOM_NATIVE_FALLBACK==='1'
     const roomAutomationHeld = nativeFallback || ['1', 'true', 'yes'].includes((process.env.ROOM_AUTOMATION_HELD ?? '').toLowerCase())
     const contextScheduler=new NativeRoomContextScheduler(options.store.rooms,options.getSyncEngine)
+    if (!nativeFallback) options.getSyncEngine()?.subscribe(event => {
+        if (event.type === 'session-updated' || event.type === 'messages-consumed') contextScheduler.wake()
+    })
     const roomDeliveryPump = new RoomDeliveryPump(
         new RoomDeliveryDispatcher(options.store.rooms, new HapiRoomDeliveryAdapter(options.store.rooms,
             options.getSyncEngine),
@@ -251,7 +255,17 @@ function createWebApp(options: {
     // The native delivery queue is the only Room execution path. No implicit Manager wake.
     const wakeRoomManager = (_namespace: string, _roomId: string) => roomDeliveryPump.wake()
     const recovery=new NativeRoomRecovery(options.store.rooms,options.getSyncEngine)
+    const configuration = getConfiguration()
+    const inputReceipts = new ClaudeInputReceiptReconciler(options.store.claudeInputReceipts, change => {
+        // Receipt progress must not clear thinking, complete a turn, or resend.
+        options.getSyncEngine()?.handleRealtimeEvent({ type: 'messages-consumed', sessionId: change.sessionId,
+            localIds: change.localIds, invokedAt: change.invokedAt })
+    }, target => readLocalClaudeInputHistory(target, {
+        dataDir: configuration.dataDir, listenPort: configuration.listenPort, cliApiToken: configuration.cliApiToken
+    }))
+    setInterval(()=>{!nativeFallback&&void inputReceipts.sweep().catch(error=>console.error('[native-input-receipt]',error.message))},5_000).unref()
     setInterval(()=>{!nativeFallback&&void recovery.sweep().catch(error=>console.error('[native-recovery]',error.message))},10_000).unref()
+    setInterval(()=>{!nativeFallback&&void recovery.settle().catch(error=>console.error('[native-settle]',error.message))},10_000).unref()
     setInterval(()=>{!nativeFallback&&void contextScheduler.sweep().catch(error=>console.error('[native-context]',error.message))},5_000).unref()
     // Manager supervision (#2362): one due round per room at a time; restart-safe because it is DB-driven.
     const superviseRooms = () => {
@@ -276,7 +290,6 @@ function createWebApp(options: {
         c.header('Permissions-Policy', 'camera=(), geolocation=()')
     })
 
-    const configuration = getConfiguration()
     const corsOrigins = options.corsOrigins ?? configuration.corsOrigins
     const corsOriginOption = corsOrigins.includes('*') ? '*' : corsOrigins
     const corsMiddleware = cors({
@@ -551,9 +564,12 @@ export async function startWebServer(options: {
                 }
                 try {
                     const verified = await jwtVerify(token, options.jwtSecret, { algorithms: ['HS256'] })
-                    const accountUserId = typeof verified.payload.aid === 'string' ? verified.payload.aid : null
-                    if (accountUserId && !options.accountAuth?.authorizeUser(accountUserId)) {
-                        return new Response('Account access has been revoked', { status: 401 })
+                    const claims = {
+                        aid: typeof verified.payload.aid === 'string' ? verified.payload.aid : undefined,
+                        sid: typeof verified.payload.sid === 'string' ? verified.payload.sid : undefined
+                    }
+                    if (!isAccountJwtSessionActive(options.accountAuth, claims)) {
+                        return new Response('Account session has ended', { status: 401 })
                     }
                 } catch {
                     return new Response('Invalid token', { status: 401 })

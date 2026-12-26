@@ -137,6 +137,18 @@ describe('room reminder visibility (#2219)', () => {
         updated_at: 1, prompt_count: 1, waiting_for: null, kind: 'timer'
     })
 
+    it('shows a condition waiting for its script and allows cancellation', async () => {
+        api.getRoomReminders.mockResolvedValue({ reminders: [{
+            ...delivered('a', 'Check watched process'), kind: 'condition',
+            state: 'waiting', due_at: 0, prompt_count: 0, terminal_delivery_state: null
+        }] } as never)
+        render(<QueryClientProvider client={new QueryClient()}><RoomReminders roomId="room-1" members={[member('worker-1', 'worker', 'Agent', 'web-terminal:one')]} /></QueryClientProvider>)
+        fireEvent.click(screen.getByRole('button', { name: /Reminders/ }))
+        expect(await screen.findByText('Check watched process')).toBeTruthy()
+        expect(screen.getAllByText('Waiting for script signal').length).toBeGreaterThan(0)
+        expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy()
+    })
+
     it('keeps an explicitly saved visible choice and hiding says how many are hidden', async () => {
         localStorage.setItem('agent-room.hide-finished.v1.1.room-1','0')
         // The live room had only delivered reminders, so the old default showed an empty queue.

@@ -167,10 +167,15 @@ describe('HappyComposer generic model/effort value buttons', () => {
         expect(screen.getByRole('button', { name: 'Settings' })).toBeTruthy()
     })
 
-    it('routes the gear and model/effort shortcuts to the unified Room dialog',()=>{
-        const open=vi.fn();renderComposer('claude',{onOpenSettings:open})
-        for(const name of ['Settings','Sonnet 4','High'])fireEvent.click(screen.getByRole('button',{name}))
-        expect(open).toHaveBeenCalledTimes(3)
+    it.each([false, true])('shows one unified Room settings button with narrow viewport %s', narrow => {
+        runtime.narrowViewport = narrow
+        const open = vi.fn()
+        renderComposer('claude', { roomMode: true, onOpenSettings: open })
+        expect(screen.getAllByRole('button', { name: 'Settings' })).toHaveLength(1)
+        expect(screen.queryByRole('button', { name: 'Sonnet 4' })).toBeNull()
+        expect(screen.queryByRole('button', { name: 'High' })).toBeNull()
+        fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
+        expect(open).toHaveBeenCalledTimes(1)
         expect(screen.queryByText('Permission Mode')).toBeNull()
         expect(screen.queryByText('Model')).toBeNull()
     })

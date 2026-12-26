@@ -22,11 +22,15 @@
             "at": 20000,
             "seq": 20
         },
-        "viewMode": "tail"
+        "viewMode": "history"
     },
     "fixtureVersion": 1,
     "name": "older-page-epoch-mismatch-resets",
     "ops": [
+        {
+            "mode": "history",
+            "op": "set-view-mode"
+        },
         {
             "expectedRequests": [
                 {
@@ -70,6 +74,10 @@
                     }
                 }
             ]
+        },
+        {
+            "mode": "tail",
+            "op": "set-view-mode"
         },
         {
             "expectedOutcome": {

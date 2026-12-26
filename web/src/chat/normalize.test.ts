@@ -1368,5 +1368,5 @@ it('derives queue state after reload, clears on invocation, and keeps failed/unc
     expect(normalizeDecryptedMessage(message)).toMatchObject({role:'user',status:'queued'})
     expect(normalizeDecryptedMessage({...message,status:'queued',invokedAt:123})).toMatchObject({status:'sent'})
     expect(normalizeDecryptedMessage({...message,status:'failed'})).toMatchObject({status:'failed'})
-    expect(normalizeDecryptedMessage({...message,deliveryState:'indeterminate'} as DecryptedMessage)?.status).toBeUndefined()
+    expect(normalizeDecryptedMessage({...message,deliveryState:'indeterminate'} as DecryptedMessage)?.status).toBe('uncertain')
 })

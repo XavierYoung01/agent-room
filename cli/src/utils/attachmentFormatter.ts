@@ -8,7 +8,7 @@ export function formatAttachmentsForClaude(attachments: AttachmentMetadata[] | u
     if (!attachments || attachments.length === 0) {
         return ''
     }
-    return attachments.map(a => `@${a.path}`).join(' ')
+    return attachments.map(a => a.nativeRoomAttachment ? `@${JSON.stringify(a.path)}` : `@${a.path}`).join(' ')
 }
 
 /**

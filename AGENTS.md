@@ -20,5 +20,6 @@ Room is the only website/PWA entry. CLI provider adapters and the local Runner e
 - Run package checks directly: node ../node_modules/typescript/bin/tsc --noEmit -p tsconfig.json from web/, hub/ or cli/.
 - Run focused tests through explicit executables/configuration; exclude process-spawning Runner integration suites unless a private, serial fixture is configured.
 - Build Web with its direct Vite executable, generate embedded assets, then compile via cli/scripts/build-executable.ts.
+- In isolated builds, resolve workspace package links to that checkout and verify the compiled binary's changed route behavior before release; source-file pins alone do not prove what Bun bundled.
 - Pin actual current, source and assets; take fresh three-DB backups, verify staged/dry/active health and identities. Same-schema rollback must retain post-cut writes; never restore a database backup as a routine rollback.
 - Never claim broader tests, paid-provider behavior or actual owner/mobile interaction than evidence supports.

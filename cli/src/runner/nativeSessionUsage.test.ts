@@ -34,3 +34,10 @@ it('missing Codex writer files are not active; permission failures and non-files
 it('leaves unresolved native creations unknown instead of claiming the target is free',async()=>{
  const d=deps();d.readOwners.mockResolvedValue([{pendingCreations:['unbound'],sessions:{}}]);expect((await inspectNativeSessionUsage('codex',[id],d as any)).get(id)).toBe('unknown');expect(d.run).not.toHaveBeenCalled()
 })
+
+it('checks Antigravity conversation DB open descriptors via lsof',async()=>{
+ const d={...deps(),agyHome:()=>'/private/agy',stat:vi.fn().mockResolvedValue({isFile:()=>true,isSymbolicLink:()=>false})};d.run.mockResolvedValue({stdout:`p456\nn/private/agy/conversations/${id}.db\n`})
+ expect((await inspectNativeSessionUsage('agy',[id],d as any)).get(id)).toBe('in_use')
+ d.run.mockRejectedValue({code:1,stdout:'',stderr:''});expect((await inspectNativeSessionUsage('agy',[id],d as any)).get(id)).toBe('not_detected')
+ d.stat.mockRejectedValue({code:'ENOENT'});expect((await inspectNativeSessionUsage('agy',[id],d as any)).get(id)).toBe('not_detected')
+})

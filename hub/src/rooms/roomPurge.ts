@@ -82,7 +82,7 @@ export class RoomPurgeStore {
                 const commandId = randomUUID()
                 const op = this.native.reserveMemberStop(namespace, roomId, ownerUserId, member.id,
                     { commandId, expectedControlEpoch: member.control_epoch, action: 'stop',
-                        allowArchivedRoomForPurge: true })
+                        allowArchivedRoomForPurge: true, allowCompletedOfflineReceipt: true })
                 stops.push({ memberId: member.id, commandId: op.request.operationId })
             }
             const now = Date.now()

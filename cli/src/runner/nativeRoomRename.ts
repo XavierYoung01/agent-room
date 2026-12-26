@@ -1,6 +1,7 @@
 import { getSessionInfo, renameSession } from '@anthropic-ai/claude-agent-sdk'
 import { realpath } from 'node:fs/promises'
 import { RoomNativeSessionRenameRequestSchema, type RoomNativeSessionRenameRequest } from '@hapi/protocol/roomAgentPolicy'
+import { readAgyConversationTitle, writeAgyConversationTitle } from '@/agy/utils/agySessionTitle'
 import { CodexAppServerClient } from '@/codex/codexAppServerClient'
 import { initializeSharedClient } from '@/codex/shared/launch'
 import { findRuntime } from '@/codex/shared/registry'
@@ -32,6 +33,12 @@ export async function renameProviderSession(request: RoomNativeSessionRenameRequ
         await renameSession(id,request.title,{dir:workspace})
         if ((await getSessionInfo(id,{dir:workspace}))?.customTitle !== request.title)
             throw new Error('Native Claude session name was not confirmed')
+        return
+    }
+    if (request.launch.provider === 'agy') {
+        await writeAgyConversationTitle(id, request.title)
+        if ((await readAgyConversationTitle(id)) !== request.title)
+            throw new Error('Native Antigravity session name was not confirmed')
         return
     }
     const runtime = await runtimeResolver(request.hapiSessionId)

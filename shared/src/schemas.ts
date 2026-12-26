@@ -69,11 +69,16 @@ export const MetadataSchema = z.object({
     nativeRoomSkillsCatalogVersion: z.literal(1).optional(),
     nativeSessionRenameVersion: z.literal(1).optional(),
     nativeSessionTitle: z.string().max(512).optional(),
-    nativeRoomProtocolVersion: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6)]).optional(),
+    nativeRoomProtocolVersion: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6), z.literal(7)]).optional(),
     nativeRoomNoticeProtocolVersion: z.literal(1).optional(),
     nativeRoomStreamingInputVersion: z.literal(1).optional(),
     nativeRoomCompactConfig: z.object({ nativeSessionId: z.string(), model: z.string().nullable(), policyRevision: z.number().int().positive().nullable(),
         tokenLimit: z.number().int().positive().nullable(), source: z.enum(['native-default', 'cold-resume']) }).optional(),
+    nativeRoomWork: z.object({nativeSessionId: z.string(), updatedAt: z.number(), unfinished: z.boolean()}).optional(),
+    nativeRoomCompaction: z.object({
+        localId: z.string(), nativeSessionId: z.string(), state: z.enum(['running','completed','failed','unconfirmed']),
+        observedAt: z.number()
+    }).optional(),
     nativeRoomContext:z.object({nativeSessionId:z.string(),usedTokens:z.number().nonnegative(),windowTokens:z.number().positive(),observedAt:z.number(),source:z.enum(['claude-sdk','codex-app-server','pi-rpc']),measurementId:z.string(),model:z.string().optional()}).nullable().optional(),
     // Parent HAPI session id when this session was created by message-level fork
     // (`claude --resume <id> --fork-session`). Lets the web list mark the new
@@ -89,6 +94,8 @@ export const MetadataSchema = z.object({
     opencodeSessionId: z.string().optional(),
     grokSessionId: z.string().optional(),
     agySessionId: z.string().optional(),
+    agyStoreFingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+    agyNativeIdentitySource: z.literal('acp-session').optional(),
     cursorSessionId: z.string().optional(),
     cursorSessionProtocol: z.enum(['acp', 'stream-json']).optional(),
     // Drives the web `CursorMigrationBanner`:
@@ -313,6 +320,7 @@ export const ThreadGoalSchema = z.object({
 export type ThreadGoal = z.infer<typeof ThreadGoalSchema>
 
 export const AttachmentMetadataSchema = z.object({
+    nativeRoomAttachment: z.literal(true).optional(),
     id: z.string(),
     filename: z.string(),
     mimeType: z.string(),

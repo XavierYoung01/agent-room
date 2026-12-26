@@ -334,6 +334,9 @@ describe('native Room lifecycle v11 admission ledger', () => {
 
     it('recovers only a permanent desired-running identity after an exact new kernel boot', () => {
         const f=fixture(true)
+        const beforeBoot='darwin:11111111-1111-4111-8111-111111111111'
+        const nextBoot='darwin:22222222-2222-4222-8222-222222222222'
+        const otherBoot='darwin:33333333-3333-4333-8333-333333333333'
         f.db.exec('ALTER TABLE machines ADD COLUMN metadata TEXT')
         const r=f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId:crypto.randomUUID(),role:'manager',displayName:'Manager',provider:'codex',workspace:'/tmp',machineId:'machine-1',contextPolicy:{mode:'off'}}).reservation
         f.store.native.markLaunchStarted(f.room.id,r.commandId)
@@ -343,20 +346,35 @@ describe('native Room lifecycle v11 admission ledger', () => {
         f.store.activateNativeTaskEnrollment('test',f.room.id,r.commandId,issued.credentialId,issued.token,issued.hapiSessionId,'runner-1')
         const metadata=JSON.parse((f.db.prepare('SELECT metadata FROM sessions WHERE id=?').get(receipt.hapiSessionId) as {metadata:string}).metadata)
         const set=(extra:Record<string,unknown>)=>f.db.prepare('UPDATE sessions SET metadata=? WHERE id=?').run(JSON.stringify({...metadata,...extra}),receipt.hapiSessionId)
-        f.db.prepare('UPDATE machines SET metadata=? WHERE id=?').run(JSON.stringify({nativeBootId:'darwin:200:0'}),'machine-1')
-        set({nativeBootId:'darwin:200:0',lifecycleState:'running'})
-        expect(()=>f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,'darwin:200:0')).toThrow('kernel boot proof')
-        set({nativeBootId:'darwin:100:0',lifecycleState:'archived',archiveReason:'User terminated'})
-        expect(()=>f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,'darwin:200:0')).toThrow('deliberate or uncertain')
-        set({nativeBootId:'darwin:100:0',lifecycleState:'running'})
+        // A 52 ms wall-clock boottime adjustment and format migrations do not prove a reboot.
+        for(const [oldBoot,currentBoot] of [
+            ['darwin:1793485700:100001','darwin:1793485700:152001'],
+            ['darwin:1793485700:100001',nextBoot],
+            [beforeBoot,'darwin:1793485700:152001'],
+            [beforeBoot,'linux:22222222-2222-4222-8222-222222222222'],
+            ['linux:11111111-1111-4111-8111-111111111111',nextBoot],
+            ['linux:'+ 'a'.repeat(36),'linux:'+ 'b'.repeat(36)],
+        ]) {
+            f.db.prepare('UPDATE machines SET metadata=? WHERE id=?').run(JSON.stringify({nativeBootId:currentBoot}),'machine-1')
+            set({nativeBootId:oldBoot,lifecycleState:'running'})
+            expect(()=>f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,currentBoot)).toThrow('kernel boot proof')
+            expect(f.db.prepare('SELECT COUNT(*) AS count FROM room_native_boot_recoveries').get()).toEqual({count:0})
+            expect(f.db.prepare('SELECT control_epoch,state FROM room_members WHERE id=?').get(r.memberId)).toEqual({control_epoch:0,state:'ready'})
+        }
+        f.db.prepare('UPDATE machines SET metadata=? WHERE id=?').run(JSON.stringify({nativeBootId:nextBoot}),'machine-1')
+        set({nativeBootId:nextBoot,lifecycleState:'running'})
+        expect(()=>f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,nextBoot)).toThrow('kernel boot proof')
+        set({nativeBootId:beforeBoot,lifecycleState:'archived',archiveReason:'User terminated'})
+        expect(()=>f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,nextBoot)).toThrow('deliberate or uncertain')
+        set({nativeBootId:beforeBoot,lifecycleState:'running'})
         f.db.prepare('UPDATE room_members SET automation_held=1 WHERE id=?').run(r.memberId)
-        expect(()=>f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,'darwin:200:0')).toThrow('desired state')
+        expect(()=>f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,nextBoot)).toThrow('desired state')
         f.db.prepare('UPDATE room_members SET automation_held=0 WHERE id=?').run(r.memberId)
-        expect(()=>f.store.native.reserveBootRecovery('other',f.room.id,r.memberId,0,'darwin:200:0')).toThrow()
-        expect(()=>f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,'darwin:300:0')).toThrow('kernel boot proof')
-        const resumed=f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,'darwin:200:0').reservation
+        expect(()=>f.store.native.reserveBootRecovery('other',f.room.id,r.memberId,0,nextBoot)).toThrow()
+        expect(()=>f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,otherBoot)).toThrow('kernel boot proof')
+        const resumed=f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,nextBoot).reservation
         expect(resumed).toMatchObject({state:'reserved',memberId:r.memberId,targetControlEpoch:1,resume:{nativeSessionId:receipt.nativeSessionKey,providerStoreFingerprint:STORE_FINGERPRINT}})
-        expect(()=>f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,'darwin:200:0')).toThrow()
+        expect(()=>f.store.native.reserveBootRecovery('test',f.room.id,r.memberId,0,nextBoot)).toThrow()
         expect(()=>f.store.readForWorker(issued.token,0,1)).toThrow('revoked')
         expect(f.db.prepare('PRAGMA foreign_key_check').all()).toEqual([])
     })
@@ -992,13 +1010,11 @@ describe('native Room lifecycle v11 admission ledger', () => {
             launchNativeRoomTask: async () => { launches++; throw new Error('RPC ACK lost') },
             inspectNativeRoomTask: async () => { inspections++; return { state: 'bound' as const, receipt } }
         }
-        await expect(launchReservedNativeTaskThroughRpc(f.store.native, 'test', f.room.id,
-            reservation.commandId, 'machine-1', transport)).rejects.toThrow('RPC ACK lost')
-        expect(f.store.native.getReservation('test', f.room.id, reservation.commandId)?.state)
-            .toBe('unknown_attempt')
-        expect(await inspectReservedNativeTaskThroughRpc(f.store.native, 'test', f.room.id,
-            reservation.commandId, transport)).toMatchObject({ state: 'active',
+        // D-084 I2: the launch call itself asks the Runner once, read-only, instead of leaving the attempt for a person to check.
+        expect(await launchReservedNativeTaskThroughRpc(f.store.native, 'test', f.room.id,
+            reservation.commandId, 'machine-1', transport)).toMatchObject({ state: 'active',
             nativeSessionKey: receipt.nativeSessionKey, dispatchMachineId: 'machine-1' })
+        expect(f.store.native.getReservation('test', f.room.id, reservation.commandId)?.state).toBe('active')
         expect(launches).toBe(1)
         expect(inspections).toBe(1)
     })
@@ -1020,7 +1036,8 @@ describe('native Room lifecycle v11 admission ledger', () => {
         await expect(launchReservedNativeTaskThroughRpc(f.store.native, 'test', f.room.id,
             reservation.commandId, 'machine-1', transport)).rejects.toThrow('target or state changed')
         expect(launches).toBe(1)
-        expect(inspections).toBe(1)
+        // One by the launch call itself, one explicit; the refused second launch dispatched nothing and asks nothing.
+        expect(inspections).toBe(2)
     })
 
     it('fences a held Manager, stale epoch, changed policy and limited provider', () => {
@@ -1113,13 +1130,15 @@ describe('native reminders and held automation',()=>{
 
 
 describe('fresh Agent permission defaults', () => {
-    function bound(provider: 'claude' | 'codex', owner: boolean, permanent=false) {
+    function bound(provider: 'claude' | 'codex', owner: boolean, permanent=false, adopt=false, manager=false) {
         const f = fixture()
         f.store.native.setDelegationPolicy('test', f.room.id, 1, 0, {...policy, allowedProviders:['claude','codex']})
-        nativeLease(f)
-        const input = {commandId:crypto.randomUUID(),provider,workspace:'/tmp',objective:'Private test'}
+        if (!manager) nativeLease(f)
+        const nativeSessionKey = crypto.randomUUID()
+        const resume = adopt ? {nativeSessionId:nativeSessionKey,providerStoreFingerprint:STORE_FINGERPRINT} : undefined
+        const input = {commandId:crypto.randomUUID(),provider,workspace:'/tmp',objective:'Private test',...(resume?{resume}:{})}
         const reservation = permanent
-            ? f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId:input.commandId,provider,workspace:'/tmp',role:'decision',displayName:'Standing',machineId:'machine-1',contextPolicy:{mode:'off'}}).reservation
+            ? f.store.native.reservePermanentAgent('test',f.room.id,1,{commandId:input.commandId,provider,workspace:'/tmp',role:manager?'manager':'decision',displayName:manager?'Manager':'Standing',machineId:'machine-1',contextPolicy:{mode:'off'},...(resume?{resume}:{})}).reservation
             : owner
             ? f.store.native.reserveOwnerTaskAgent('test',f.room.id,1,{...input,displayName:'Task',machineId:'machine-1'}).reservation
             : f.store.native.reserveTaskAgent('test',f.room.id,'credential-a',{...input,assignmentId:f.assignmentId,expectedOutput:'Report',maxTokens:100},'available').reservation
@@ -1127,7 +1146,7 @@ describe('fresh Agent permission defaults', () => {
         f.store.native.markLaunchStarted(f.room.id,reservation.commandId)
         const receipt = {roomId:f.room.id,commandId:reservation.commandId,memberId:reservation.memberId,
             launchNonce:reservation.launchNonce,provider,providerStoreFingerprint:STORE_FINGERPRINT,
-            nativeSessionKey:crypto.randomUUID(),hapiSessionId:crypto.randomUUID(),machineId:'machine-1',runnerGeneration:'runner-1'}
+            nativeSessionKey,hapiSessionId:crypto.randomUUID(),machineId:'machine-1',runnerGeneration:'runner-1'}
         f.db.prepare('INSERT INTO sessions VALUES (?,?,?,?)').run(receipt.hapiSessionId,'test','machine-1',JSON.stringify({
             startedBy:'runner',machineId:'machine-1',[provider+'SessionId']:receipt.nativeSessionKey,
             [provider+'StoreFingerprint']:STORE_FINGERPRINT,capabilities:{concurrentClients:true},
@@ -1159,6 +1178,42 @@ describe('fresh Agent permission defaults', () => {
             } finally { f.db.close() }
         })
     }
+    for (const provider of ['claude','codex'] as const) for (const kind of ['task','standing','manager'] as const) {
+        it(`${provider} first adopted ${kind} Agent gets its default before enrollment`,async()=>{
+            const f=bound(provider,true,kind!=='task',true,kind==='manager'),calls:string[]=[]
+            try {
+                expect(f.reservation.resume?.nativeSessionId).toBe(f.receipt.nativeSessionKey)
+                expect(f.reservation.targetControlEpoch).toBe(0)
+                await enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,{
+                    applySessionConfig:async(_,config)=>{calls.push('mode:'+config.permissionMode)},
+                    enrollNativeRoomTask:async req=>{calls.push('enroll');return {hapiSessionId:req.hapiSessionId,credentialId:req.credentialId,runnerGeneration:req.binding.runnerGeneration}}
+                })
+                expect(calls).toEqual(['mode:'+(provider==='claude'?'bypassPermissions':'yolo'),'enroll'])
+            } finally { f.db.close() }
+        })
+    }
+    it('keeps the selected mode when an enrolled Agent resumes its original session',async()=>{
+        const f=bound('codex',true,true),calls:string[]=[]
+        try {
+            const first=await enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,f.reservation.commandId,{
+                applySessionConfig:async()=>{},
+                enrollNativeRoomTask:async req=>({hapiSessionId:req.hapiSessionId,credentialId:req.credentialId,runnerGeneration:req.binding.runnerGeneration})
+            })
+            const stop={commandId:crypto.randomUUID(),expectedControlEpoch:first.controlEpoch,action:'stop' as const}
+            f.store.native.reserveMemberStop('test',f.room.id,1,first.id,stop)
+            f.store.native.beginMemberStop(f.room.id,stop.commandId)
+            f.store.native.finishMemberStop(f.room.id,stop.commandId,'stopped')
+            const resumed=f.store.native.reservePermanentResume('test',f.room.id,1,first.id,crypto.randomUUID(),first.controlEpoch+1).reservation
+            expect(resumed.targetControlEpoch).toBeGreaterThan(0)
+            f.store.native.markLaunchStarted(f.room.id,resumed.commandId)
+            f.store.native.bindTaskSession('test',{...f.receipt,commandId:resumed.commandId,launchNonce:resumed.launchNonce,runnerGeneration:'runner-2'})
+            await enrollReservedNativeTaskThroughRpc(f.store,'test',f.room.id,resumed.commandId,{
+                applySessionConfig:async()=>{calls.push('mode')},
+                enrollNativeRoomTask:async req=>{calls.push('enroll');return {hapiSessionId:req.hapiSessionId,credentialId:req.credentialId,runnerGeneration:req.binding.runnerGeneration}}
+            })
+            expect(calls).toEqual(['enroll'])
+        } finally { f.db.close() }
+    })
     it('joins concurrent enrollment and inspects lost acknowledgement after a new store instance, without replay',async()=>{
         const f=bound('codex',true)
         let release!:()=>void, calls=0, configs=0
@@ -1585,7 +1640,7 @@ describe('document-first delegation',()=>{
             expect((await request('post',legacy)).status).toBe(200)
             expect(f.db.prepare("SELECT COUNT(*) n FROM room_events WHERE kind='message'").get()).toEqual(before)
             const members=await app.request('/api/room-tools/members',{headers:{authorization:'Bearer '+f.manager.issue.token}})
-            expect(await members.json()).toMatchObject({agentLifecycle:{actions:['archive','restore','delete'],compatibility:{tool:'room_post'}}})
+            expect(await members.json()).toMatchObject({agentLifecycle:{actions:['archive','restore','resume','delete'],compatibility:{tool:'room_post'}}})
             expect(f.store.native.listReservations('test',f.room.id)).toHaveLength(2)
         }finally{f.db.close()}
     })

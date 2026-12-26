@@ -42,10 +42,10 @@ describe('remarkFilePathLinks', () => {
     })
 
     it('links image and markdown filenames for preview', () => {
-        const nodes = transform('See screenshot.png and README.md')
+        const nodes = transform('See screenshot.png and README.md and paper.pdf')
         const links = nodes.filter((node) => node.type === 'link')
 
-        expect(links.map(linkedPath)).toEqual(['screenshot.png', 'README.md'])
+        expect(links.map(linkedPath)).toEqual(['screenshot.png', 'README.md', 'paper.pdf'])
     })
 
     it('autolinks Windows absolute paths as hapi-file-candidate (backslash-safe through hast)', () => {

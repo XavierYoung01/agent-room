@@ -12,7 +12,7 @@ import { RoomDirectoryPicker } from './RoomDirectoryPicker'
 import {RoomConversationPicker,emptyConversationChoice} from './RoomConversationPicker'
 import type { PiConnectionPublic } from '@hapi/protocol/piConnection'
 
-export type AgentSetupDraft = { commandId:string; provider:'codex'|'claude'|'pi'; displayName:string|null; workspace:string;
+export type AgentSetupDraft = { commandId:string; provider:'codex'|'claude'|'pi'|'agy'; displayName:string|null; workspace:string;
     lifecycle:'permanent'|'task'; contextPolicy?:unknown; piConnection?:PiConnectionPublic|null }
 
 export function AddRoomAgentDialog({room,lifecycle:initialLifecycle,machineId,home,onClose,onCreated,retrySetup}:{
@@ -20,7 +20,7 @@ export function AddRoomAgentDialog({room,lifecycle:initialLifecycle,machineId,ho
 }) {
     const [lifecycle,setLifecycle]=useState(initialLifecycle)
     const rt=useRoomText(),{api}=useAppContext()
-    const [provider,setProvider]=useState<'codex'|'claude'|'pi'>(retrySetup?.provider??'codex')
+    const [provider,setProvider]=useState<'codex'|'claude'|'pi'|'agy'>(retrySetup?.provider??'codex')
     const [piConnection,setPiConnection]=useState(retrySetup?.piConnection?{...retrySetup.piConnection,apiKey:'',contextWindow:String(retrySetup.piConnection.contextWindow),maxTokens:String(retrySetup.piConnection.maxTokens)}:emptyPiConnection)
     const [modelApiId,setModelApiId]=useState('')
     const modelApis=useQuery({queryKey:['model-apis'],queryFn:()=>api.getModelApis(),enabled:provider==='pi',staleTime:0,retry:false})
@@ -57,7 +57,7 @@ export function AddRoomAgentDialog({room,lifecycle:initialLifecycle,machineId,ho
                     {create.error?<p role="alert" className="text-sm text-[var(--ui-warning)]">{create.error.message}</p>:null}
                     <SettingsSwitch label={rt('Standing Agent')} checked={lifecycle==='permanent'} disabled={create.isPending||Boolean(retrySetup)} onChange={checked=>{setLifecycle(checked?'permanent':'task');changed()}}/>
                     <label className="block space-y-1 text-xs">{rt('Name')}<input className="ui-field" maxLength={80} value={name} onChange={event=>{setName(event.target.value);changed()}}/></label>
-                    <div className="space-y-1 text-xs"><span>{rt('Provider')}</span><ChoiceSelect label={rt('Provider')} value={provider} disabled={Boolean(retrySetup)} onChange={value=>{setProvider(value as typeof provider);setChoice(emptyConversationChoice(value==='pi'?'new':choice.source));changed()}} options={[{value:'codex',label:'Codex'},{value:'claude',label:'Claude'},{value:'pi',label:'Pi · OpenAI-compatible'}]}/></div>
+                    <div className="space-y-1 text-xs"><span>{rt('Provider')}</span><ChoiceSelect label={rt('Provider')} value={provider} disabled={Boolean(retrySetup)} onChange={value=>{setProvider(value as typeof provider);setChoice(emptyConversationChoice(value==='pi'?'new':choice.source));changed()}} options={[{value:'codex',label:'Codex'},{value:'claude',label:'Claude'},{value:'agy',label:'Antigravity'},{value:'pi',label:'Pi · OpenAI-compatible'}]}/></div>
                     <div className="space-y-1 text-xs"><span>{rt('Working directory')}</span><RoomDirectoryPicker api={api} machineId={machineId} home={home} value={workspace} onChange={path=>{setWorkspace(path);setChoice(emptyConversationChoice(choice.source));changed()}} roomId={room.id}/></div>
                     {provider==='pi'?<>
                         <div className="space-y-1 text-xs"><span>{rt('Model API')}</span><ChoiceSelect label={rt('Model API')} value={modelApiId} onChange={value=>{setModelApiId(value);setPiConnection(current=>({...current,apiKey:''}));changed()}}

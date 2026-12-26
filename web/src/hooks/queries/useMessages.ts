@@ -13,6 +13,7 @@ import {
     type MessageWindowState,
     type OlderLoadOutcome,
 } from '@/lib/message-window-store'
+import { reconcileQueuedState } from '@/lib/queued-state-reconciliation'
 
 export const EMPTY_STATE: MessageWindowState = {
     sessionId: 'unknown',
@@ -83,6 +84,9 @@ export function useMessages(api: ApiClient | null, sessionId: string | null): {
     const refetch = useCallback(async () => {
         if (!api || !sessionId) return
         await syncTailMessages(api, sessionId, { ensureAfterCurrent: true })
+        // Polling cannot see a queued row leave the queue; ask the Hub about the few rows still
+        // shown as queued. Deliberately not awaited: sending and polling must not wait on it.
+        void reconcileQueuedState(api, sessionId)
     }, [api, sessionId])
 
     const setViewMode = useCallback((mode: MessageViewMode) => {

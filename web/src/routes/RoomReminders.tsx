@@ -8,7 +8,7 @@ import { useAppContext } from '@/lib/app-context'
 import { queryKeys } from '@/lib/query-keys'
 import { CheckIcon, ChevronDownIcon, ScheduleIcon } from '@/components/icons'
 
-const activeStates = new Set(['armed', 'delivering'])
+const activeStates = new Set(['waiting', 'armed', 'delivering'])
 const unsettledTerminalStates = new Set(['pending', 'sending', 'unknown', 'failed', 'unavailable'])
 const hideFinishedKey = (userId: number | undefined, roomId: string) => userId == null ? null : `agent-room.hide-finished.v1.${userId}.${roomId}`
 function readHideFinished(key: string | null): boolean {
@@ -132,13 +132,14 @@ function ReminderRow({ reminder, roomId, members }: { reminder: RoomReminder; ro
         nativeAttention === 'stalled' ? 'Claude turn has not completed; open its conversation' :
         awaitingNativeTurn ? 'Waiting for Claude turn to finish' :
         terminal === 'unknown' || terminal === 'failed' || terminal === 'unavailable' ? 'Native delivery needs review' :
+        reminder.state === 'waiting' ? 'Waiting for script signal' :
         reminder.state === 'delivered' ? 'Accepted by Room' : reminder.state
     const statusColor = terminal === 'accepted' ? 'text-emerald-700 bg-emerald-500/10 dark:text-emerald-300' :
         reminder.state === 'stale' || nativeAttention || (terminal === 'unknown' && !awaitingNativeTurn) || terminal === 'failed' || terminal === 'unavailable' ? 'text-amber-700 bg-amber-500/10 dark:text-amber-300' :
         reminder.state === 'cancelled' ? 'text-[var(--app-hint)] bg-[var(--app-subtle-bg)]' :
         'text-blue-700 bg-blue-500/10 dark:text-blue-300'
     return <article data-reminder-state={reminder.state} className={`rounded-xl border border-[var(--app-border)] bg-[var(--app-bg)] p-4${needsAttention(reminder) ? '' : ' opacity-75'}`}>
-        <div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className="whitespace-pre-wrap break-words text-sm font-semibold leading-6">{reminder.message}</p><p className="mt-1 text-xs text-[var(--app-hint)]">{rt("To")}{member?.displayName ?? 'Former member'} · Not before {reminderTime(reminder.due_at)}</p></div><span className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold ${statusColor}`}>{label}</span></div>
+        <div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className="whitespace-pre-wrap break-words text-sm font-semibold leading-6">{reminder.message}</p><p className="mt-1 text-xs text-[var(--app-hint)]">{rt("To")}{member?.displayName ?? 'Former member'} · {reminder.state === 'waiting' ? 'Waiting for script signal' : `Not before ${reminderTime(reminder.due_at)}`}</p></div><span className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold ${statusColor}`}>{label}</span></div>
         {reminder.waiting_for ? <p className="mt-3 rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">{reminder.waiting_for}</p> : null}
         <div className="mt-3 flex items-center gap-3 text-xs"><button type="button" onClick={() => setExpanded(value => !value)} className="font-semibold text-[var(--app-link)] hover:underline">{expanded ? rt("Hide timeline") : rt("View timeline")}</button>{activeStates.has(reminder.state) ? <button type="button" onClick={() => cancel.mutate()} disabled={cancel.isPending} className="font-semibold text-red-600 hover:underline disabled:opacity-50">{rt("Cancel")}</button> : null}</div>
         {cancel.error ? <p role="alert" className="mt-2 text-xs text-red-600">{cancel.error.message}</p> : null}

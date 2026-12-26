@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { writeFileSync, readFileSync, rmSync, statSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 
 const { dir } = vi.hoisted(() => {
@@ -23,7 +23,7 @@ vi.mock('@/configuration', () => ({
     },
 }))
 
-import { updateSettings } from './persistence'
+import { redactRunnerState, updateSettings, writeRunnerState, type RunnerLocallyPersistedState } from './persistence'
 
 describe('updateSettings', () => {
     afterEach(() => {
@@ -44,5 +44,27 @@ describe('updateSettings', () => {
         ).rejects.toThrow()
 
         expect(readFileSync(settingsFile, 'utf8')).toBe('{not-json')
+    })
+})
+
+describe('writeRunnerState', () => {
+    const state: RunnerLocallyPersistedState = {
+        pid: 1, httpPort: 2, httpAuthToken: 'secret-token', startTime: 'now', startedWithCliVersion: '0'
+    }
+
+    afterEach(() => rmSync(join(dir, 'runner.state.json'), { force: true }))
+
+    it('replaces an older world-readable state file with a 0600 file', () => {
+        const stateFile = join(dir, 'runner.state.json')
+        writeFileSync(stateFile, '{}', { mode: 0o644 })
+        writeRunnerState(state)
+        expect(statSync(stateFile).mode & 0o777).toBe(0o600)
+        expect(JSON.parse(readFileSync(stateFile, 'utf8')).httpAuthToken).toBe('secret-token')
+        expect(readdirSync(dir).filter(name => name.endsWith('.tmp'))).toEqual([])
+    })
+
+    it('redacts the control token for display', () => {
+        expect(redactRunnerState(state).httpAuthToken).toBe('[redacted]')
+        expect(redactRunnerState({ ...state, httpAuthToken: undefined }).httpAuthToken).toBeUndefined()
     })
 })

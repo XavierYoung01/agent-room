@@ -487,6 +487,7 @@ export const DeleteUploadRequestSchema = z.object({
 export type DeleteUploadRequest = z.infer<typeof DeleteUploadRequestSchema>
 
 export const MessagesQuerySchema = z.object({
+    order: z.literal('created-v1').optional(),
     limit: z.coerce.number().int().min(1).max(200).optional(),
     beforeSeq: z.coerce.number().int().min(1).optional(),
     beforeAt: z.coerce.number().int().min(0).optional(),
@@ -692,6 +693,8 @@ export type CommandResponse = {
 export type GitCommandResponse = CommandResponse
 
 export type FileReadResponse = {
+    resolvedPath?: string
+    fileName?: string
     success: boolean
     content?: string
     size?: number

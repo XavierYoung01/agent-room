@@ -1,10 +1,10 @@
 import type { PermissionMode, CodexCollaborationMode } from '@hapi/protocol'
 import type { ModelApiPublic, ModelApiWrite } from '@hapi/protocol/piConnection'
 import type { AttachmentMetadata, AuthResponse, MachinesResponse, MessagesResponse, PushSubscriptionPayload, PushUnsubscribePayload, PushVapidPublicKeyResponse, VisibilityPayload, HubHealthResponse, SessionResponse } from '@/types/api'
-import type { AgyModelsResponse, CodexModelsResponse, CursorModelsResponse, DeleteUploadResponse, FileReadResponse, GrokModelsResponse, KimiModelsResponse, CopilotModelsResponse, GrokReasoningEffortResponse, MachineListDirectoryResponse, OpencodeModelsResponse, OpencodeReasoningEffortResponse, SqliteStorageUsageResponse, HubSettingsResponse, UpdateHubSettingsRequest, UsageSummaryResponse, UploadFileResponse } from '@hapi/protocol/apiTypes'
+import type { QueuedStateResponse, AgyModelsResponse, CodexModelsResponse, CursorModelsResponse, DeleteUploadResponse, FileReadResponse, GrokModelsResponse, KimiModelsResponse, CopilotModelsResponse, GrokReasoningEffortResponse, MachineListDirectoryResponse, OpencodeModelsResponse, OpencodeReasoningEffortResponse, SqliteStorageUsageResponse, HubSettingsResponse, UpdateHubSettingsRequest, UsageSummaryResponse, UploadFileResponse } from '@hapi/protocol/apiTypes'
 import type { MessageDeliveryMode } from '@hapi/protocol'
 import type { TranscriptionMode, TranscriptionProvider, TranscriptionProviderInfo } from '@hapi/protocol/voice'
-import type { RoomCreateRequest, RoomClaudeQuestion, RoomCodexQuestion, RoomCodexQuestionDetail, RoomNativePrompt, RoomNativePromptDetail, RoomDelivery, RoomDeliveryAttention, RoomEvent, RoomImage, RoomMember, RoomReachLimitStatus, RoomMessageSearchPage, RoomMessageSpeakers, RoomMessageRequest, RoomProcessingUpdateRequest, RoomReminder, RoomManagerSupervisionSummary, RoomScheduledReminder, RoomRecord, RoomSnapshot } from '@hapi/protocol/rooms'
+import type { RoomCreateRequest, RoomClaudeQuestion, RoomCodexQuestion, RoomCodexQuestionDetail, RoomNativePrompt, RoomNativePromptDetail, RoomDelivery, RoomDeliveryAttention, RoomEvent, RoomEventHistoryPage, RoomInboxMessage, RoomImage, RoomMember, RoomReachLimitStatus, RoomMessageSearchPage, RoomMessageSpeakers, RoomMessageRequest, RoomProcessingUpdateRequest, RoomReminder, RoomManagerSupervisionSummary, RoomScheduledReminder, RoomRecord, RoomSnapshot } from '@hapi/protocol/rooms'
 
 export type NativeAgentConfig = {
     permissionMode?: PermissionMode
@@ -199,8 +199,17 @@ export class ApiClient {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             credentials: 'include',
+            // Cloudflare Access may redirect an expired browser session to its
+            // login host. Following that cross-origin redirect makes fetch fail
+            // with a generic network error, which the form used to call a bad
+            // password. Keep the redirect observable to the login UI.
+            redirect: 'manual',
             body: JSON.stringify(auth)
         })
+
+        if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+            throw new ApiError('Web access sign-in is required', 0, 'web_access_required')
+        }
 
         if (!res.ok) {
             const body = await res.text().catch(() => '')
@@ -315,7 +324,7 @@ export class ApiClient {
     async createRoom(input: RoomCreateRequest): Promise<{ snapshot: RoomSnapshot; event: RoomEvent; inserted: boolean }> {
         return await this.request('/api/rooms', { method: 'POST', body: JSON.stringify(input) })
     }
-    async getManagerSavedSessions(input:{machineId:string;provider:'claude'|'codex';workspace:string;offset:number}):Promise<{
+    async getManagerSavedSessions(input:{machineId:string;provider:'claude'|'codex'|'agy';workspace:string;offset:number}):Promise<{
         sessions:Array<{nativeSessionId:string;providerStoreFingerprint:string;title:string;modifiedAt:number;unavailable?:boolean;usage?:'in_use'|'not_detected'|'unknown'}>;nextOffset:number|null}> {
         return await this.request('/api/rooms/native/saved-sessions',{method:'POST',body:JSON.stringify(input)})
     }
@@ -328,6 +337,11 @@ export class ApiClient {
         return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/delivery-attention`, {
             method: 'POST', body: JSON.stringify({ deliveryIds })
         })
+    }
+
+    async getRoomEventHistory(roomId: string, beforeSeq?: number): Promise<RoomEventHistoryPage> {
+        const query = beforeSeq === undefined ? 'limit=100' : `limit=200&beforeSeq=${beforeSeq}`
+        return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/event-history?${query}`)
     }
 
     async getRoomEvents(roomId: string, afterSeq = 0, limit = 200): Promise<{ events: RoomEvent[]; nextAfterSeq: number; hasMore: boolean }> {
@@ -475,8 +489,19 @@ export class ApiClient {
         return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/reply-dismissals`,{method:'POST',body:JSON.stringify(input)})
     }
 
-    async getRoomMessageReads(roomId: string): Promise<{eventIds:string[]}> {
-        return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/message-reads`)
+    async getRoomMessageStars(roomId: string): Promise<{ eventIds: string[] }> {
+        return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/message-stars`)
+    }
+
+    async setRoomMessageStar(roomId: string, eventId: string, starred: boolean): Promise<{ eventIds: string[] }> {
+        return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/message-stars/${encodeURIComponent(eventId)}`, {
+            method: 'PUT',
+            body: JSON.stringify({ starred })
+        })
+    }
+
+    async getRoomMessageReads(roomId: string): Promise<{ eventIds: string[]; inbox: RoomInboxMessage[] }> {
+        return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/message-reads?inbox=1`)
     }
     async markRoomMessagesRead(roomId: string,eventIds:string[]): Promise<{marked:number}> {
         return await this.request(`/api/rooms/${encodeURIComponent(roomId)}/message-reads`,{method:'POST',body:JSON.stringify({eventIds})})
@@ -577,6 +602,11 @@ export class ApiClient {
         return await this.nativeRoom<FileReadResponse>(roomId, `agents/${encodeURIComponent(memberId)}/file?${query}`)
     }
 
+    async readRoomEventFile(roomId: string, eventId: string, path: string): Promise<FileReadResponse> {
+        const query = new URLSearchParams({ path })
+        return await this.request<FileReadResponse>(`/api/rooms/${encodeURIComponent(roomId)}/events/${encodeURIComponent(eventId)}/file?${query}`)
+    }
+
     async getNativeRoomMessages(
         roomId: string,
         memberId: string,
@@ -586,6 +616,14 @@ export class ApiClient {
             `/api/rooms/${encodeURIComponent(roomId)}/native/agents/${encodeURIComponent(memberId)}/messages`,
             options
         )
+    }
+
+    /** The Hub's recorded receipt for rows this client still shows as queued. See reconcileQueuedState. */
+    async getQueuedState(sessionId: string, localIds: string[]): Promise<QueuedStateResponse> {
+        return await this.request<QueuedStateResponse>(`${this.roomAgentPath(sessionId)}/messages/queued-state`, {
+            method: 'POST',
+            body: JSON.stringify({ localIds })
+        })
     }
 
     async getMessages(
@@ -608,7 +646,7 @@ export class ApiClient {
         path: string,
         options: Parameters<ApiClient['getMessages']>[1]
     ): Promise<MessagesResponse> {
-        const params = new URLSearchParams()
+        const params = new URLSearchParams({ order: 'created-v1' })
         if (options.beforeAt !== undefined && options.beforeAt !== null) {
             params.set('beforeAt', `${options.beforeAt}`)
         }
@@ -669,11 +707,17 @@ export class ApiClient {
     }
 
     async uploadFile(sessionId: string, filename: string, content: string, mimeType: string): Promise<UploadFileResponse> {
-        throw new Error('Use the Room member controls for this action')
+        const route = this.roomAgentPath(sessionId)
+        return this.request<UploadFileResponse>(route + '/attachments', {
+            method: 'POST', body: JSON.stringify({filename, content, mimeType, expectedControlEpoch: this.roomAgentScope!.controlEpoch})
+        })
     }
 
     async deleteUploadFile(sessionId: string, path: string): Promise<DeleteUploadResponse> {
-        throw new Error('Use the Room member controls for this action')
+        const route = this.roomAgentPath(sessionId)
+        return this.request<DeleteUploadResponse>(route + '/attachments/' + encodeURIComponent(path) + '/remove', {
+            method: 'POST', body: JSON.stringify({expectedControlEpoch: this.roomAgentScope!.controlEpoch})
+        })
     }
 
     async sendMessage(

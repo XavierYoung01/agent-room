@@ -1,54 +1,53 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { RoomEvent } from '@hapi/protocol/rooms'
 import { loadRoomEventHistory, mergeRoomEventHistory, type RoomEventHistory } from './roomEventHistory'
 
+const event = (seq: number) => ({ id: String(seq), seq } as RoomEvent)
+const latest = (): RoomEventHistory => ({ events: [event(2000), event(2001)], nextBeforeSeq: 2000, nextAfterSeq: 2001 })
+
 describe('room event history', () => {
-    it('loads events beyond the first 200 and fetches only new events afterward', async () => {
-        const events = Array.from({ length: 255 }, (_, index) => ({ id: String(index + 1), seq: index + 1 } as RoomEvent))
-        const cursors: number[] = []
-        const read = async (afterSeq: number) => {
-            cursors.push(afterSeq)
-            const remaining = events.filter(event => event.seq > afterSeq)
-            const page = remaining.slice(0, 200)
-            return { events: page, nextAfterSeq: page.at(-1)?.seq ?? afterSeq, hasMore: remaining.length > 200 }
+    it('opens at the latest page and only follows the forward cursor on refresh', async () => {
+        const api = {
+            getRoomEventHistory: vi.fn(async () => latest()),
+            getRoomEvents: vi.fn(async (_room: string, after: number) =>
+                ({ events: [event(after + 1)], nextAfterSeq: after + 1, hasMore: after < 2002 }))
         }
-        const first = await loadRoomEventHistory(read)
-        expect(first.events.map(event => event.seq)).toContain(254)
-        expect(first.events.map(event => event.seq)).toContain(255)
-        expect(cursors).toEqual([0, 200])
-        events.push({ id: '256', seq: 256 } as RoomEvent)
-        const second = await loadRoomEventHistory(read, first)
-        expect(cursors).toEqual([0, 200, 255])
-        expect(second.events).toHaveLength(256)
-        expect(second.events.at(-1)?.seq).toBe(256)
+        const first = await loadRoomEventHistory(api, 'room', () => undefined)
+        expect(first).toEqual(latest())
+        expect(api.getRoomEvents).not.toHaveBeenCalled()
+        const second = await loadRoomEventHistory(api, 'room', () => first)
+        expect(api.getRoomEventHistory).toHaveBeenCalledTimes(1)
+        expect(api.getRoomEvents.mock.calls).toEqual([['room', 2001], ['room', 2002]])
+        expect(second.events.map(e => e.seq)).toEqual([2000, 2001, 2002, 2003])
+        expect(second.nextBeforeSeq).toBe(2000)
+        expect(second.nextAfterSeq).toBe(2003)
     })
 
     it('rejects a non-advancing page so a broken server cannot spin forever', async () => {
-        await expect(loadRoomEventHistory(async () => ({ events: [], nextAfterSeq: 0, hasMore: true })))
-            .rejects.toThrow('did not advance')
+        const api = { getRoomEventHistory: vi.fn(), getRoomEvents: async () =>
+            ({ events: [], nextAfterSeq: 2001, hasMore: true }) }
+        await expect(loadRoomEventHistory(api, 'room', latest)).rejects.toThrow('did not advance')
     })
 
-    it('deduplicates an event fetched by ID while ordinary pages load', async () => {
-        const source = { id: 'source', seq: 1 } as RoomEvent
-        const reply = { id: 'reply', seq: 2 } as RoomEvent
-        const history = await loadRoomEventHistory(async () => ({ events: [source, reply], nextAfterSeq: 2,
-            hasMore: false }), { events: [source], nextAfterSeq: 0, hasMore: false })
-        expect(history.events.map(event => event.id)).toEqual(['source', 'reply'])
+    it('keeps both cursors when a reference or a posted message is inserted out of order', () => {
+        const history = mergeRoomEventHistory(latest(), { events: [event(1), event(2000), event(2004)] })
+        expect(history.events.map(e => e.seq)).toEqual([1, 2000, 2001, 2004])
+        expect(history.nextBeforeSeq).toBe(2000)
+        expect(history.nextAfterSeq).toBe(2001)
     })
 
-    it('preserves an out-of-page target fetched during a pending refresh', async () => {
-        const source = { id: 'source', seq: 1 } as RoomEvent
-        const reply = { id: 'reply', seq: 2 } as RoomEvent
-        const update = { id: 'update', seq: 3 } as RoomEvent
-        const initial: RoomEventHistory = { events: [reply], nextAfterSeq: 2, hasMore: false }
-        let finish!: (value: { events: RoomEvent[]; nextAfterSeq: number; hasMore: false }) => void
-        const pending = loadRoomEventHistory(() => new Promise(resolve => { finish = resolve }), initial)
-        const concurrentlyFetched = mergeRoomEventHistory(initial, { events: [source], nextAfterSeq: 2,
-            hasMore: false })
-        finish({ events: [update], nextAfterSeq: 3, hasMore: false })
-        const loaded = await pending
-        const merged = mergeRoomEventHistory(loaded, concurrentlyFetched)
-        expect(merged.events.map(event => event.id)).toEqual(['source', 'reply', 'update'])
-        expect(merged.nextAfterSeq).toBe(3)
+    it('retains backfill, jumps and live events in either response order', async () => {
+        let cached = mergeRoomEventHistory(latest(), { events: [event(3)] })
+        const older = { events: [event(3), event(1999)], nextBeforeSeq: null, nextAfterSeq: 1999 }
+        const api = { getRoomEventHistory: vi.fn(), getRoomEvents: async () =>
+            ({ events: [event(2002)], nextAfterSeq: 2002, hasMore: false }) }
+        const pending = loadRoomEventHistory(api, 'room', () => cached)
+        cached = mergeRoomEventHistory(cached, older)
+        const first = await pending
+        expect(first.events.map(e => e.seq)).toEqual([3, 1999, 2000, 2001, 2002])
+        expect(first.nextBeforeSeq).toBeNull()
+        expect(first.nextAfterSeq).toBe(2002)
+        const refreshed = await loadRoomEventHistory(api, 'room', latest)
+        expect(mergeRoomEventHistory(refreshed, older)).toEqual(first)
     })
 })

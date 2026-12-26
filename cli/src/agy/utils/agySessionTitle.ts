@@ -1,15 +1,11 @@
-import { homedir } from 'node:os'
-import { join } from 'node:path'
 import { normalizeNativeSessionTitle } from '@/agent/nativeSessionTitle'
+import {
+    CANONICAL_AGY_UUID_RE,
+    agyConversationSummariesDbPath,
+    hasAgyConversationDb,
+    openAgySqliteDatabase,
+} from '@/agy/roomStartup'
 import { logger } from '@/ui/logger'
-
-const AGY_CONVERSATION_SUMMARIES_DB = join(
-    homedir(),
-    '.gemini',
-    'antigravity-cli',
-    'conversation_summaries.db',
-)
-const CANONICAL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
 type AgyConversationSummaryRow = {
     title?: unknown
@@ -22,28 +18,71 @@ type QueryAgyConversationTitle = (conversationId: string) => Promise<unknown>
 /** Reads a native Anti-Gravity title and applies HAPI's placeholder filtering. */
 export async function readAgyConversationTitle(
     conversationId: string,
-    query: QueryAgyConversationTitle = queryAgyConversationTitle,
+    query?: QueryAgyConversationTitle,
+    storeDir?: string,
 ): Promise<string | null> {
-    if (!CANONICAL_UUID_RE.test(conversationId)) {
+    if (!CANONICAL_AGY_UUID_RE.test(conversationId)) {
         return null
     }
 
     try {
-        return normalizeNativeSessionTitle(await query(conversationId))
+        const effectiveQuery = query ?? ((id: string) => queryAgyConversationTitle(id, storeDir))
+        return normalizeNativeSessionTitle(await effectiveQuery(conversationId))
     } catch (error) {
         logger.debug('[agy-title] native title lookup unavailable', error)
         return null
     }
 }
 
-async function queryAgyConversationTitle(conversationId: string): Promise<unknown> {
-    const { Database } = await import('bun:sqlite')
-    const db = new Database(AGY_CONVERSATION_SUMMARIES_DB, { readonly: true })
+async function queryAgyConversationTitle(conversationId: string, storeDir?: string): Promise<unknown> {
+    const db = await openAgySqliteDatabase(agyConversationSummariesDbPath(storeDir), { readonly: true })
     try {
-        const row = db.query(
+        const row = db.prepare(
             'SELECT title FROM conversation_summaries WHERE conversation_id = ? LIMIT 1',
         ).get(conversationId) as AgyConversationSummaryRow | null
         return row?.title ?? null
+    } finally {
+        db.close()
+    }
+}
+
+/** Updates a native Antigravity conversation title in conversation_summaries.db. */
+export async function writeAgyConversationTitle(
+    conversationId: string,
+    title: string,
+    storeDir?: string,
+): Promise<void> {
+    if (!CANONICAL_AGY_UUID_RE.test(conversationId)) {
+        throw new Error('Invalid Antigravity conversation ID')
+    }
+    const normalized = title.trim()
+    if (!normalized || /[\r\n\x00-\x1f]/.test(normalized)) {
+        throw new Error('Invalid Antigravity conversation title')
+    }
+    if (!hasAgyConversationDb(conversationId, storeDir)) {
+        throw new Error(`Antigravity conversation ${conversationId} does not exist in store`)
+    }
+
+    const db = await openAgySqliteDatabase(agyConversationSummariesDbPath(storeDir))
+    try {
+        db.exec(`
+            CREATE TABLE IF NOT EXISTS conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                step_count INTEGER,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                parent_conversation_id TEXT,
+                killed INTEGER DEFAULT 0
+            )
+        `)
+        db.prepare(`
+            INSERT INTO conversation_summaries (
+                conversation_id, title, preview, step_count, last_modified_time, workspace_uris, parent_conversation_id, killed
+            ) VALUES (?, ?, '', 0, ?, '[]', '', 0)
+            ON CONFLICT(conversation_id) DO UPDATE SET title = excluded.title
+        `).run(conversationId, normalized, new Date().toISOString())
     } finally {
         db.close()
     }

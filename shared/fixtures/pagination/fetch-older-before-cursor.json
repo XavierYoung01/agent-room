@@ -31,11 +31,15 @@
             "at": 9000,
             "seq": 9
         },
-        "viewMode": "tail"
+        "viewMode": "history"
     },
     "fixtureVersion": 1,
     "name": "fetch-older-before-cursor",
     "ops": [
+        {
+            "mode": "history",
+            "op": "set-view-mode"
+        },
         {
             "expectedRequests": [
                 {
@@ -79,6 +83,10 @@
                     }
                 }
             ]
+        },
+        {
+            "mode": "tail",
+            "op": "set-view-mode"
         },
         {
             "expectedOutcome": {

@@ -6,6 +6,7 @@ export const queryKeys = {
     roomClaudeQuestions: (roomId: string) => ['room-claude-questions', roomId] as const,
     roomReminders: (roomId: string) => ['room-reminders', roomId] as const,
     roomManagerSupervision: (roomId: string) => ['room-manager-supervision', roomId] as const,
+    roomMessageStars: (roomId: string, userId: number | undefined) => ['room-message-stars', roomId, userId] as const,
     roomOwnerMentionReads: (roomId: string) => ['room-owner-mention-reads', roomId] as const,
     session: (sessionId: string) => ['session', sessionId] as const,
     messages: (sessionId: string) => ['messages', sessionId] as const,

@@ -43,7 +43,7 @@ export type AgentEvent =
     | { type: 'turn-summary'; summary: RoundSummary }
     | { type: 'token-count'; info: unknown; provider?: 'codex'; model?: string | null }
     | { type: 'microcompact'; trigger: string; preTokens: number; tokensSaved: number }
-    | { type: 'compact'; trigger: string; preTokens: number }
+    | { type: 'compact'; trigger: string; preTokens: number; postTokens?: number; nativeSessionId?: string | null; nativeUuid?: string | null }
     // Structured result of Pi's compact RPC; rendered as a dedicated chat block.
     | { type: 'compact-summary'; summary: string; tokensBefore?: number; estimatedTokensAfter?: number }
     // Claude Code's automatic away-summary recap (TUI window blur 5min+, then focus).
@@ -160,6 +160,9 @@ export type NormalizedMessage = ({
     parentToolUseId?: string | null
     meta?: unknown
     usage?: UsageData
+    /** Usage remains available for billing; synthetic/API errors do not measure context. */
+    contextUsageEligible?: boolean
+    nativeSessionId?: string | null
     status?: MessageStatus
     originalText?: string
     invokedAt?: number | null

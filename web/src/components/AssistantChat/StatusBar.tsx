@@ -199,6 +199,8 @@ export function StatusBar(props: {
     contextSize?: number
     contextCacheRead?: number
     contextWindow?: number | null
+    contextWindowReportedOnly?: boolean
+    contextStatus?: 'after-compaction' | 'pending'
     /**
      * Model to use for the context-window fallback heuristic when
      * contextWindow is absent. Falls back to `model`. Callers pass the
@@ -225,30 +227,28 @@ export function StatusBar(props: {
     )
 
     const contextHeuristicModel = props.contextModel ?? props.model
+    const maxContextSize = props.contextWindow
+        ?? (props.contextWindowReportedOnly ? null : getContextBudgetTokens(contextHeuristicModel, props.agentFlavor))
     const contextWarning = useMemo(
         () => {
             if (props.contextSize === undefined) return null
-            const maxContextSize = props.contextWindow ?? getContextBudgetTokens(contextHeuristicModel, props.agentFlavor)
             if (!maxContextSize) return null
             return getContextWarning(props.contextSize, maxContextSize)
         },
-        [props.contextSize, props.contextWindow, contextHeuristicModel, props.agentFlavor]
+        [props.contextSize, maxContextSize]
     )
     const contextUsageLabel = useMemo(() => {
         if (props.contextSize === undefined) return null
-        const maxContextSize = props.contextWindow ?? getContextBudgetTokens(contextHeuristicModel, props.agentFlavor)
         return formatContextUsageLabel(props.contextSize, maxContextSize)
-    }, [props.contextSize, props.contextWindow, contextHeuristicModel, props.agentFlavor])
+    }, [props.contextSize, maxContextSize])
     const compactContextUsageLabel = useMemo(() => {
         if (props.contextSize === undefined) return null
-        const maxContextSize = props.contextWindow ?? getContextBudgetTokens(contextHeuristicModel, props.agentFlavor)
         return formatCompactContextUsageLabel(props.contextSize, maxContextSize)
-    }, [props.contextSize, props.contextWindow, contextHeuristicModel, props.agentFlavor])
+    }, [props.contextSize, maxContextSize])
     const contextUsageDetails = useMemo(() => {
         if (props.contextSize === undefined) return null
-        const maxContextSize = props.contextWindow ?? getContextBudgetTokens(contextHeuristicModel, props.agentFlavor)
         return getContextUsageDetails(props.contextSize, maxContextSize, props.contextCacheRead)
-    }, [props.contextSize, props.contextCacheRead, props.contextWindow, contextHeuristicModel, props.agentFlavor])
+    }, [props.contextSize, props.contextCacheRead, maxContextSize])
     const contextUsedPercentage = contextUsageDetails?.usedPercentage ?? null
 
     const permissionMode = props.permissionMode
@@ -303,7 +303,9 @@ export function StatusBar(props: {
                         {connectionStatus.text}
                     </span>
                 </div>
-                {contextUsageLabel ? (
+                {props.contextStatus === 'pending' ? (
+                    <span className="min-w-0 text-[10px] leading-4 text-[var(--app-hint)]">{t('misc.contextPending')}</span>
+                ) : contextUsageLabel ? (
                     <Popover.Root>
                         <Popover.Trigger asChild>
                             <button
@@ -311,7 +313,7 @@ export function StatusBar(props: {
                                 aria-label={t('misc.contextDetails')}
                                 className={`min-w-0 cursor-pointer whitespace-nowrap rounded-sm bg-transparent p-0 text-[10px] leading-4 outline-none focus-visible:ring-1 focus-visible:ring-[var(--app-link)] ${contextWarning?.color ?? 'text-[var(--app-hint)]'}`}
                             >
-                                <span className="sm:hidden">{compactContextUsageLabel}</span>
+                                <span className="sm:hidden">{compactContextUsageLabel}{props.contextStatus === 'after-compaction' ? ` · ${t('misc.contextAfterCompaction')}` : ''}</span>
                                 <span className="hidden items-center gap-2 sm:inline-flex">
                                     {contextUsedPercentage !== null ? (
                                         <span
@@ -324,7 +326,7 @@ export function StatusBar(props: {
                                             />
                                         </span>
                                     ) : null}
-                                    <span>{contextUsageLabel}</span>
+                                    <span>{contextUsageLabel}{props.contextStatus === 'after-compaction' ? ` · ${t('misc.contextAfterCompaction')}` : ''}</span>
                                 </span>
                             </button>
                         </Popover.Trigger>
@@ -337,6 +339,7 @@ export function StatusBar(props: {
                                 className="z-50 rounded-md border border-[var(--app-border)] bg-[var(--app-bg)] px-3 py-2 shadow-lg"
                             >
                                 <div className="flex max-w-[min(22rem,calc(100vw-1rem))] flex-col gap-1 text-xs leading-tight text-[var(--app-fg)]">
+                                    {props.contextStatus === 'after-compaction' ? <span>{t('misc.contextAfterCompaction')}</span> : null}
                                     {contextUsageDetails?.cacheRead ? (
                                         <span className="break-words">
                                             {t('misc.contextCache', { value: contextUsageDetails.cacheRead })}

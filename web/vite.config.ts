@@ -82,6 +82,33 @@ function copyKaTeXFonts(): Plugin {
     }
 }
 
+/** Bundle PDF fonts, character maps and codecs locally for authenticated previews. */
+function copyPdfResources(): Plugin {
+    const packageRoot = dirname(createRequire(import.meta.url).resolve('pdfjs-dist/package.json'))
+    const version = JSON.parse(readFileSync(resolve(packageRoot, 'package.json'), 'utf8')).version as string
+    const resources = ['cmaps', 'standard_fonts', 'wasm'].flatMap(directory =>
+        readdirSync(resolve(packageRoot, directory)).map(fileName => ({
+            path: `assets/pdfjs/${version}/${directory}/${fileName}`,
+            source: readFileSync(resolve(packageRoot, directory, fileName))
+        })))
+    resources.push({ path: `assets/pdfjs/${version}/pdf.worker.min.mjs`, source: readFileSync(resolve(packageRoot, 'build/pdf.worker.min.mjs')) })
+    return {
+        name: 'copy-pdf-resources',
+        configureServer(server) {
+            const byPath = new Map(resources.map(resource => [`${base}${resource.path}`, resource]))
+            server.middlewares.use((req, res, next) => {
+                const resource = byPath.get((req.url ?? '').split('?')[0])
+                if (!resource) return next()
+                res.setHeader('Content-Type', resource.path.endsWith('.wasm') ? 'application/wasm' : /\.m?js$/.test(resource.path) ? 'text/javascript' : 'application/octet-stream')
+                res.end(resource.source)
+            })
+        },
+        generateBundle() {
+            for (const resource of resources) this.emitFile({ type: 'asset', fileName: resource.path, source: resource.source })
+        }
+    }
+}
+
 export default defineConfig({
     appType: 'spa',
     define: {
@@ -102,12 +129,14 @@ export default defineConfig({
         }
     },
     plugins: [
+        copyPdfResources(),
         react(),
         spaFallback(),
         copyKaTeXFonts(),
         VitePWA({
             // User-controlled reload avoids mid-session surprise reloads (autoUpdate reloads all tabs).
             registerType: 'prompt',
+            injectRegister: false,
             includeAssets: ['favicon.ico', 'apple-touch-icon-180x180.png', 'mask-icon.svg'],
             strategies: 'injectManifest',
             srcDir: 'src',

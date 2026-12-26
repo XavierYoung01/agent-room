@@ -81,3 +81,18 @@ it('confirms Pi input only from a native user echo, not queue acceptance or assi
     tracker.observePi({role:'user',content:[{type:'text',text:'Room hello'}]})
     await tracker.flush();expect(sent).toEqual([{token:'room-pi',evidence:{nativeSessionKey:'native-pi',deliveryIds:['delivery-pi']}}])
 })
+
+it('confirms Antigravity prompt and room_read/room_message tool results only for the bound ACP session',async()=>{
+    const sent:any[]=[]
+    const tracker=new RoomMessageReadTracker(()=>({provider:'agy',token:'room-agy',nativeSessionKey:'native-agy'}),async(token,evidence)=>{sent.push({token,evidence})})
+    tracker.notePrompt('Agy hello',['delivery-agy'])
+    tracker.cacheMcpResponse('Room message content','proof-agy')
+    tracker.observeAgy('other-session',{type:'prompt',text:'Agy hello'})
+    await tracker.flush();expect(sent).toEqual([])
+    tracker.observeAgy('native-agy',{type:'prompt',text:'Agy hello'})
+    tracker.observeAgy('native-agy',{type:'toolResult',toolName:'mcp__hapi__room_read',content:'Room message content',isError:false})
+    await tracker.flush()
+    expect(sent).toHaveLength(2)
+    expect(sent[0]).toEqual({token:'room-agy',evidence:{nativeSessionKey:'native-agy',deliveryIds:['delivery-agy']}})
+    expect(sent[1].evidence).toMatchObject({nativeSessionKey:'native-agy',proof:'proof-agy'})
+})

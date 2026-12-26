@@ -75,8 +75,7 @@ function countRenderedRowsAfter(blocks: readonly VisibleChatBlock[], anchor: num
  * knows about — i.e. what the user would find by scrolling down.
  *
  * Deliberately anchor-based rather than timestamp-based: the blocks array is
- * not monotonic in `createdAt` (messages sort by `invokedAt ?? createdAt`, so a
- * queued message lands at the end while carrying an old `createdAt`), and
+ * not monotonic in `createdAt` (a late-arriving imported message can carry an old `createdAt`), and
  * optimistic rows change both id and `createdAt` when the server row replaces
  * them. Anchoring on the last recognized block sidesteps all of that, and makes
  * prepended history (loadMore) free: older blocks land before the anchor.

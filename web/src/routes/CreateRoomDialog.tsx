@@ -16,7 +16,7 @@ export function CreateRoomDialog(props: { onCreated: (roomId: string) => void; o
     const queryClient = useQueryClient()
     const [name, setName] = useState(()=>rt('New Room'))
     const [directory, setDirectory] = useState('')
-    const [managerProvider,setManagerProvider] = useState<'codex'|'claude'>('codex')
+    const [managerProvider,setManagerProvider] = useState<'codex'|'claude'|'agy'>('codex')
     const [choice,setChoice]=useState(emptyConversationChoice)
     const command=useRef(uuid())
     const machines=useQuery({queryKey:['room-native-create-machines'],queryFn:()=>api.getMachines()})
@@ -52,7 +52,7 @@ export function CreateRoomDialog(props: { onCreated: (roomId: string) => void; o
                 <div className="app-scroll-y min-h-0 overflow-y-auto p-5"><fieldset disabled={mutation.isPending} className="min-w-0 space-y-4">
                     <label className="block text-sm font-medium">{rt("Room name")}<input autoFocus value={name} onChange={e => {setName(e.target.value);command.current=uuid()}} disabled={mutation.isPending} className="ui-field" /></label>
                     <div><p className="mb-2 text-sm font-medium">{rt("Manager root")}</p>{selectedMachine?<RoomDirectoryPicker api={api} machineId={selectedMachine.id} home={selectedMachine.metadata?.homeDir} value={directory} onChange={path=>{setDirectory(path);setChoice(emptyConversationChoice(choice.source));command.current=uuid()}}/>:null}</div>
-                    <label className="block text-sm">{rt("Manager provider")}<ChoiceSelect label={rt("Manager provider")} value={managerProvider} onChange={value=>{setManagerProvider(value as 'codex'|'claude');setChoice(emptyConversationChoice(choice.source));command.current=uuid()}} options={[{value:'codex',label:'Codex'},{value:'claude',label:'Claude'}]}/></label>
+                    <label className="block text-sm">{rt("Manager provider")}<ChoiceSelect label={rt("Manager provider")} value={managerProvider} onChange={value=>{setManagerProvider(value as 'codex'|'claude'|'agy');setChoice(emptyConversationChoice(choice.source));command.current=uuid()}} options={[{value:'codex',label:'Codex'},{value:'claude',label:'Claude'},{value:'agy',label:'Antigravity'}]}/></label>
                     <RoomConversationPicker key={`${managerProvider}:${directory}:${selectedMachine?.id}`} api={api} machineId={selectedMachine?.id??''} provider={managerProvider} workspace={directory}
                         choice={choice} onChange={value=>{setChoice(value);command.current=uuid()}}/>
                     {!selectedMachine?<p role="status" className="text-sm text-[var(--app-hint)]">{machines.isPending?rt("Connecting to this computer…"):rt("The local Agent service is unavailable or ambiguous.")}</p>:null}

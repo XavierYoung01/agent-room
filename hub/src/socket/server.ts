@@ -14,12 +14,13 @@ import type { SyncEvent } from '../sync/syncEngine'
 import { TerminalRegistry } from './terminalRegistry'
 import { clearUserTerminalBuffer } from './userTerminalBuffer'
 import type { CliSocketWithData, SocketData, SocketServer } from './socketTypes'
-import type { AccountCenterAuth } from '../auth/accountCenterAuth'
+import { isAccountJwtSessionActive, type AccountCenterAuth } from '../auth/accountCenterAuth'
 
 const jwtPayloadSchema = z.object({
     uid: z.number(),
     ns: z.string(),
-    aid: z.string().optional()
+    aid: z.string().optional(),
+    sid: z.string().optional()
 })
 
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60_000
@@ -50,6 +51,42 @@ export type SocketServerDeps = {
     onAgentProgress?: (sessionId: string, at: number) => void
     onSweepImmediateQueued?: (sessionId: string, now: number) => void
     onMessagesConsumed?: (sessionId: string) => void
+}
+
+/** Browser terminal sockets use the same account-session binding as HTTP. */
+export function createTerminalAuthMiddleware(
+    jwtSecret: Uint8Array,
+    accountAuth: AccountCenterAuth | null | undefined
+): (
+    socket: { handshake: { auth: unknown }, data: SocketData },
+    next: (error?: Error) => void
+) => Promise<void> {
+    return async (socket, next) => {
+        const auth = socket.handshake.auth as Record<string, unknown> | undefined
+        const token = typeof auth?.token === 'string' ? auth.token : null
+        if (!token) {
+            return next(new Error('Missing token'))
+        }
+
+        try {
+            const verified = await jwtVerify(token, jwtSecret, { algorithms: ['HS256'] })
+            const parsed = jwtPayloadSchema.safeParse(verified.payload)
+            if (!parsed.success) {
+                return next(new Error('Invalid token payload'))
+            }
+            // Same session binding as the HTTP middleware: a logged-out JWT
+            // must not open terminals for the rest of its lifetime.
+            if (!isAccountJwtSessionActive(accountAuth, parsed.data)) {
+                return next(new Error('Account session has ended'))
+            }
+            socket.data.userId = parsed.data.uid
+            socket.data.namespace = parsed.data.ns
+            next()
+            return
+        } catch {
+            return next(new Error('Invalid token'))
+        }
+    }
 }
 
 export function createSocketServer(deps: SocketServerDeps): {
@@ -141,30 +178,7 @@ export function createSocketServer(deps: SocketServerDeps): {
         onMessagesConsumed: deps.onMessagesConsumed
     }))
 
-    terminalNs.use(async (socket, next) => {
-        const auth = socket.handshake.auth as Record<string, unknown> | undefined
-        const token = typeof auth?.token === 'string' ? auth.token : null
-        if (!token) {
-            return next(new Error('Missing token'))
-        }
-
-        try {
-            const verified = await jwtVerify(token, deps.jwtSecret, { algorithms: ['HS256'] })
-            const parsed = jwtPayloadSchema.safeParse(verified.payload)
-            if (!parsed.success) {
-                return next(new Error('Invalid token payload'))
-            }
-            if (parsed.data.aid && !deps.accountAuth?.authorizeUser(parsed.data.aid)) {
-                return next(new Error('Account access has been revoked'))
-            }
-            socket.data.userId = parsed.data.uid
-            socket.data.namespace = parsed.data.ns
-            next()
-            return
-        } catch {
-            return next(new Error('Invalid token'))
-        }
-    })
+    terminalNs.use(createTerminalAuthMiddleware(deps.jwtSecret, deps.accountAuth))
     terminalNs.on('connection', (socket) => registerTerminalHandlers(socket, {
         io,
         getSession: (sessionId) => {

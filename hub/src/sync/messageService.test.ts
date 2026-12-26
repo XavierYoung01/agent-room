@@ -177,7 +177,7 @@ describe('MessageService goal status filtering', () => {
         expect(result.payload.messages.some((message) => message.id === hiddenSystem.id)).toBe(false)
     })
 
-    it('orders invoked scheduled messages by display time, not insertion seq', () => {
+    it('exports invoked messages in creation order despite delayed scheduled confirmation', () => {
         const store = makeStore()
         const session = makeSession(store, 'session-export-scheduled-order')
 
@@ -200,7 +200,7 @@ describe('MessageService goal status filtering', () => {
 
         expect(result.type).toBe('success')
         if (result.type !== 'success') throw new Error('Expected success export')
-        expect(result.payload.messages.map((message) => message.id)).toEqual([normal.id, scheduled.id])
+        expect(result.payload.messages.map((message) => message.id)).toEqual([scheduled.id, normal.id])
     })
 
     it('warns above the recommended threshold and exports the full history after confirmation', () => {
@@ -361,9 +361,9 @@ describe('MessageService message pagination', () => {
     it('returns the latest page with a composite cursor', () => {
         const store = makeStore()
         const session = makeSession(store, 'page-first')
-        const first = store.messages.addMessage(session.id, 'first', 'local-first')
-        const second = store.messages.addMessage(session.id, 'second', 'local-second')
-        const third = store.messages.addMessage(session.id, 'third', 'local-third')
+        const first = store.messages.addMessage(session.id, 'first', 'local-first', null, 1000)
+        const second = store.messages.addMessage(session.id, 'second', 'local-second', null, 2000)
+        const third = store.messages.addMessage(session.id, 'third', 'local-third', null, 3000)
         store.messages.markMessagesInvoked(session.id, ['local-first'], 1_000)
         store.messages.markMessagesInvoked(session.id, ['local-second'], 2_000)
         store.messages.markMessagesInvoked(session.id, ['local-third'], 3_000)
@@ -385,9 +385,9 @@ describe('MessageService message pagination', () => {
     it('uses the composite cursor for older pages', () => {
         const store = makeStore()
         const session = makeSession(store, 'page-older')
-        const first = store.messages.addMessage(session.id, 'first', 'local-first')
-        const second = store.messages.addMessage(session.id, 'second', 'local-second')
-        const third = store.messages.addMessage(session.id, 'third', 'local-third')
+        const first = store.messages.addMessage(session.id, 'first', 'local-first', null, 1000)
+        const second = store.messages.addMessage(session.id, 'second', 'local-second', null, 2000)
+        const third = store.messages.addMessage(session.id, 'third', 'local-third', null, 3000)
         store.messages.markMessagesInvoked(session.id, ['local-first'], 1_000)
         store.messages.markMessagesInvoked(session.id, ['local-second'], 2_000)
         store.messages.markMessagesInvoked(session.id, ['local-third'], 3_000)
@@ -410,9 +410,9 @@ describe('MessageService message pagination', () => {
     it('breaks equal timestamp ties by seq', () => {
         const store = makeStore()
         const session = makeSession(store, 'page-tie')
-        const first = store.messages.addMessage(session.id, 'first', 'local-first')
-        const second = store.messages.addMessage(session.id, 'second', 'local-second')
-        const third = store.messages.addMessage(session.id, 'third', 'local-third')
+        const first = store.messages.addMessage(session.id, 'first', 'local-first', null, 1000)
+        const second = store.messages.addMessage(session.id, 'second', 'local-second', null, 1000)
+        const third = store.messages.addMessage(session.id, 'third', 'local-third', null, 1000)
         store.messages.markMessagesInvoked(session.id, ['local-first', 'local-second', 'local-third'], 1_000)
 
         const latest = makeService(store).getMessagesPage(session.id, { limit: 2, before: null })
@@ -437,7 +437,7 @@ describe('MessageService message pagination', () => {
         const page = makeService(store).getMessagesPage(session.id, { limit: 1, before: null })
 
         expect(page.messages.map((message) => message.id)).toEqual([scheduled.id, invoked.id])
-        expect(page.page.nextBeforeAt).toBe(scheduled.createdAt + 1_000)
+        expect(page.page.nextBeforeAt).toBe(invoked.createdAt)
         expect(page.page.nextBeforeSeq).toBe(invoked.seq)
         expect(page.page.hasMore).toBe(true)
     })
@@ -445,10 +445,10 @@ describe('MessageService message pagination', () => {
     it('pages forward to a fixed snapshot head', () => {
         const store = makeStore()
         const session = makeSession(store, 'page-after')
-        const first = store.messages.addMessage(session.id, 'first', 'local-first')
-        const second = store.messages.addMessage(session.id, 'second', 'local-second')
-        const third = store.messages.addMessage(session.id, 'third', 'local-third')
-        const fourth = store.messages.addMessage(session.id, 'fourth', 'local-fourth')
+        const first = store.messages.addMessage(session.id, 'first', 'local-first', null, 1000)
+        const second = store.messages.addMessage(session.id, 'second', 'local-second', null, 2000)
+        const third = store.messages.addMessage(session.id, 'third', 'local-third', null, 3000)
+        const fourth = store.messages.addMessage(session.id, 'fourth', 'local-fourth', null, 4000)
         store.messages.markMessagesInvoked(session.id, ['local-first'], 1_000)
         store.messages.markMessagesInvoked(session.id, ['local-second'], 2_000)
         store.messages.markMessagesInvoked(session.id, ['local-third'], 3_000)
@@ -472,7 +472,7 @@ describe('MessageService message pagination', () => {
             reset: false
         })
 
-        const fifth = store.messages.addMessage(session.id, 'fifth', 'local-fifth')
+        const fifth = store.messages.addMessage(session.id, 'fifth', 'local-fifth', null, 5000)
         store.messages.markMessagesInvoked(session.id, ['local-fifth'], 5_000)
 
         const secondDelta = service.getMessagesPage(session.id, {
@@ -490,8 +490,8 @@ describe('MessageService message pagination', () => {
     it('completes a fixed snapshot when no raw row remains before its head', () => {
         const store = makeStore()
         const session = makeSession(store, 'page-after-empty-snapshot-gap')
-        const first = store.messages.addMessage(session.id, 'first', 'local-first')
-        const latest = store.messages.addMessage(session.id, 'latest', 'local-latest')
+        const first = store.messages.addMessage(session.id, 'first', 'local-first', null, 1000)
+        const latest = store.messages.addMessage(session.id, 'latest', 'local-latest', null, 4000)
         store.messages.markMessagesInvoked(session.id, ['local-first'], 1_000)
         store.messages.markMessagesInvoked(session.id, ['local-latest'], 4_000)
 
@@ -1788,6 +1788,10 @@ describe('MessageService.sweepImmediateQueuedOnSessionEnd — scheduled rows are
             { role: 'user', content: { type: 'text', text: 'immediate' } },
             'local-imm'
         )
+        store.messages.addMessage(session.id, {
+            role: 'user', content: { type: 'text', text: 'Room input' },
+            meta: { nativeRoomCredentialId: 'enrollment' }
+        }, 'local-room')
 
         const service = new MessageService(store, makeNoopIo(), publisher as any)
         const result = service.sweepImmediateQueuedOnSessionEnd(session.id, now)
@@ -1804,6 +1808,7 @@ describe('MessageService.sweepImmediateQueuedOnSessionEnd — scheduled rows are
         // Row is now stamped — bar can clear.
         const stillQueued = store.messages.getUninvokedLocalMessages(session.id)
         expect(stillQueued.find((m) => m.localId === 'local-imm')).toBeUndefined()
+        expect(stillQueued.find((m) => m.localId === 'local-room')?.invokedAt).toBeNull()
     })
 
     it('future scheduled (scheduled_at > now) is also preserved by the sweep', () => {

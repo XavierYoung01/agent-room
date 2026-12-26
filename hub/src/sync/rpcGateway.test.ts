@@ -238,3 +238,19 @@ describe('native enrollment error envelopes',()=>{
         }
     })
 })
+
+describe('Claude native model catalog freshness', () => {
+    it('classifies old wrappers as startup snapshots without inventing provider observation time', async () => {
+        const { gateway } = createGateway(() => ({ success: true, source: 'provider-api', models: [{ value: 'fable', displayName: 'Fable' }] }))
+        const catalog = await gateway.listClaudeModelsForSession('native-session')
+        expect(catalog.freshness).toBe('startup')
+        expect(catalog.observedAt).toBeUndefined()
+    })
+    it('preserves identity-bound fresh native metadata and rejects malformed output', async () => {
+        const { gateway } = createGateway(() => ({ success: true, source: 'provider-api', freshness: 'live', observedAt: 1234,
+            models: [{ value: 'sonnet', displayName: 'Sonnet' }] }))
+        expect(await gateway.listClaudeModelsForSession('native-session')).toMatchObject({ freshness: 'live', observedAt: 1234 })
+        const malformed = createGateway(() => ({ success: true, source: 'provider-api', freshness: 'live', models: [{ value: '' }] }))
+        await expect(malformed.gateway.listClaudeModelsForSession('native-session')).rejects.toThrow()
+    })
+})

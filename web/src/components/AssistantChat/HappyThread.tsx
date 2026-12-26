@@ -428,15 +428,14 @@ export function ConversationOutlinePanel(props: {
                             onClick={props.onLoadMore}
                             disabled={props.isLoadingMoreMessages}
                             aria-busy={props.isLoadingMoreMessages}
-                            aria-label={props.isLoadingMoreMessages ? t('misc.loading') : t('session.outline.loadOlder')}
-                            title={props.isLoadingMoreMessages ? t('misc.loading') : t('session.outline.loadOlder')}
-                            className="h-9 w-9 shrink-0 px-0"
+                            aria-label={props.isLoadingMoreMessages ? t('misc.loading') : t('session.outline.loadOlderMessages')}
+                            title={props.isLoadingMoreMessages ? t('misc.loading') : t('session.outline.loadOlderMessages')}
+                            className="h-9 shrink-0 gap-1.5 px-2 text-xs"
                         >
                             {props.isLoadingMoreMessages ? (
                                 <Spinner size="sm" label={null} className="text-current" />
-                            ) : (
-                                <span className="text-base leading-none" aria-hidden="true">↑</span>
-                            )}
+                            ) : null}
+                            <span>{props.isLoadingMoreMessages ? t('misc.loading') : t('session.outline.loadOlderMessages')}</span>
                         </Button>
                     ) : null}
                     <Button
@@ -450,6 +449,11 @@ export function ConversationOutlinePanel(props: {
                         <CloseIcon className="h-4 w-4" />
                     </Button>
                 </div>
+                {props.hasMoreMessages ? (
+                    <p className="mt-1.5 text-xs leading-relaxed text-[var(--app-hint)]">
+                        {t('session.outline.loadedHistoryHint')}
+                    </p>
+                ) : null}
                 {normalizedSearchQuery.length > 0 ? (
                     <div className="mt-1.5 text-right text-xs text-[var(--app-hint)]" aria-live="polite">
                         {t('session.outline.searchResults', {
@@ -618,6 +622,7 @@ export function HappyThread(props: {
     const coverageCheckTimerRef = useRef<number | null>(null)
     const failureRetryTimerRef = useRef<number | null>(null)
     const tailScrollInProgressRef = useRef(false)
+    const consumerHistoryRef = useRef(false)
     const historyLoaderRef = useRef<HistoryLoaderState>({
         runId: 0,
         phase: 'idle',
@@ -725,7 +730,7 @@ export function HappyThread(props: {
         // immediate store notification, so browser input cannot observe the
         // old DOM after trimming. Only network/backoff work is cancellable.
         if (
-            state.source === 'consumer'
+            (state.source === 'consumer' && consumerHistoryRef.current)
             || (state.phase !== 'loading' && state.phase !== 'backoff')
         ) {
             return
@@ -872,6 +877,14 @@ export function HappyThread(props: {
 
             if (intent.isNearBottom) {
                 tailScrollInProgressRef.current = false
+                // An outline load preserves the transcript's current anchor,
+                // which may still be at the bottom. Its programmatic restore
+                // must not compact the newly loaded history back to the tail.
+                if (consumerHistoryRef.current || pendingLoadPromiseRef.current) {
+                    setAutoScrollMode(false)
+                    setShowScrollToBottom(consumerHistoryRef.current)
+                    return
+                }
                 setShowScrollToBottom(false)
                 setAutoScrollMode(true)
                 setAtBottomMode(true)
@@ -907,6 +920,9 @@ export function HappyThread(props: {
 
         const handleKeyDown = (event: KeyboardEvent) => {
             if (isNestedScrollEvent(event)) return
+            if (UPWARD_SCROLL_KEYS.has(event.key) || ['ArrowDown', 'PageDown', 'End', ' '].includes(event.key)) {
+                consumerHistoryRef.current = false
+            }
             if (!UPWARD_SCROLL_KEYS.has(event.key)) {
                 keyboardResumeActive = false
             }
@@ -944,6 +960,7 @@ export function HappyThread(props: {
             if (isNestedScrollEvent(event) || event.button !== 0) {
                 return
             }
+            consumerHistoryRef.current = false
             armPointerIntent()
         }
 
@@ -961,6 +978,9 @@ export function HappyThread(props: {
         const handleWindowPointerDown = (event: PointerEvent) => {
             if (isNestedScrollEvent(event)) return
             if (event.button === 0 && isInsideViewport(event.clientX, event.clientY)) {
+                if (!(event.target instanceof Element) || viewport.contains(event.target)) {
+                    consumerHistoryRef.current = false
+                }
                 armPointerIntent()
             }
         }
@@ -968,6 +988,9 @@ export function HappyThread(props: {
         const handleWindowMouseDown = (event: MouseEvent) => {
             if (isNestedScrollEvent(event)) return
             if (event.button === 0 && isInsideViewport(event.clientX, event.clientY)) {
+                if (!(event.target instanceof Element) || viewport.contains(event.target)) {
+                    consumerHistoryRef.current = false
+                }
                 armPointerIntent()
             }
         }
@@ -995,6 +1018,7 @@ export function HappyThread(props: {
 
         const handleWheel = (event: WheelEvent) => {
             if (isNestedScrollEvent(event)) return
+            consumerHistoryRef.current = false
             keyboardResumeActive = false
             if (event.deltaY >= 0) {
                 wheelIntentUntil = 0
@@ -1019,6 +1043,7 @@ export function HappyThread(props: {
 
         const handleTouchStart = (event: TouchEvent) => {
             if (isNestedScrollEvent(event)) return
+            consumerHistoryRef.current = false
             keyboardResumeActive = false
             updatePullToLoadState('idle')
             pullStartY = (
@@ -1148,6 +1173,7 @@ export function HappyThread(props: {
     // Scroll to bottom handler for the indicator button
     const scrollToBottom = useCallback(() => {
         const viewport = viewportRef.current
+        consumerHistoryRef.current = false
         setShowScrollToBottom(false)
         if (viewport) {
             tailScrollInProgressRef.current = true
@@ -1170,6 +1196,7 @@ export function HappyThread(props: {
         setShowScrollToBottom(false)
         autoScrollEnabledRef.current = true
         tailScrollInProgressRef.current = false
+        consumerHistoryRef.current = false
         lastScrollTopRef.current = viewportRef.current?.scrollTop ?? 0
         atBottomRef.current = true
         onViewModeChangeRef.current('tail')
@@ -1468,7 +1495,11 @@ export function HappyThread(props: {
             return Promise.resolve('terminal-stop')
         }
 
-        if (source !== 'coverage' && atBottomRef.current) {
+        if (source === 'consumer') {
+            consumerHistoryRef.current = true
+            setShowScrollToBottom(true)
+        }
+        if (source !== 'coverage') {
             atBottomRef.current = false
             onViewModeChangeRef.current('history')
         }
@@ -1783,7 +1814,7 @@ export function HappyThread(props: {
                         <ConversationOutlinePanel
                             items={props.outlineItems}
                             hasMoreMessages={props.hasMoreMessages}
-                            isLoadingMoreMessages={props.isLoadingMoreMessages}
+                            isLoadingMoreMessages={props.isLoadingMoreMessages || historyLoading}
                             onLoadMore={() => {
                                 void loadOlderFromConsumer()
                             }}

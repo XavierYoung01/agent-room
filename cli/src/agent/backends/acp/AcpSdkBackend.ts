@@ -328,7 +328,8 @@ export class AcpSdkBackend implements AgentBackend {
         const response = await withRetry(
             () => this.transport!.sendRequest('session/new', {
                 cwd: config.cwd,
-                mcpServers: config.mcpServers
+                mcpServers: config.mcpServers,
+                ...(config._meta ? { _meta: config._meta } : {})
             }),
             {
                 ...AcpSdkBackend.INIT_RETRY_OPTIONS,
@@ -357,7 +358,8 @@ export class AcpSdkBackend implements AgentBackend {
             () => this.transport!.sendRequest('session/load', {
                 sessionId: config.sessionId,
                 cwd: config.cwd,
-                mcpServers: config.mcpServers
+                mcpServers: config.mcpServers,
+                ...(config._meta ? { _meta: config._meta } : {})
             }),
             {
                 ...AcpSdkBackend.INIT_RETRY_OPTIONS,
@@ -427,15 +429,16 @@ export class AcpSdkBackend implements AgentBackend {
                 modelId
             });
 
+        const effectiveFlavor = opts?.flavor ?? this.options.flavor;
         if (usedConfigOption) {
             this.captureSessionMetadata(sessionId, response);
-        } else if (opts?.flavor === 'opencode' || opts?.flavor === 'grok') {
-            // OpenCode's set_model response only carries an opaque `_meta` block,
-            // not `availableModels`/`currentModelId`. Optimistically update the
+        } else if (effectiveFlavor === 'opencode' || effectiveFlavor === 'grok' || effectiveFlavor === 'agy') {
+            // OpenCode's and Agy's set_model responses do not echo
+            // `availableModels`/`currentModelId`. Optimistically update the
             // cached currentModelId (the call succeeded, so the agent has switched)
             // while preserving the availableModels list captured from session/new.
             this.updateCurrentModelOptimistic(sessionId, modelId);
-            if (opts.flavor === 'opencode') {
+            if (effectiveFlavor === 'opencode') {
                 const options = this.sessionConfigOptions.get(sessionId);
                 if (options) {
                     this.sessionConfigOptions.set(
@@ -1502,7 +1505,7 @@ export class AcpSdkBackend implements AgentBackend {
 
         // Cursor often lists one wire id per family in `models` but every variant in
         // `configOptions` category=model — merge so metadata matches Zed-style pickers.
-        if (configModelOption) {
+        if (configModelOption && (this.options.flavor !== 'agy' || byModelId.size === 0)) {
             for (const entry of configModelOption.options) {
                 if (!isObject(entry)) continue;
                 const modelId = asString(entry.value) ?? asString(entry.modelId);

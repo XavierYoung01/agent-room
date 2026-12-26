@@ -1,3 +1,4 @@
+import { describeLaunchReason, type RoomLaunchReason } from '@hapi/protocol/roomLaunchReason'
 import type { RoomNativeTaskDispatch, RoomNativeTaskLaunchReceipt } from '@hapi/protocol/roomAgentPolicy'
 import type { RoomNativeLifecycleStore, RoomNativeTaskReservation } from './nativeLifecycle'
 import type { RpcGateway } from '../sync/rpcGateway'
@@ -5,16 +6,17 @@ import type { RoomStore } from './store'
 import type { SyncEngine } from '../sync/syncEngine'
 import { RoomConflictError } from './errors'
 import { NativeRoomCredentialMissingError } from '../sync/rpcGateway'
+import { codexCatalogFrom, latestCodexSol, ROOM_CLAUDE_CREATION_DEFAULTS, ROOM_CODEX_CREATION_DEFAULTS, type RequestedAgentConfig } from './roomModelCatalog'
 
-type NativeTaskTransport = Pick<RpcGateway, 'launchNativeRoomTask' | 'inspectNativeRoomTask'>
-type NativeEnrollmentTransport = Pick<RpcGateway, 'enrollNativeRoomTask'> & Pick<SyncEngine, 'applySessionConfig'> & Partial<Pick<SyncEngine, 'getSession' | 'renameNativeSession' | 'inspectNativeRoomEnrollment'>>
+type NativeTaskTransport = Pick<RpcGateway, 'launchNativeRoomTask' | 'inspectNativeRoomTask'> & Partial<Pick<RpcGateway, 'nativeRoomDiagnostics'>>
+type NativeEnrollmentTransport = Pick<RpcGateway, 'enrollNativeRoomTask'> & Pick<SyncEngine, 'applySessionConfig'> & Partial<Pick<SyncEngine, 'getSession' | 'renameNativeSession' | 'inspectNativeRoomEnrollment' | 'listCodexModelsForMachine'>>
 
 // Concurrent owner/setup requests share one enrollment, never a second secret.
 const enrollments = new WeakMap<RoomStore, Map<string, Promise<ReturnType<RoomStore['activateNativeTaskEnrollment']>>>>()
 
 export async function enrollReservedNativeTaskThroughRpc(store: RoomStore,
     namespace: string, roomId: string, commandId: string,
-    transport: NativeEnrollmentTransport, options: { recoverMissingCredential?: boolean } = {}) {
+    transport: NativeEnrollmentTransport, options: { recoverMissingCredential?: boolean; requestedConfig?: RequestedAgentConfig } = {}) {
     const key = JSON.stringify([namespace, roomId, commandId])
     let pending = enrollments.get(store)
     if (!pending) { pending = new Map(); enrollments.set(store, pending) }
@@ -46,7 +48,7 @@ export async function enrollReservedNativeTaskThroughRpc(store: RoomStore,
                 ack.credentialId, ack.hapiSessionId, ack.runnerGeneration)
         }
         const issued = store.prepareNativeTaskEnrollment(namespace, roomId, commandId)
-        return sendNativeEnrollment(store, namespace, roomId, commandId, reservation, issued, transport)
+        return sendNativeEnrollment(store, namespace, roomId, commandId, reservation, issued, transport, true, options.requestedConfig)
     })
     pending.set(key, operation)
     try { return await operation }
@@ -66,15 +68,34 @@ export async function rotateReservedNativeTaskEnrollmentThroughRpc(store: RoomSt
 async function sendNativeEnrollment(store: RoomStore, namespace: string, roomId: string,
     commandId: string, reservation: RoomNativeTaskReservation,
     issued: { credentialId: string; token: string; memberId: string; hapiSessionId: string },
-    transport: NativeEnrollmentTransport, configureDefaults = true) {
+    transport: NativeEnrollmentTransport, configureDefaults = true, requested?: RequestedAgentConfig) {
     // Manager creation, delegation and owner creation reach this coordinator.
-    // Apply only while a fresh Agent awaits its first enrollment; established
-    // sessions and resumed provider settings are never reset by this default.
-    if (reservation.provider !== 'pi' && !reservation.resume && configureDefaults) {
+    // The first Room enrollment sets the provider default even when the owner
+    // adopts a saved conversation. Later resumes have a positive control epoch
+    // and keep the mode selected during Room use. A Manager's validated model/effort
+    // choice (T-189) rides in the same native call; it is never stored, so an
+    // interrupted creation that the owner later recovers falls back to the defaults.
+    if (reservation.provider !== 'pi' && reservation.targetControlEpoch === 0 && configureDefaults) {
+        const codexCatalog = !reservation.resume && reservation.provider === 'codex' && requested?.model === undefined && reservation.machineId
+            ? await transport.listCodexModelsForMachine?.(reservation.machineId).catch(() => undefined)
+            : undefined
+        const currentSol = latestCodexSol(codexCatalogFrom(codexCatalog, Date.now()))
+        store.native.assertActiveTaskAdmission(namespace, roomId, commandId)
         await transport.applySessionConfig(issued.hapiSessionId, {
-            permissionMode: reservation.provider === 'claude' ? 'bypassPermissions' : 'yolo',
+            permissionMode: reservation.provider === 'claude'
+                ? 'bypassPermissions'
+                : reservation.provider === 'agy'
+                    ? 'always-proceed'
+                    : 'yolo',
             ...(!reservation.resume && reservation.provider === 'codex' ? {
-                model: 'gpt-6-sol', modelReasoningEffort: 'medium', serviceTier: 'standard'
+                model: requested?.model ?? currentSol?.id ?? ROOM_CODEX_CREATION_DEFAULTS.model,
+                modelReasoningEffort: requested?.effort !== undefined ? requested.effort
+                    : currentSol && !currentSol.supportedEfforts.includes('medium') ? null : ROOM_CODEX_CREATION_DEFAULTS.modelReasoningEffort,
+                serviceTier: ROOM_CODEX_CREATION_DEFAULTS.serviceTier
+            } : {}),
+            ...(!reservation.resume && reservation.provider === 'claude' ? {
+                model: requested?.model === undefined ? ROOM_CLAUDE_CREATION_DEFAULTS.model : requested.model,
+                effort: requested?.effort === undefined ? ROOM_CLAUDE_CREATION_DEFAULTS.effort : requested.effort,
             } : {})
         })
         store.native.assertActiveTaskAdmission(namespace, roomId, commandId)
@@ -152,29 +173,74 @@ export async function launchReservedNativeTask(
 export async function launchReservedNativeTaskThroughRpc(store: RoomNativeLifecycleStore,
     namespace: string, roomId: string, commandId: string, machineId: string,
     transport: NativeTaskTransport): Promise<RoomNativeTaskReservation> {
-    return await launchReservedNativeTask(store, namespace, roomId, commandId, machineId,
-        async reservation => {
-            const command = exactCommand(namespace, reservation)
-            const piConnection = reservation.provider === 'pi' ? store.getPiConnection(namespace, roomId, reservation.memberId) : null
-            if (reservation.provider === 'pi' && !piConnection) throw new Error('Pi connection configuration is missing')
-            const result = await transport.launchNativeRoomTask({ ...command, ...(piConnection ? { piConnection } : {}) })
-            if (result.state !== 'bound') throw new Error('Runner launch outcome is unknown; inspect only')
-            return result.receipt
-        })
+    let dispatched = false
+    try {
+        return await launchReservedNativeTask(store, namespace, roomId, commandId, machineId,
+            async reservation => {
+                dispatched = true
+                const command = exactCommand(namespace, reservation)
+                const piConnection = reservation.provider === 'pi' ? store.getPiConnection(namespace, roomId, reservation.memberId) : null
+                if (reservation.provider === 'pi' && !piConnection) throw new Error('Pi connection configuration is missing')
+                const result = await transport.launchNativeRoomTask({ ...command, ...(piConnection ? { piConnection } : {}) })
+                if (result.state !== 'bound') throw new Error('Runner launch outcome is unknown; inspect only')
+                return result.receipt
+            })
+    } catch (error) {
+        // A failure the Runner can already prove must not be left as "unknown" for a person to check by hand
+        // (D-084 I2). This is the same read-only inspection; it never launches and an unanswered one changes nothing.
+        const current = store.getReservation(namespace, roomId, commandId)
+        if (!dispatched || current?.state !== 'unknown_attempt') throw error
+        let settled: RoomNativeTaskReservation
+        try { settled = await inspectReservedNativeTaskThroughRpc(store, namespace, roomId, commandId, transport) }
+        catch { throw error }
+        if (settled.state === 'failed') {
+            const why = store.startFailureReasons(roomId).get(commandId)
+            throw new RoomConflictError(why ? `The Agent did not start. ${describeLaunchReason(why).text}` : settled.resume
+                ? 'The Agent did not start. The Runner confirmed that no process is running for this session; the reason is recorded in the Runner log.'
+                : 'The Agent did not start. The Runner confirmed that nothing is running; retry or delete this setup.',
+                { commandId, state: 'failed', launchFailed: true, ...(why ? { reason: { code: why.code, kind: describeLaunchReason(why).kind, phase: why.phase, message: why.message } } : {}) })
+        }
+        if (settled.state === 'unknown_attempt' || settled.state === 'starting') throw error
+        return settled
+    }
+}
+
+/**
+ * Settles the open starts of one member with the Runner, read-only, and returns those it could not settle.
+ * Removal and archival call this first: an Agent must not leave while one of its starts could be running (D-084 I4).
+ */
+export async function settleMemberAttempts(store: RoomNativeLifecycleStore, namespace: string, roomId: string, memberId: string,
+    transport: (Pick<RpcGateway, 'inspectNativeRoomTask'> & Partial<Pick<RpcGateway, 'nativeRoomDiagnostics'>>) | null | undefined): Promise<RoomNativeTaskReservation[]> {
+    const open: RoomNativeTaskReservation[] = []
+    for (const attempt of store.unsettledAttempts(roomId, memberId)) {
+        let result = attempt
+        if (transport) try { result = await inspectReservedNativeTaskThroughRpc(store, namespace, roomId, attempt.commandId, transport) } catch {}
+        if (result.state === 'starting' || result.state === 'unknown_attempt') open.push(result)
+    }
+    return open
 }
 
 /** Read-only reconciliation uses the same command tuple and Runner ledger.
  * An absent or uncertain reply stays quarantined; it never launches again. */
 export async function inspectReservedNativeTaskThroughRpc(store: RoomNativeLifecycleStore,
     namespace: string, roomId: string, commandId: string,
-    transport: NativeTaskTransport): Promise<RoomNativeTaskReservation> {
+    transport: Pick<RpcGateway, 'inspectNativeRoomTask'> & Partial<Pick<RpcGateway, 'launchNativeRoomTask' | 'nativeRoomDiagnostics'>>): Promise<RoomNativeTaskReservation> {
     const reservation = store.getReservation(namespace, roomId, commandId)
     if (reservation?.state === 'failed') return reservation
     if (!reservation || !['starting', 'unknown_attempt'].includes(reservation.state))
         throw new Error('Native task has no unsettled launch to inspect')
     const result = await transport.inspectNativeRoomTask(exactCommand(namespace, reservation))
-    if (result.state === 'initial_failed') return store.settleInitialFailure(namespace,result.proof)
-    if (result.state === 'failed') return store.settleExitedResume(namespace, result.proof)
+    if (result.state === 'initial_failed' || result.state === 'failed') {
+        // The explanation is asked for before the failure is recorded, so the Room event carries it. Best effort:
+        // an older Runner has no such method, and a missing answer never delays or changes the settlement.
+        let why: RoomLaunchReason | null = null
+        if (transport.nativeRoomDiagnostics && reservation.dispatchMachineId) try {
+            why = (await transport.nativeRoomDiagnostics({ namespace, machineId: reservation.dispatchMachineId,
+                launches: [{ roomId, commandId }] })).launches.find(l => l.commandId === commandId)?.reason ?? null
+        } catch { /* no explanation available */ }
+        return result.state === 'initial_failed' ? store.settleInitialFailure(namespace, result.proof, why)
+            : store.settleExitedResume(namespace, result.proof, why)
+    }
     if (result.state === 'bound') return store.bindTaskSession(namespace, result.receipt)
     if (reservation.state === 'starting') return store.markLaunchUnknown(roomId, commandId)
     return reservation

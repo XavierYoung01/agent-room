@@ -216,18 +216,18 @@ describe('findLatestCompletedBoundaryId', () => {
 })
 
 describe('message presentation timestamps', () => {
-    it('uses invocation time for user-role messages and falls back to creation time', () => {
+    it('uses immutable creation time for user-role messages regardless of late confirmation', () => {
         expect(getBlockPresentationTimestamp(userText('queued', {
             createdAt: 100,
             invokedAt: 200
-        }))).toBe(200)
+        }))).toBe(100)
         expect(getBlockPresentationTimestamp(userText('immediate', {
             createdAt: 300
         }))).toBe(300)
         expect(getBlockPresentationTimestamp(cliOutput('terminal', 'user', {
             createdAt: 400,
             invokedAt: 500
-        }))).toBe(500)
+        }))).toBe(400)
     })
 
     it('keeps a joined response timestamp stable when older assistant blocks are prepended', () => {

@@ -1,6 +1,14 @@
 import {describe,it,expect,vi} from 'vitest'
 import {NativeChatControl} from './nativeChatControl'
 describe('native chat lifetimes',()=>{
+ it('allows an explicit reception ON without an automatic opening hold',async()=>{
+  const request=vi.fn(async()=>({controlUpdatedAt:3}))
+  const chat=new NativeChatControl('saved-off-choice',true,request,()=>false)
+  expect(request).not.toHaveBeenCalled()
+  await chat.setHeld(false)
+  expect(request).toHaveBeenCalledExactlyOnceWith(false,false,undefined)
+  expect(chat.visibleHeld(true,2)).toBe(false)
+ })
  it('never lets an older window release a newer chat in the same browser',async()=>{
   const oldRequest=vi.fn(async()=>({controlUpdatedAt:1})),newRequest=vi.fn(async()=>({controlUpdatedAt:2}))
   const old=new NativeChatControl('same-window-binding',false,oldRequest,()=>false)

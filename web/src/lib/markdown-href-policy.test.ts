@@ -231,3 +231,7 @@ describe('classifyNoSchemeHref — fail-closed (#1452)', () => {
         })
     })
 })
+
+it('routes relative PDFs to the authenticated file preview', () => {
+    expect(classifyNoSchemeHref('./figures/paper.pdf')).toEqual({ action: 'file', path: './figures/paper.pdf' })
+})

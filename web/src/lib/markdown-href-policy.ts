@@ -16,6 +16,7 @@ export type MarkdownHrefDecision =
 const STATIC_SPA_PATHS = new Set([
     '/',
     '/browse',
+    '/rooms',
     '/share',
     '/sessions',
     '/settings',
@@ -77,7 +78,7 @@ export function isKnownSpaHref(
             ? path.slice(base.length) || '/'
             : path
     if (STATIC_SPA_PATHS.has(routePath)) return true
-    return SESSION_SPA_PATH.test(routePath)
+    return SESSION_SPA_PATH.test(routePath) || /^\/rooms\/[^/]+$/.test(routePath)
 }
 
 export function inferHomeDir(workspacePath: string): string | null {

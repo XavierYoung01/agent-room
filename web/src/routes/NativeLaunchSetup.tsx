@@ -28,7 +28,7 @@ export function NativeLaunchSetup({room,launch,machineId,home,onRefresh,onCreate
     const remove=useMutation({mutationFn:async()=>{await api.nativeRoom(room.id,`launches/${launch.commandId}/delete`,{});await onRefresh()}})
     return <article className="ui-agent-card min-w-0 space-y-2">
         <div className="min-w-0"><strong className="ui-agent-name block truncate">{launch.displayName||rt('Agent')}</strong>
-            <p className="ui-agent-state text-[var(--app-hint)]">{launch.provider==='pi'?'Pi':launch.provider==='claude'?'Claude':'Codex'} · {rt(launch.state==='failed'?'Setup failed':'Connection unconfirmed')}</p></div>
+            <p className="ui-agent-state text-[var(--app-hint)]">{launch.provider==='pi'?'Pi':launch.provider==='claude'?'Claude':launch.provider==='agy'?'Antigravity':'Codex'} · {rt(launch.state==='failed'?'Setup failed':'Connection unconfirmed')}</p></div>
         <p role="status" className="break-words text-xs text-[var(--app-hint)]">{operation.isPending?rt(operation.variables==='edit'?'Loading…':'Checking…'):result?rt(result):rt('Settings saved')}</p>
         <div className="flex flex-wrap justify-end gap-1">
             <button className="ui-button ui-button-ghost" disabled={operation.isPending||remove.isPending} onClick={()=>operation.mutate('inspect')}>{rt('Check connection')}</button>

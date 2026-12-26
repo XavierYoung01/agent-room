@@ -3,7 +3,7 @@ import type { PaginationFixtureCase } from './types'
 
 /**
  * Hand-authored window-store scenarios. Positions use small millisecond
- * values (the protocol only compares them); `at = invokedAt ?? createdAt`
+ * values (the protocol only compares them); `at = createdAt`
  * and every cursor is an (at, seq) pair. Cases avoid position ties so the
  * merge order never depends on the id tie-breaker (web uses localeCompare —
  * keep ids ASCII and positions distinct).
@@ -148,7 +148,7 @@ export const paginationFixtureCases: PaginationFixtureCase[] = [
                     ], {
                         direction: 'latest',
                         epoch: 0,
-                        hasMore: true,
+                        hasMore: false,
                         nextBefore: { at: 1_000, seq: 1 },
                         snapshotHead: { at: 2_000, seq: 2 }
                     })
@@ -164,6 +164,7 @@ export const paginationFixtureCases: PaginationFixtureCase[] = [
         name: 'fetch-older-before-cursor',
         description: 'Older pagination sends the compound (beforeAt, beforeSeq) pair from the current older cursor, prepends the rows, and adopts the response page.nextBefore as the new older cursor and page.hasMore as the exhaustion flag.',
         ops: [
+            { op: 'set-view-mode', mode: 'history' },
             {
                 op: 'sync-tail',
                 responses: [
@@ -176,6 +177,7 @@ export const paginationFixtureCases: PaginationFixtureCase[] = [
                     })
                 ]
             },
+            { op: 'set-view-mode', mode: 'tail' },
             {
                 op: 'fetch-older',
                 responses: [
@@ -193,6 +195,7 @@ export const paginationFixtureCases: PaginationFixtureCase[] = [
         name: 'older-page-epoch-mismatch-resets',
         description: 'An older page answering with a different epoch invalidates every cursor: the load stops with epoch-reset, the window is discarded, and a fresh latest request (issued by the store within the same operation) replaces it wholesale.',
         ops: [
+            { op: 'set-view-mode', mode: 'history' },
             {
                 op: 'sync-tail',
                 responses: [
@@ -205,6 +208,7 @@ export const paginationFixtureCases: PaginationFixtureCase[] = [
                     })
                 ]
             },
+            { op: 'set-view-mode', mode: 'tail' },
             {
                 op: 'fetch-older',
                 responses: [
@@ -300,7 +304,7 @@ export const paginationFixtureCases: PaginationFixtureCase[] = [
     },
     {
         name: 'messages-consumed-stamps-invoked-at',
-        description: 'messages-consumed stamps invokedAt and flips status to sent: the row leaves the queued bar and moves to its invocation position (after the agent row), while the newest cursor does NOT advance from this out-of-band update.',
+        description: 'messages-consumed stamps invokedAt and flips status to sent without moving the row from its creation-time position before the agent reply; the newest cursor does not advance from this out-of-band update.',
         ops: [
             {
                 op: 'sync-tail',
@@ -348,7 +352,7 @@ export const paginationFixtureCases: PaginationFixtureCase[] = [
     },
     {
         name: 'cancel-too-late-ingests-invoked-row',
-        description: 'DELETE answered status:invoked (the agent consumed the message before the cancel landed): the queued snapshot must NOT be resurrected — the returned authoritative row is ingested with its server invokedAt and client status sent, landing in the thread at its invocation position.',
+        description: 'DELETE answered status:invoked (the agent consumed the message before the cancel landed): the queued snapshot must NOT be resurrected — the returned authoritative row is ingested with its server invokedAt and client status sent, keeping its creation-time position in the thread.',
         ops: [
             {
                 op: 'sync-tail',
@@ -438,7 +442,7 @@ export const paginationFixtureCases: PaginationFixtureCase[] = [
             },
             {
                 op: 'sse-messages',
-                messages: paddedAgentRun(201, 402)
+                messages: paddedAgentRun(201, 802)
             }
         ]
     },

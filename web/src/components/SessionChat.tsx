@@ -1,6 +1,9 @@
+import type { RoomContextPolicy } from '@hapi/protocol/roomAgentPolicy'
+import { MessageNotSentError } from '@assistant-ui/react'
+import { useRoomText } from '@/lib/room-ui'
 import type { ApiClient, NativeAgentConfig } from '@/api/client'
 import { normalizeDecryptedMessage } from '@/chat/normalize'
-import { nativeSessionContext } from '@/lib/nativeSessionContext'
+import { latestRoomCompactBoundary, roomCompactionStatus, roomContextDisplay } from '@/lib/roomContextDisplay'
 import { buildConversationOutline } from '@/chat/outline'
 import { reconcileChatBlocks } from '@/chat/reconcile'
 import { reduceChatBlocks } from '@/chat/reducer'
@@ -30,6 +33,7 @@ import { usePiModels } from '@/hooks/queries/usePiModels'
 import type { Suggestion } from '@/hooks/useActiveSuggestions'
 import { useCodexExplorationCollapse } from '@/hooks/useCodexExplorationCollapse'
 import { useUnseenBlockCount } from '@/hooks/useUnseenBlockCount'
+import { createAttachmentAdapter } from '@/lib/attachmentAdapter'
 import { findLatestCompletedBoundaryId, useHappyRuntime } from '@/lib/assistant-runtime'
 import {
     getCodexModelReasoningEfforts,
@@ -337,6 +341,8 @@ type SessionChatProps = {
     /** Room owns lifecycle and mutations for this native session. */
     roomMode: true
     api: ApiClient
+    uploadApi?: ApiClient
+    contextPolicy?: RoomContextPolicy
     titleSuggestionAvailable?: boolean
     session: Session
     cursorChatOnDisk?: boolean
@@ -403,8 +409,8 @@ export function SessionChat(props: SessionChatProps) {
 }
 
 function SessionChatInner(props: SessionChatProps) {
-    const nativeContext = nativeSessionContext(props.session)
     const { t } = useTranslation()
+    const rt = useRoomText()
     const { codexExplorationCollapsed } = useCodexExplorationCollapse()
         const sessionInactive = !props.session.active
     const normalizedCacheRef = useRef<Map<string, { source: DecryptedMessage; normalized: NormalizedMessage | null }>>(new Map())
@@ -852,6 +858,7 @@ function SessionChatInner(props: SessionChatProps) {
     // Queued input belongs in the timeline too. Its status remains queued until
     // the native invocation receipt arrives; persistence alone is not consumption.
     const visibleMessages = props.messages
+    const compaction = roomCompactionStatus(props.session, props.contextPolicy, visibleMessages)
 
     const normalizedMessages: NormalizedMessage[] = useMemo(() => {
         // Clear caches immediately when session changes (before useEffect runs)
@@ -907,6 +914,12 @@ function SessionChatInner(props: SessionChatProps) {
         }),
         [normalizedMessages, normalizedGoalStateMessages, props.session.agentState]
     )
+    const contextBoundaryRef = useRef<NormalizedMessage | null>(null)
+    // Paging through the bounded older window must not resurrect usage from
+    // before a newer compaction. A fresh tail replaces the remembered fence.
+    contextBoundaryRef.current = latestRoomCompactBoundary(props.session, normalizedMessages,
+        props.viewMode === 'history' ? contextBoundaryRef.current : null)
+    const contextDisplay = roomContextDisplay(props.session, normalizedMessages, reduced.latestUsage, contextBoundaryRef.current)
     const reconciled = useMemo(
         () => reconcileChatBlocks(reduced.blocks, blocksByIdRef.current),
         [reduced.blocks]
@@ -937,12 +950,23 @@ function SessionChatInner(props: SessionChatProps) {
     }, [reconciled.byId])
 
     const visibleBlocks = useMemo(
-        () => buildVisibleChatBlocks(reconciled.blocks, {
+        () => buildVisibleChatBlocks(reconciled.blocks.filter(block => {
+            if (block.kind === 'user-text') {
+                const meta = block.meta as {nativeRoomMaintenance?: string} | undefined
+                return block.text.trim() !== '/compact' && meta?.nativeRoomMaintenance !== 'continue'
+            }
+            if (block.kind !== 'agent-event') return true
+            if (block.event.type === 'compact-summary') return false
+            if (block.event.type === 'message' && typeof block.event.message === 'string' &&
+                /^(?:(?:📦|⚠️) )?Compaction (?:started|completed|failed|canceled|receipt unconfirmed)\b/.test(block.event.message)) return false
+            return block.event.type !== 'compact' || !compaction?.hideBoundarySince ||
+                block.createdAt < compaction.hideBoundarySince
+        }), {
             hasMoreMessages: props.hasMoreMessages,
             previousGroups: visibleGroupsRef.current,
             codexExplorationCollapsed
         }),
-        [reconciled.blocks, props.hasMoreMessages, codexExplorationCollapsed]
+        [reconciled.blocks, props.hasMoreMessages, codexExplorationCollapsed, compaction?.hideBoundarySince]
     )
 
     // Fork-current must compare against assistant-ui message ids (`kind:id`),
@@ -1055,19 +1079,24 @@ function SessionChatInner(props: SessionChatProps) {
     ) => {
         // Room owns scheduling and attachments. Never route a Room message to
         // an independent HAPI scratchlist or create a native Session here.
-        if (scheduledAt != null || attachments?.length) return
+        if (scheduledAt != null) return
         const deliveryMode = resolveMessageDeliveryMode({
             agentFlavor,
             isSessionThinking: props.session.thinking,
             intent,
             scheduledAt: null,
         })
-        const accepted = await props.onSend(text, undefined, null, deliveryMode)
-        if (!accepted) return
+        const accepted = await props.onSend(text, attachments, null, deliveryMode)
+        if (!accepted) {
+            if (attachments?.length) throw new MessageNotSentError()
+            return
+        }
         setSendAcceptance({ attemptId: accepted.attemptId })
         setForceScrollToken((token) => token + 1)
     }, [agentFlavor, props.onSend, props.session.thinking])
-    const attachmentAdapter = undefined
+    const attachmentAdapter = useMemo(() => createAttachmentAdapter(
+        props.uploadApi ?? props.api, props.session.id, undefined, undefined, 10 * 1024 * 1024,
+    ), [props.api, props.uploadApi, props.session.id])
 
     const runtime = useHappyRuntime({
         session: props.session,
@@ -1091,6 +1120,9 @@ function SessionChatInner(props: SessionChatProps) {
     return (
         <div className="flex h-full min-h-0 flex-col">
             {props.roomHeader}
+            {compaction && <div role="status" className="shrink-0 border-b border-[var(--app-border)] px-3 py-1.5 text-xs text-[var(--app-hint)]">
+                {rt(compaction.label)}
+            </div>}
             {configurationError?<p role="alert" className="border-b border-[var(--app-border)] px-3 py-2 text-xs text-red-600">{configurationError}</p>:null}
             {abortError?<p role="alert" className="border-b border-[var(--app-border)] px-3 py-2 text-xs text-amber-700 dark:text-amber-300">{abortError}</p>:null}
 
@@ -1111,8 +1143,14 @@ function SessionChatInner(props: SessionChatProps) {
 
             <AssistantRuntimeProvider runtime={runtime}>
                 <AbortRestoreConsumer messages={normalizedMessages} onAbortRestore={props.onAbortRestore ?? (() => {})} />
-                <DragDropZone disabled={true}>
+                <DragDropZone disabled={sessionInactive || props.isSending || configurationPending}>
                     <div className="relative flex min-h-0 flex-1 flex-col">
+                        <div className="flex shrink-0 justify-end border-b border-[var(--app-border)] px-3 py-1">
+                            <button type="button" className="ui-button ui-button-ghost text-xs" aria-label={t('session.outline.open')}
+                                aria-expanded={outlineOpen} onClick={() => setOutlineOpen(open => !open)}>
+                                {t('session.outline.open')}
+                            </button>
+                        </div>
                         <div className="flex min-h-0 flex-1 flex-col">
 
                     <HappyThread
@@ -1160,6 +1198,7 @@ function SessionChatInner(props: SessionChatProps) {
                         focusInputRef={focusComposerRef}
                         key={`composer-${props.session.id}`}
                         sessionId={props.session.id}
+                        showAttachments={props.session.active}
                         canRestoreAttachments={props.session.active}
                         onUploadDraftSnapshot={(text, attachments) => {
                             uploadDraftSnapshotRef.current = { text, attachments }
@@ -1229,10 +1268,11 @@ function SessionChatInner(props: SessionChatProps) {
                         thinking={props.session.thinking}
                         agentState={props.session.agentState}
                         backgroundTaskCount={props.session.backgroundTaskCount}
-                        contextSize={nativeContext?.usedTokens ?? reduced.latestUsage?.contextSize}
-                        contextCacheRead={reduced.latestUsage?.cacheRead}
-                        contextWindow={nativeContext?.windowTokens ?? reduced.latestUsage?.contextWindow ?? piContextWindow}
-                        contextModel={reduced.latestUsage?.model ?? props.session.model}
+                        contextSize={contextDisplay.contextSize}
+                        contextCacheRead={contextDisplay.contextCacheRead}
+                        contextWindow={contextDisplay.contextWindow ?? piContextWindow}
+                        contextModel={contextDisplay.contextModel}
+                        contextStatus={contextDisplay.contextStatus}
                         controlledByUser={controlledByUser}
                         onCollaborationModeChange={codexCollaborationModeSupported?collaborationMode=>configure({collaborationMode}):undefined}
                         onCopilotAgentModeChange={

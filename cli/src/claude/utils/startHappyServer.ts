@@ -10,7 +10,9 @@ import { AddressInfo } from "node:net";
 import { z } from "zod";
 import { logger } from "@/ui/logger";
 import { ApiSessionClient } from "@/api/apiSession";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import {
     detectDisplayMediaMimeType,
     detectImageMimeType,
@@ -331,6 +333,31 @@ async function createHapiMcpServer(
     return mcp;
 }
 
+/**
+ * Environment variable that carries the HAPI MCP bearer token to Claude. Claude
+ * expands `${HAPI_MCP_AUTH_TOKEN}` in --mcp-config headers, so the token never
+ * appears in process arguments or debug logs of the spawn command line.
+ */
+export const HAPI_MCP_AUTH_TOKEN_ENV = 'HAPI_MCP_AUTH_TOKEN';
+
+/** Claude --mcp-config entry for the loopback HAPI MCP server. */
+export function claudeHapiMcpServerConfig(url: string) {
+    return {
+        type: 'http' as const,
+        url,
+        headers: { Authorization: `Bearer \${${HAPI_MCP_AUTH_TOKEN_ENV}}` }
+    };
+}
+
+/** Constant-time bearer check and DNS-rebinding guard for the loopback MCP server. */
+export function isAuthorizedHapiMcpRequest(req: IncomingMessage, port: number, token: string): boolean {
+    const host = req.headers.host?.toLowerCase();
+    if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) return false;
+    const provided = Buffer.from(req.headers.authorization ?? '');
+    const expected = Buffer.from(`Bearer ${token}`);
+    return provided.length === expected.length && timingSafeEqual(provided, expected);
+}
+
 function readMcpSessionId(req: IncomingMessage): string | undefined {
     const raw = req.headers['mcp-session-id'];
     if (typeof raw === 'string') {
@@ -367,8 +394,18 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
         return transport;
     };
 
+    // The port is reachable by every local process and any local SSRF; only
+    // holders of this per-server token may use the Room/display tools.
+    const token = randomBytes(32).toString('base64url');
+    let port = 0;
+    let tokenDirectory: string | null = null;
+
     const server = createServer(async (req, res) => {
         try {
+            if (!port || !isAuthorizedHapiMcpRequest(req, port, token)) {
+                res.writeHead(401).end();
+                return;
+            }
             const sessionId = readMcpSessionId(req);
             const transport = sessionId
                 ? transports.get(sessionId)
@@ -393,6 +430,7 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
     const baseUrl = await new Promise<URL>((resolve) => {
         server.listen(0, "127.0.0.1", () => {
             const addr = server.address() as AddressInfo;
+            port = addr.port;
             resolve(new URL(`http://127.0.0.1:${addr.port}`));
         });
     });
@@ -413,9 +451,22 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
 
     return {
         url: mcpUrl,
+        token,
         toolNames,
+        /**
+         * Private 0600 file (in a 0700 directory) holding the token for the
+         * stdio bridge, which gets only its path in argv. Removed by stop().
+         */
+        bridgeTokenFile: (): string => {
+            tokenDirectory ??= mkdtempSync(join(tmpdir(), 'hapi-mcp-'));
+            const path = join(tokenDirectory, 'token');
+            writeFileSync(path, token, { mode: 0o600 });
+            return path;
+        },
         stop: () => {
             logger.debug('[hapiMCP] Stopping server');
+            if (tokenDirectory) rmSync(tokenDirectory, { recursive: true, force: true });
+            tokenDirectory = null;
             for (const mcp of mcps.values()) {
                 mcp.close();
             }

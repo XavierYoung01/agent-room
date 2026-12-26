@@ -24,7 +24,14 @@ const AUTO_APPROVE_TOOL_NAME_HINTS = [
     'geminireasoning',
     'codexreasoning',
     'think',
-    'save_memory'
+    'save_memory',
+    'room_read',
+    'room_message',
+    'room_status',
+    'room_complete',
+    'room_skill',
+    'room_create_task_agent',
+    'room_advise_task_route',
 ];
 const AUTO_APPROVE_EXACT_TOOL_NAMES = new Set([
     'skill_lookup',

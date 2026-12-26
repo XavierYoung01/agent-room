@@ -4,6 +4,7 @@ import WebSocket from 'ws';
 import { logger } from '@/ui/logger';
 import { JsonLineParser } from '@/utils/jsonLineParser';
 import { killProcessByChildProcess } from '@/utils/process';
+import { CODEX_MAX_MESSAGE_BYTES, sharedCodexCloseMessage } from './shared/limits';
 import type {
     CollaborationModeListResponse,
     InitializeParams,
@@ -230,7 +231,7 @@ export class CodexAppServerClient extends JsonLineParser {
             const url = endpoint.startsWith('unix://') ? `ws+unix://${endpoint.slice(7)}:/` : endpoint;
             const socket = new WebSocket(url, {
                 headers: { Host: 'localhost', ...(this.options.token ? { Authorization: `Bearer ${this.options.token}` } : {}) },
-                maxPayload: 64 * 1024 * 1024,
+                maxPayload: CODEX_MAX_MESSAGE_BYTES,
                 perMessageDeflate: false,
                 handshakeTimeout: 10_000
             });
@@ -239,11 +240,11 @@ export class CodexAppServerClient extends JsonLineParser {
                 if (this.socket === socket) this.handleLine(data.toString());
             });
             socket.on('error', error => logger.debug('[CodexAppServer] WebSocket error', error));
-            socket.on('close', () => {
+            socket.on('close', (code, reason) => {
                 if (this.socket !== socket) return;
                 this.socket = null;
                 this.connected = this.initialized = false;
-                this.rejectAllPending(new Error('Shared Codex connection closed'));
+                this.rejectAllPending(new Error(sharedCodexCloseMessage(code, reason?.toString())));
                 this.resetParserState();
                 this.transportAbandonedHandler?.();
             });

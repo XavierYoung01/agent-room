@@ -6,7 +6,9 @@
  * using the StreamableHTTPClientTransport.
  *
  * Configure the target HTTP MCP URL via env var `HAPI_HTTP_MCP_URL` or
- * via CLI flag `--url <http://127.0.0.1:PORT>`.
+ * via CLI flag `--url <http://127.0.0.1:PORT>`. `--token-file <path>` names
+ * the private file holding that server's bearer token; the token itself is
+ * never passed in argv.
  *
  * Note: This process must not print to stdout as it would break MCP STDIO.
  */
@@ -16,6 +18,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { z } from 'zod';
+import { readFileSync } from 'node:fs';
 import { mirrorRoomMcpTools } from '@/rooms/mirrorRoomMcp';
 import { DISPLAY_IMAGE_PROMPT_CURSOR, DISPLAY_MEDIA_PROMPT_CURSOR, DISPLAY_VIDEO_PROMPT_CURSOR } from '@/modules/common/displayImagePrompt';
 import {
@@ -31,14 +34,18 @@ const DEFAULT_TOOL_NAMES = ['change_title', 'display_image', 'display_video', 'd
 // tools automatically. Keep the native Room contract available to Codex.
 
 
-function parseArgs(argv: string[]): { url: string | null; toolNames: Set<string>; liveRoomTools:boolean } {
+function parseArgs(argv: string[]): { url: string | null; tokenFile: string | null; toolNames: Set<string>; liveRoomTools:boolean } {
   let liveRoomTools = false;
   let url: string | null = null;
+  let tokenFile: string | null = null;
   let toolNames = new Set(DEFAULT_TOOL_NAMES);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--url' && i + 1 < argv.length) {
       url = argv[i + 1];
+      i++;
+    } else if (a === '--token-file' && i + 1 < argv.length) {
+      tokenFile = argv[i + 1];
       i++;
     } else if (a === '--room-tools-live') {
       liveRoomTools = true;
@@ -47,14 +54,17 @@ function parseArgs(argv: string[]): { url: string | null; toolNames: Set<string>
       i++;
     }
   }
-  return { url, toolNames, liveRoomTools };
+  return { url, tokenFile, toolNames, liveRoomTools };
 }
 
 export async function runHappyMcpStdioBridge(argv: string[]): Promise<void> {
   try {
     // Resolve target HTTP MCP URL
-    const { url: urlFromArgs, toolNames, liveRoomTools } = parseArgs(argv);
+    const { url: urlFromArgs, tokenFile, toolNames, liveRoomTools } = parseArgs(argv);
     const baseUrl = urlFromArgs || process.env.HAPI_HTTP_MCP_URL || '';
+    // Read once at start: a missing or empty file fails closed, never unauthenticated.
+    const token = tokenFile ? readFileSync(tokenFile, 'utf8').trim() : null;
+    if (tokenFile && !token) throw new Error('HAPI MCP token file is empty');
 
     if (!baseUrl) {
       // Write to stderr; never stdout.
@@ -73,7 +83,9 @@ export async function runHappyMcpStdioBridge(argv: string[]): Promise<void> {
         { capabilities: {} }
       );
 
-      const transport = new StreamableHTTPClientTransport(new URL(baseUrl));
+      const transport = new StreamableHTTPClientTransport(new URL(baseUrl), token
+        ? { requestInit: { headers: { Authorization: `Bearer ${token}` } } }
+        : undefined);
       await client.connect(transport);
       httpClient = client;
       return client;

@@ -34,8 +34,9 @@ function userBlockToOutlineItem(block: UserTextBlock): ConversationOutlineItem {
 }
 
 function isLocatableOutlineBlock(block: ChatBlock): block is UserTextBlock {
+    // Every user block supplied here is already rendered in the timeline.
+    // Delivery confirmation changes its badge, not whether it can be found.
     return block.kind === 'user-text'
-        && !(block.invokedAt === null && block.status !== 'failed')
 }
 
 export function buildConversationOutline(blocks: readonly ChatBlock[]): ConversationOutlineItem[] {

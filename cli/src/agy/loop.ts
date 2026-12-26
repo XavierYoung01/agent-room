@@ -2,10 +2,11 @@ import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { logger } from '@/ui/logger';
 import { runLocalRemoteSession } from '@/agent/loopBase';
 import { AgySession } from './session';
-import { agyHeadlessDriver } from './headless/agyHeadlessDriver';
+import { agyAcpDriver } from './acp/agyAcpDriver';
 import { ApiClient, ApiSessionClient } from '@/lib';
 import type { AgyMode, PermissionMode } from './types';
 import type { SessionEffort, SessionModel } from '@/api/types';
+import type { RoomNativeTaskProcessBinding } from '@hapi/protocol/roomAgentPolicy';
 
 interface AgyLoopOptions {
     path: string;
@@ -19,6 +20,8 @@ interface AgyLoopOptions {
     model?: SessionModel;
     effort?: SessionEffort;
     resumeSessionId?: string;
+    nativeRoomBinding?: RoomNativeTaskProcessBinding | null;
+    onRoomStartupConfirmed?: (acpSessionId: string, storeFingerprint: string) => Promise<void>;
     onSessionReady?: (session: AgySession) => void;
 }
 
@@ -41,12 +44,14 @@ export async function agyLoop(opts: AgyLoopOptions): Promise<void> {
         permissionMode: opts.permissionMode,
         model: opts.model,
         effort: opts.effort,
+        nativeRoomBinding: opts.nativeRoomBinding ?? null,
+        onRoomStartupConfirmed: opts.onRoomStartupConfirmed,
     });
 
-    // On resume, immediately persist the brain UUID into metadata so
-    // inactiveSessionCanResume returns true from the first reconnect.
-    // Mirrors geminiLoop's session.onSessionFound(resumeSessionId) pattern.
-    if (opts.resumeSessionId) {
+    // For non-Room sessions, immediately persist the resume UUID into metadata so
+    // inactiveSessionCanResume returns true from the first reconnect. Room
+    // sessions must wait until agyAcpDriver verifies and loads the conversation.
+    if (opts.resumeSessionId && !opts.nativeRoomBinding) {
         session.onSessionFound(opts.resumeSessionId);
     }
 
@@ -54,11 +59,11 @@ export async function agyLoop(opts: AgyLoopOptions): Promise<void> {
         session,
         startingMode,
         logTag: 'agy-loop',
-        runLocal: async (s) => {
+        runLocal: async () => {
             logger.debug('[agy-loop] Local mode not supported; switching to remote');
             return 'switch';
         },
-        runRemote: agyHeadlessDriver,
+        runRemote: agyAcpDriver,
         onSessionReady: opts.onSessionReady
     });
 }

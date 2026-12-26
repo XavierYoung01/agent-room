@@ -12,6 +12,8 @@
             {
                 "createdAt": 1755000003200,
                 "event": {
+                    "nativeSessionId": null,
+                    "nativeUuid": "c4d5e6f7-3a4b-4c5d-8e6f-a7b8c9d0e222",
                     "preTokens": 167189,
                     "trigger": "manual",
                     "type": "compact"
@@ -33,6 +35,8 @@
             {
                 "createdAt": 1755000003200,
                 "event": {
+                    "nativeSessionId": null,
+                    "nativeUuid": "c4d5e6f7-3a4b-4c5d-8e6f-a7b8c9d0e222",
                     "preTokens": 167189,
                     "trigger": "manual",
                     "type": "compact"

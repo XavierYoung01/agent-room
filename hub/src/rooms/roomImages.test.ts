@@ -23,6 +23,9 @@ describe('Room image records', () => {
             const file = join(root, 'hapi.db')
             const initial = new Store(file)
             const room = create(initial.rooms)
+            const message = initial.rooms.postHumanMessage('default', room, 1, {
+                commandId: crypto.randomUUID(), text: 'Preserve this pre-image-migration message', recipientIds: []
+            }).event
             initial.close()
             const old = new Database(file)
             // Remove later native/archive/purge/reader schema as well: merely
@@ -32,14 +35,18 @@ describe('Room image records', () => {
                 DROP TABLE room_native_agent_profiles; DROP TABLE room_native_task_reservations;
                 DROP TABLE room_native_member_operations; DROP TABLE room_native_boot_recoveries;
                 DROP TABLE room_native_inputs; DROP TABLE room_purge_jobs; DROP TABLE room_message_readers;
+                DROP TABLE room_pi_connections; DROP TABLE room_native_launch_setups;
+                DROP TABLE room_native_agent_actions;
                 DROP INDEX idx_room_members_active_machine;
                 ALTER TABLE room_members DROP COLUMN execution_backend;
                 CREATE UNIQUE INDEX idx_room_members_active_machine ON room_members(machine_id)
                     WHERE machine_id IS NOT NULL AND state!='removed';
                 UPDATE room_schema_meta SET version=5 WHERE singleton=1;`)
+            expect(old.query("SELECT name FROM sqlite_master WHERE name IN ('room_pi_connections','room_native_launch_setups','room_native_agent_actions')").all()).toEqual([])
             old.close()
             const upgraded = new Store(file)
             expect(upgraded.rooms.getSnapshot('default', room).room.id).toBe(room)
+            expect(upgraded.rooms.getRoomEvent('default', room, message.id)).toEqual(message)
             const current = new Database(file, { readonly: true })
             expect((current.query('SELECT version FROM room_schema_meta WHERE singleton=1').get() as { version: number }).version).toBe(ROOM_SCHEMA_VERSION)
             current.close()

@@ -124,7 +124,7 @@ export function createRoomReminderBridgeRoutes(
     owner.get('/rooms/:id/reminders', async c => {
         try {
             owned(c)
-            const response = await monitorRequest('/api/reminders', tokenFile)
+            const response = await monitorRequest(`/api/reminders?room_id=${encodeURIComponent(c.req.param('id'))}`, tokenFile)
             if (response.status !== 200) return c.json({ error: 'Monitor reminder service is unavailable' }, 503)
             const reminders = Array.isArray(response.data.reminders)
                 ? response.data.reminders.filter(item => reminderRoom(item) === c.req.param('id'))
@@ -156,7 +156,7 @@ export function createRoomReminderBridgeRoutes(
     owner.get('/rooms/:id/reminders/:reminderId', async c => {
         try {
             owned(c)
-            const response = await monitorRequest(`/api/reminders/${encodeURIComponent(c.req.param('reminderId'))}`, tokenFile)
+            const response = await monitorRequest(`/api/reminders/${encodeURIComponent(c.req.param('reminderId'))}?room_id=${encodeURIComponent(c.req.param('id'))}`, tokenFile)
             if (response.status === 404 || reminderRoom(response.data.reminder) !== c.req.param('id')) return c.json({ error: 'Reminder not found in this room' }, 404)
             if (response.status !== 200) return c.json({ error: 'Monitor reminder service is unavailable' }, 503)
             return c.json({ ...response.data, reminder: withTerminalState(store, c.req.param('id'), response.data.reminder as RoomReminder) })
@@ -167,10 +167,10 @@ export function createRoomReminderBridgeRoutes(
         try {
             owned(c)
             const path = `/api/reminders/${encodeURIComponent(c.req.param('reminderId'))}`
-            const current = await monitorRequest(path, tokenFile)
+            const current = await monitorRequest(`${path}?room_id=${encodeURIComponent(c.req.param('id'))}`, tokenFile)
             if (current.status === 404 || reminderRoom(current.data.reminder) !== c.req.param('id')) return c.json({ error: 'Reminder not found in this room' }, 404)
             if (current.status !== 200) return c.json({ error: 'Monitor reminder service is unavailable' }, 503)
-            const response = await monitorRequest(`${path}/cancel`, tokenFile, 'POST')
+            const response = await monitorRequest(`${path}/cancel`, tokenFile, 'POST', { room_id: c.req.param('id') })
             return c.json(response.data, response.status === 200 ? 200 : 503)
         } catch (error) { return unavailable(c, error) }
     })

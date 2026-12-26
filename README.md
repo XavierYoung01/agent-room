@@ -1,18 +1,9 @@
 # Agent Room
 
-A Room-first website/PWA for collaborating with Claude, Codex and Pi Agents. Rooms own
+A Room-first website/PWA for collaborating with Claude and Codex Agents. Rooms own
 the workspace, roster and communication. Each Agent keeps its original provider
 session and bound HAPI identity. Independent Sessions/Workspaces pages, native
 mobile applications and Web Terminal integration are retired.
-
-## Supported agents
-
-| Agent | Room native provider | Runner adapter | Notes |
-| --- | --- | --- | --- |
-| Claude | yes | Claude Agent SDK | Native Room member; sessions keep their provider identity. |
-| Codex | yes | Codex App Server | Native Room member; sessions keep their provider identity. |
-| Pi | yes | Pi runtime | Native Room member. Create a new Pi conversation; adopting an external Pi session is not supported. |
-| Antigravity (`agy`) | no | Antigravity adapter | Runner session flavor only; it is not a Room-native provider and cannot be created as a native Room member. |
 
 ```text
 Web / PWA
@@ -23,9 +14,7 @@ Room Hub -- identities, permissions, messages, delivery and receipts
     v
 Local Runner -- provider adapters
     |-- Codex App Server
-    |-- Claude Agent SDK
-    |-- Pi runtime
-    `-- Antigravity (agy) session adapter
+    `-- Claude Agent SDK
 ```
 
 ## Development
@@ -71,6 +60,45 @@ Runtime configuration comes from the operator's environment/state directory.
 Follow the deployment process for exact prior/source/asset pins, fresh backups,
 health/identity checks and a same-schema rollback that retains post-cut writes.
 Machine-specific deployment scripts and credentials are intentionally excluded.
+
+## Local file links
+
+Agents use Markdown links such as `[Task plan](</actual/path/docs/plan.md>)`
+in private replies and Room messages. The link destination is the exact file
+on the original Agent's registered local Runner. Preview and Download open
+the current file for the Room owner.
+
+To allow files under the same directories in every Room, set
+`room-file-roots.json` in the Hub data directory to a JSON array of real
+absolute directory paths, for example `["/Users/operator/Projects"]`.
+These directories apply to registered local Runners. Use the absolute file
+path in the message. Paths that resolve through symbolic links are rejected.
+
+To register a stable symbolic link to storage, add an object to the array in
+`room-file-root-aliases.json` with absolute `path` and `target` fields. Use
+`mountPoint` for a removable volume. Room checks that the link still resolves
+to the configured target and that the volume is mounted. Both the stable path
+and the real path can be used in messages.
+
+The host operator can authorize a path outside the Agent's workspace by
+adding an entry to `room-file-grants.json` in the Hub data directory:
+
+```json
+[
+  {
+    "roomId": "<room-id>",
+    "machineId": "<registered-local-runner-id>",
+    "kind": "file",
+    "path": "/actual/path/docs/plan.md"
+  }
+]
+```
+
+Use `"kind": "directory"` with an absolute real directory path to authorize
+its files in that Room. For removable volumes, set `"mountPoint"` to the actual
+mount point, such as `"/Volumes/Research Drive"`. The grant is checked when the
+link opens. Remove the entry to revoke it. Keep this local configuration
+private. Filesystem permissions continue to apply.
 
 ## Project records and publication
 

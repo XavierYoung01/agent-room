@@ -17,7 +17,7 @@ export function getUserBubbleClassName(status?: MessageStatus) {
 }
 
 export function shouldShowMessageStatus(status?: MessageStatus): boolean {
-    return status === 'queued' || status === 'sending' || status === 'failed'
+    return status === 'queued' || status === 'sending' || status === 'failed' || status === 'uncertain'
 }
 
 export function extractLeadingDirectives(text: string): { directives: string[]; body: string } {

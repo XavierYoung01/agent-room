@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { pbkdf2Sync } from 'node:crypto'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { AccountCenterAuth } from './accountCenterAuth'
+import { AccountCenterAuth, AGENT_ROOM_SESSION_SECONDS, digestToken, isAccountJwtSessionActive } from './accountCenterAuth'
 
 const roots: string[] = []
 
@@ -55,11 +55,45 @@ describe('AccountCenterAuth', () => {
         const auth = new AccountCenterAuth(item.accountDb, item.sessionDb, () => now)
         const token = auth.createSession('user-1')
         expect(auth.userForSession(token)?.id).toBe('user-1')
+        expect(auth.userForSessionHash(digestToken(token))?.id).toBe('user-1')
+        const otherDevice = auth.createSession('user-1')
         auth.deleteSession(token)
         expect(auth.userForSession(token)).toBeNull()
+        expect(auth.userForSessionHash(digestToken(token))).toBeNull()
+        expect(auth.userForSession(otherDevice)?.id).toBe('user-1')
 
         const expiring = auth.createSession('user-1')
-        now += 13 * 60 * 60 * 1000
+        now += AGENT_ROOM_SESSION_SECONDS * 1000 + 1
         expect(auth.userForSession(expiring)).toBeNull()
+    })
+
+    it('binds account JWT claims to a live session of the same account', () => {
+        const item = fixture()
+        const auth = new AccountCenterAuth(item.accountDb, item.sessionDb)
+        const session = auth.createSession('user-1')
+        const sid = digestToken(session)
+        expect(isAccountJwtSessionActive(auth, { aid: 'user-1', sid })).toBe(true)
+        expect(isAccountJwtSessionActive(auth, { aid: 'user-1' })).toBe(false)
+        expect(isAccountJwtSessionActive(auth, { aid: 'user-2', sid })).toBe(false)
+        expect(isAccountJwtSessionActive(null, { aid: 'user-1', sid })).toBe(false)
+        expect(isAccountJwtSessionActive(null, {})).toBe(true)
+        auth.deleteSession(session)
+        expect(isAccountJwtSessionActive(auth, { aid: 'user-1', sid })).toBe(false)
+    })
+
+    it('spends a full password derivation on unknown usernames', async () => {
+        const item = fixture()
+        const auth = new AccountCenterAuth(item.accountDb, item.sessionDb)
+        // Warm up SQLite and the PBKDF2 worker before timing.
+        await auth.authenticate('joelyang', 'warm-up wrong password')
+        let started = performance.now()
+        expect(await auth.authenticate('joelyang', 'wrong password')).toBeNull()
+        const knownMs = performance.now() - started
+        started = performance.now()
+        expect(await auth.authenticate('no-such-user', 'wrong password')).toBeNull()
+        const unknownMs = performance.now() - started
+        // Fixture hash uses 100k rounds; the unknown-user path uses 600k. Before
+        // the fix it returned without any derivation (well under 1 ms).
+        expect(unknownMs).toBeGreaterThan(knownMs * 0.8)
     })
 })

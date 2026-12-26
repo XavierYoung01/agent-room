@@ -4,9 +4,10 @@ import { PiConnectionSchema, PiConnectionPublicSchema } from '@hapi/protocol/piC
 import { localRoomRunner } from '../../rooms/localRunner'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
+import { isAbsolute } from 'node:path'
 import { z } from 'zod'
 import { isPermissionModeAllowedForFlavor } from '@hapi/protocol/modes'
-import { MessagesQuerySchema } from '@hapi/protocol'
+import { MessagesQuerySchema, QueuedStateRequestSchema } from '@hapi/protocol'
 import { isCompactionCommandContent } from '@hapi/protocol/messages'
 import { isObservedNativeTurnCurrent } from '@hapi/protocol/nativeTurn'
 import { RoomPermanentAgentRequestSchema, RoomOwnerTaskAgentRequestSchema, RoomTaskDelegationPolicySchema,
@@ -16,14 +17,22 @@ import type { SyncEngine } from '../../sync/syncEngine'
 import type { WebAppEnv } from '../middleware/auth'
 import { sameOrigin } from './auth'
 import { resolvePiConnection } from './modelApis'
-import { RoomAuthorizationError, RoomConflictError, RoomNotFoundError } from '../../rooms/errors'
-import { launchReservedNativeTaskThroughRpc, inspectReservedNativeTaskThroughRpc,
+import { RoomAuthorizationError, RoomConflictError, RoomNotFoundError, RoomValidationError } from '../../rooms/errors'
+import { launchReservedNativeTaskThroughRpc, inspectReservedNativeTaskThroughRpc, settleMemberAttempts,
     enrollReservedNativeTaskThroughRpc } from '../../rooms/nativeTaskLaunch'
+import { resumeNativeAgent } from '../../rooms/nativeResume'
 import { verifyRoomWorkspace } from '../../rooms/workspace'
 import { nativeSessionInUse, assertNativeSessionUnused } from '../../rooms/nativeSessionUse'
+import { readNativeFileAlias } from '../../rooms/nativeFileAliases'
+import { readRoomWorkspaceFile, roomFileLocalOptions } from '../../rooms/roomWorkspaceFiles'
+import { MAX_NATIVE_ATTACHMENT_BYTES, nativeAttachmentId, nativeAttachments } from '../../rooms/nativeAttachments'
+import { continuationInput } from '../../rooms/nativeContextScheduler'
+import { hasLocalRunnerRegistration } from '../../rooms/claudeInputReceipts'
+import { getConfiguration } from '../../configuration'
 
 /** Owner-facing native lifecycle. No terminal/tab identifier is accepted. */
-export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngine | null): Hono<WebAppEnv> {
+export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngine | null, wakeDeliveries?: () => void,
+    getDataDir = () => getConfiguration().dataDir, getLocalFileOptions = roomFileLocalOptions): Hono<WebAppEnv> {
     const app = new Hono<WebAppEnv>()
     const body = bodyLimit({ maxSize: 32*1024 })
     const requireOwner = (namespace: string, roomId: string, userId: number) => {
@@ -46,6 +55,7 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
         if (error instanceof RoomNotFoundError) return c.json({ error:error.message },404)
         if (error instanceof RoomAuthorizationError) return c.json({ error:error.message },403)
         if (error instanceof RoomConflictError) return c.json({ error:error.message, current:error.current },409)
+        if (error instanceof RoomValidationError) return c.json({ error:error.message },422)
         if (error instanceof z.ZodError) return c.json({ error:'Invalid native Room request' },422)
         // Never silently retry a paid launch after transport uncertainty.
         return c.json({ error: error.message, inspectionRequired: true },503)
@@ -60,8 +70,10 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
         const snapshot = requireOwner(c.get('namespace'),c.req.param('id'),c.get('userId'))
         return c.json({ managerMemberId:snapshot.room.managerMemberId,rosterVersion:snapshot.room.rosterVersion,fallback:process.env.AGENT_ROOM_NATIVE_FALLBACK==='1', historicalMembers:snapshot.historicalMembers, members: snapshot.members.map(member => ({ ...member,
             profile: store.rooms.native.getAgentProfile(c.get('namespace'),c.req.param('id'),member.id),
+            identityHealth: member.state==='offline' ? store.rooms.native.getIdentityHealth(member.id) : null,
             session:member.executionBackend==='native-hapi'&&member.sessionId ? getEngine()?.getSessionByNamespace(member.sessionId,c.get('namespace')) ?? null : null })),
-            launches: store.rooms.native.listReservations(c.get('namespace'),c.req.param('id')).filter(r=>store.rooms.native.setupVisible(r.roomId,r.commandId)),
+            launches: (reasons => store.rooms.native.listReservations(c.get('namespace'),c.req.param('id')).filter(r=>store.rooms.native.setupVisible(r.roomId,r.commandId))
+                .map(r => ({ ...r, failure: r.state==='failed' ? reasons.get(r.commandId) ?? null : null })))(store.rooms.native.startFailureReasons(c.req.param('id'))),
             operations: store.rooms.native.listMemberOperations(c.get('namespace'),c.req.param('id')),
             delegation: store.rooms.native.getDelegationPolicy(c.get('namespace'),c.req.param('id')) })
     })
@@ -84,7 +96,12 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
         const { engine, session } = readableSession(c.get('namespace'), c.req.param('id'), c.get('userId'), c.req.param('memberId'))
         const parsed = MessagesQuerySchema.safeParse(c.req.query())
         if (!parsed.success) return c.json({ error:'Invalid query', issues:parsed.error.flatten() },400)
-        const { limit=50, beforeAt, beforeSeq, afterAt, afterSeq, untilAt, untilSeq, epoch } = parsed.data
+        const { limit=50, beforeAt, beforeSeq, afterAt, afterSeq, untilAt, untilSeq, epoch, order } = parsed.data
+        // Legacy clients sort/page by invocation time. Never apply their cursor
+        // to a creation-ordered range and silently skip intervening history.
+        if ((beforeAt !== undefined || afterAt !== undefined) && order !== 'created-v1') {
+            return c.json({ error: 'Conversation ordering changed. Refresh the page to reload history.', code: 'message_order_changed' }, 409)
+        }
         const response = engine.getMessagesPage(session.id, {
             limit,
             before:beforeAt !== undefined && beforeSeq !== undefined ? {at:beforeAt,seq:beforeSeq} : null,
@@ -108,13 +125,84 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
             return {...message, content:{...content, meta:{...meta, ...(read ? {nativeRoomRead:read} : {})}}}
         })})
     })
-    app.get('/rooms/:id/native/agents/:memberId/file', async c => {
+    // Read-only repair channel for rows the client still shows as queued. Pages are keyed by
+    // created_at and the pending set lists only rows that are STILL uninvoked, so a row that
+    // leaves the queue is never revisited by polling; the live `messages-consumed` event is the
+    // only other signal and can be lost (SSE gap past the replay buffer) or arrive before the
+    // page that delivers the row. The answer is the Hub's recorded receipt, never a new write.
+    app.post('/rooms/:id/native/agents/:memberId/messages/queued-state', bodyLimit({ maxSize: 64*1024 }), async c => {
         const { engine, session } = readableSession(c.get('namespace'), c.req.param('id'), c.get('userId'), c.req.param('memberId'))
+        const parsed = QueuedStateRequestSchema.safeParse(await c.req.json().catch(() => null))
+        if (!parsed.success) return c.json({ error:'Invalid body', issues:parsed.error.flatten() },400)
+        const localIds = [...new Set(parsed.data.localIds)]
+        if (localIds.length === 0) return c.json({ queuedLocalIds:[], indeterminateLocalIds:[], invokedLocalMessages:[] })
+        c.header('Cache-Control', 'no-store')
+        return c.json(engine.getQueuedState(session.id, localIds))
+    })
+    const uploads = '/rooms/:id/native/agents/:memberId/attachments'
+    app.post(uploads, bodyLimit({ maxSize: Math.ceil(MAX_NATIVE_ATTACHMENT_BYTES / 3) * 4 + 4096 }), async c => {
+        const input = z.object({
+            expectedControlEpoch: z.number().int().nonnegative(),
+            filename: z.string().min(1).max(200), mimeType: z.string().max(128), content: z.string()
+        }).strict().parse(await c.req.json())
+        const namespace = c.get('namespace'), roomId = c.req.param('id')
+        const target = store.rooms.nativeOwnerSession(namespace, roomId, c.get('userId'), c.req.param('memberId'), input.expectedControlEpoch)
+        const engine = getEngine()
+        const session = engine?.getSessionByNamespace(target.member.sessionId!, namespace)
+        if (!session?.active || !engine || !target.reservation.machineId)
+            throw new RoomConflictError('Connect this Agent before attaching files')
+        requireLocalMachine(engine, namespace, target.reservation.machineId)
+        const bytes = Buffer.from(input.content, 'base64')
+        if (bytes.toString('base64') !== input.content) throw new RoomValidationError('Invalid attachment encoding')
+        const id = nativeAttachments(roomId, session.id).upload(input.filename, input.mimeType, bytes)
+        return c.json({ success: true, path: id })
+    })
+    app.post(uploads + '/:uploadId/remove', body, async c => {
+        const {expectedControlEpoch} = z.object({expectedControlEpoch:z.number().int().nonnegative()}).strict().parse(await c.req.json())
+        const roomId = c.req.param('id')!
+        const target = store.rooms.nativeOwnerSession(c.get('namespace'), roomId, c.get('userId'), c.req.param('memberId')!, expectedControlEpoch)
+        nativeAttachments(roomId, target.member.sessionId!).removeDraft(c.req.param('uploadId')!)
+        return c.json({ success: true })
+    })
+    app.get('/rooms/:id/native/agents/:memberId/file', async c => {
+        const namespace = c.get('namespace'), userId = c.get('userId')
+        const roomId = c.req.param('id'), memberId = c.req.param('memberId')
+        const { engine, session, member } = readableSession(namespace, roomId, userId, memberId)
         const parsed = z.object({ path:z.string().min(1).max(4096) }).safeParse(c.req.query())
         if (!parsed.success) return c.json({ error:'Invalid file path' },400)
-        if (!session.metadata?.path) return c.json({ success:false, error:'Session path not available' })
-        try { return c.json(await engine.readSessionFile(session.id, parsed.data.path)) }
-        catch(error) { return c.json({ success:false, error:error instanceof Error ? error.message : String(error) }) }
+        c.header('Cache-Control', 'private, no-store')
+        if (parsed.data.path.startsWith('attachment:'))
+            return c.json(nativeAttachments(roomId, session.id).read(parsed.data.path.slice('attachment:'.length)))
+        const workspace = session.metadata?.path
+        if (!workspace) return c.json({ success:false, error:'Session path not available' })
+        const path = parsed.data.path
+        const checkConversation = () => {
+            const current = readableSession(namespace, roomId, userId, memberId)
+            if (current.session.id !== session.id || current.member.controlEpoch !== member.controlEpoch
+                || current.session.metadata?.path !== workspace) throw new RoomConflictError('Agent binding changed; reopen this file')
+        }
+        const binding = () => {
+            checkConversation()
+            return store.rooms.nativeOwnerSession(namespace, roomId, userId, memberId, member.controlEpoch)
+        }
+        const options = getLocalFileOptions()
+        try {
+            return c.json(await readRoomWorkspaceFile(binding, engine, namespace, path, options))
+        } catch (error) {
+            if (!(error instanceof RoomNotFoundError) || isAbsolute(path)) throw error
+        }
+        const original = binding()
+        const linked = await readNativeFileAlias(getDataDir(), { roomId, memberId, workspace }, path)
+        const machineId = original.reservation.machineId!
+        if (linked && !await hasLocalRunnerRegistration(machineId, options))
+            throw new RoomConflictError('The registered local workspace is unavailable')
+        const current = binding()
+        if (current.credentialId !== original.credentialId ||
+            current.reservation.nativeSessionKey !== original.reservation.nativeSessionKey ||
+            !engine.getMachine(machineId)?.active || engine.getMachine(machineId)?.namespace !== namespace)
+            throw new RoomConflictError('Agent binding changed; reopen this file')
+        if (linked) return c.json(linked)
+        return c.json({ success: false, error: 'The linked file was not found in this conversation’s workspace. Ask the Agent for its verified absolute path.' })
     })
 
     app.get('/rooms/:id/native/agents/:memberId/codex-models', async c => {
@@ -234,7 +322,7 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
         const machine=engine.getMachine(r.machineId)
         if(!machine?.active||machine.namespace!==namespace) throw new RoomConflictError('Local Agent service is disconnected')
         requireLocalMachine(engine,namespace,r.machineId)
-        const result=await engine.listNativeRoomSessions({namespace,machineId:r.machineId,provider:r.provider as 'claude'|'codex',
+        const result=await engine.listNativeRoomSessions({namespace,machineId:r.machineId,provider:r.provider as 'claude'|'codex'|'agy',
             workspace:r.workspace,nativeSessionId:r.nativeSessionKey,offset:0})
         const named=result.sessions.find(s=>s.nativeSessionId===r.nativeSessionKey&&s.provider===r.provider&&
             s.providerStoreFingerprint===r.providerStoreFingerprint&&s.workspace===r.workspace)
@@ -279,7 +367,7 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
     });
     app.post('/rooms/:id/native/agents/:memberId/config',body,async c=> {
         const input=z.object({expectedControlEpoch:z.number().int().nonnegative(),
-            permissionMode:z.enum(['default','acceptEdits','auto','bypassPermissions','plan','read-only','safe-yolo','yolo']).optional(),
+            permissionMode:z.enum(['default','acceptEdits','auto','bypassPermissions','plan','read-only','safe-yolo','yolo','request-review','always-proceed']).optional(),
             model:z.string().trim().min(1).max(256).nullable().optional(),
             modelReasoningEffort:z.string().max(64).nullable().optional(),
             effort:z.string().max(64).nullable().optional(),
@@ -313,10 +401,20 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
     })
     app.post('/rooms/:id/native/agents/:memberId/control',body,async c=> {
         const input=z.object({expectedControlEpoch:z.number().int().nonnegative(),held:z.boolean(),expectedControlUpdatedAt:z.number().int().positive().optional()}).strict().parse(await c.req.json())
-        return c.json(store.rooms.setNativeOwnerControl(c.get('namespace'),c.req.param('id'),c.get('userId'),c.req.param('memberId'),input.expectedControlEpoch,input.held,input.expectedControlUpdatedAt))
+        const result=store.rooms.setNativeOwnerControl(c.get('namespace'),c.req.param('id'),c.get('userId'),c.req.param('memberId'),input.expectedControlEpoch,input.held,input.expectedControlUpdatedAt)
+        // A held-only queue has no eligible timer. Release must wake pending
+        // delivery explicitly; the pump still fences accepted/uncertain rows.
+        if(!result.held&&!result.stale)wakeDeliveries?.()
+        return c.json(result)
     })
     app.post('/rooms/:id/native/agents/:memberId/input',body,async c=> {
-        const input=z.object({commandId:z.string().uuid(),expectedControlEpoch:z.number().int().nonnegative(),text:z.string().min(1).max(20000)}).strict().parse(await c.req.json())
+        const input = z.object({
+            commandId: z.string().uuid(), expectedControlEpoch: z.number().int().nonnegative(),
+            text: z.string().max(20000).refine(text => !text.includes('\0')), attachmentIds: z.array(nativeAttachmentId).max(10).default([])
+        }).strict().parse(await c.req.json())
+        if (!input.text.trim() && input.attachmentIds.length === 0) throw new RoomValidationError('Enter a message or attach a file')
+        if (new Set(input.attachmentIds).size !== input.attachmentIds.length) throw new RoomValidationError('Duplicate attachment')
+        if (input.attachmentIds.length && /^\s*\//.test(input.text)) throw new RoomValidationError('Send files separately from slash commands')
         const target=store.rooms.nativeOwnerSession(c.get('namespace'),c.req.param('id'),c.get('userId'),c.req.param('memberId'),input.expectedControlEpoch)
         if(/^\s*\/(clear|fork|new|resume|exit|quit)(\s|$)/i.test(input.text))throw new RoomConflictError('Use the member lifecycle controls; conversation identity cannot change from this input')
         const engine=getEngine(),r=target.reservation
@@ -328,9 +426,21 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
             throw new RoomConflictError('Native session identity changed; inspect before retrying')
         const fresh=store.rooms.nativeOwnerSession(c.get('namespace'),r.roomId,c.get('userId'),r.memberId,input.expectedControlEpoch)
         if(fresh.member.automationHeld!==target.member.automationHeld||fresh.credentialId!==target.credentialId)throw new RoomConflictError('Room input setting changed; inspect before retrying')
-        const reserved=store.rooms.native.reserveOwnerInput(r.roomId,input.commandId,r.memberId,input.expectedControlEpoch,input.text)
+        if (input.attachmentIds.length) {
+            if (!r.machineId) throw new RoomConflictError('Agent Runner is unavailable')
+            requireLocalMachine(engine, c.get('namespace'), r.machineId)
+        }
+        const attachments = input.attachmentIds.length
+            ? nativeAttachments(r.roomId, r.hapiSessionId!).admit(input.attachmentIds)
+                .map(attachment => ({ ...attachment, nativeRoomAttachment: true as const }))
+            : undefined
+        const identity = attachments ? '\0' + JSON.stringify([input.text, input.attachmentIds]) : input.text
+        const reserved=store.rooms.native.reserveOwnerInput(r.roomId,input.commandId,r.memberId,input.expectedControlEpoch,identity)
         if(!reserved.inserted)return c.json(reserved)
-        await engine.sendMessage(r.hapiSessionId!,{text:input.text,localId:input.commandId,sentFrom:'webapp',deliveryMode:'queue',nativeRoomCredentialId:target.credentialId})
+        const compact = input.text.trim() === '/compact'
+        const work = compact ? continuationInput(session) : null
+        await engine.sendMessage(r.hapiSessionId!,{text:input.text,attachments,localId:input.commandId,sentFrom:'webapp',deliveryMode:'queue',nativeRoomCredentialId:target.credentialId,
+            ...(compact ? {nativeRoomMaintenance:'manual-compact' as const, ...(work ? {resumeTodoVersion:work.version} : {})} : {})})
         store.rooms.native.acceptOwnerInput(r.roomId,input.commandId)
         // Persist once, then steer only this new ordinary private input. An
         // uncertain steer must never turn an accepted write into a resend.
@@ -339,7 +449,7 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
                 const owner=store.rooms.nativeOwnerSession(c.get('namespace'),r.roomId,c.get('userId'),r.memberId,input.expectedControlEpoch)
                 const current=engine.getSessionByNamespace(r.hapiSessionId!,c.get('namespace'))
                 if(owner.credentialId===target.credentialId&&owner.member.automationHeld===fresh.member.automationHeld&&
-                    current?.active&&current.thinking&&!Object.keys(current.agentState?.requests??{}).length&&
+                    current?.active&&current.thinking&&current.metadata?.nativeRoomCompaction?.state!=='running'&&!Object.keys(current.agentState?.requests??{}).length&&
                     !engine.hasUninvokedMessages?.(r.hapiSessionId!,true))
                     await engine.steerQueuedMessage(r.hapiSessionId!,input.commandId)
             } catch { /* Native queue owns fallback/uncertainty, not a second body write. */ }
@@ -418,13 +528,22 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
         return c.json({member:await enrollReservedNativeTaskThroughRpc(store.rooms,c.get('namespace'),room.id,request.commandId,engine)},201)
     })
     app.post('/rooms/:id/native/agents/:memberId/turn/abort',body,async c=>{
-        const input=z.object({expectedControlEpoch:z.number().int().nonnegative(),expectedThinkingAt:z.number().nonnegative()}).strict().parse(await c.req.json())
+        const boundary=z.object({expectedControlEpoch:z.number().int().nonnegative(),expectedThinkingAt:z.number().nonnegative()})
+        const input=z.union([boundary.strict(),boundary.extend({
+            recoverQueuedLocalIds:z.array(z.string().uuid()).min(1).max(20)
+        }).strict()]).parse(await c.req.json())
         const target=store.rooms.nativeOwnerSession(c.get('namespace'),c.req.param('id'),c.get('userId'),c.req.param('memberId'),input.expectedControlEpoch)
         const engine=getEngine(),session=engine?.getSessionByNamespace(target.reservation.hapiSessionId!,c.get('namespace'))
-        if(!engine||!session||session.id!==target.reservation.hapiSessionId||!isObservedNativeTurnCurrent(session,input.expectedThinkingAt))
+        const recovery='recoverQueuedLocalIds' in input
+        const matchesBoundary=(s:NonNullable<typeof session>)=>recovery
+            ? target.reservation.provider==='claude' && s.metadata?.nativeRoomStreamingInputVersion===1 &&
+                s.active && s.thinking===false && s.activeTurnStartedAt===null && input.expectedThinkingAt>0 &&
+                s.thinkingAt>=input.expectedThinkingAt && !(s.backgroundTaskCount ?? 0) && !Object.keys(s.agentState?.requests ?? {}).length
+            : isObservedNativeTurnCurrent(s,input.expectedThinkingAt)
+        if(!engine||!session||session.id!==target.reservation.hapiSessionId||!matchesBoundary(session))
             throw new RoomConflictError('The native turn changed; inspect the current conversation')
         const observedTurnStartedAt=session.activeTurnStartedAt
-        await engine.inspectNativeRoomEnrollment({binding:{namespace:c.get('namespace'),roomId:target.reservation.roomId,
+        const ack=await engine.inspectNativeRoomEnrollment({binding:{namespace:c.get('namespace'),roomId:target.reservation.roomId,
             commandId:target.reservation.commandId,memberId:target.reservation.memberId,launchNonce:target.reservation.launchNonce,
             provider:target.reservation.provider,workspace:target.reservation.workspace,machineId:target.reservation.machineId!,
             runnerGeneration:target.reservation.runnerGeneration!,...(target.reservation.resume?{resume:target.reservation.resume}:{})},
@@ -433,10 +552,26 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
         const fresh=store.rooms.nativeOwnerSession(c.get('namespace'),c.req.param('id'),c.get('userId'),c.req.param('memberId'),input.expectedControlEpoch)
         const current=engine.getSessionByNamespace(target.reservation.hapiSessionId!,c.get('namespace'))
         if(fresh.member.automationHeld!==target.member.automationHeld||!current||current.id!==session.id||
-            current.activeTurnStartedAt!==observedTurnStartedAt||!isObservedNativeTurnCurrent(current,input.expectedThinkingAt))
+            current.activeTurnStartedAt!==observedTurnStartedAt||!matchesBoundary(current))
             throw new RoomConflictError('The native turn or control changed; inspect the current conversation')
+        if(recovery) {
+            if(ack.hapiSessionId!==session.id || ack.credentialId!==fresh.credentialId ||
+                ack.runnerGeneration!==target.reservation.runnerGeneration || fresh.member.automationHeld)
+                throw new RoomConflictError('The native queue binding changed')
+            const rows=store.messages.getUninvokedLocalMessages(session.id)
+            const queued=new Set(rows.filter(row=>row.scheduledAt===null && !row.deliveryState &&
+                row.content && typeof row.content==='object' && 'meta' in row.content &&
+                (row.content.meta as {nativeRoomCredentialId?:string}|undefined)?.nativeRoomCredentialId===fresh.credentialId
+            ).map(row=>row.localId))
+            if(rows.some(row=>row.deliveryState==='indeterminate') || !input.recoverQueuedLocalIds.every(id=>queued.has(id)))
+                throw new RoomConflictError('Queued inputs changed or Claude is accepting another input')
+        }
+        const continuation = recovery ? null : continuationInput(current)
+        if (continuation) store.rooms.native.reserveOwnerInput(target.reservation.roomId, continuation.id,
+            target.member.id, target.member.controlEpoch, continuation.text)
         try { await engine.abortSession(session.id) }
         catch { throw new RoomConflictError('Native interrupt was not confirmed; inspect the current turn before retrying') }
+        if(recovery) return c.json({state:'requested',meaning:'Claude input transport was asked to reopen in the existing Agent process'})
         return c.json({state:'requested',meaning:'The exact native turn was asked to stop; wait for provider confirmation'})
     })
     app.post('/rooms/:id/native/agents/:memberId/requests/:requestId/answer',body,async c=>{
@@ -525,10 +660,10 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
         if(!engine)throw new RoomConflictError('Native Runner unavailable')
         const member=requireOwner(c.get('namespace'),c.req.param('id'),c.get('userId')).members.find(m=>m.id===c.req.param('memberId'))
         if(member?.provider==='pi')await requirePiRuntime(engine,member.machineId!)
-        const created=store.rooms.native.reservePermanentResume(c.get('namespace'),c.req.param('id'),c.get('userId'),c.req.param('memberId'),input.commandId,input.expectedControlEpoch)
-        if(!created.inserted)return c.json(created)
-        await launchReservedNativeTaskThroughRpc(store.rooms.native,c.get('namespace'),c.req.param('id'),input.commandId,created.reservation.dispatchMachineId!,engine)
-        return c.json({member:await enrollReservedNativeTaskThroughRpc(store.rooms,c.get('namespace'),c.req.param('id'),input.commandId,engine)})
+        // The same coordinator the Manager's room_agent resume uses (T-190): an earlier unknown attempt is inspected first.
+        const outcome=await resumeNativeAgent(store.rooms,engine,{namespace:c.get('namespace'),roomId:c.req.param('id'),ownerUserId:c.get('userId'),
+            memberId:c.req.param('memberId'),commandId:input.commandId,expectedControlEpoch:input.expectedControlEpoch})
+        return c.json({member:outcome.member})
     })
     app.post('/rooms/:id/native/agents/:memberId/stop/inspect', body, async c => {
         const input = z.object({ commandId: z.string().uuid(), expectedControlEpoch: z.number().int().nonnegative() }).strict().parse(await c.req.json())
@@ -549,8 +684,19 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
         }
     })
     app.post('/rooms/:id/native/agents/:memberId/stop', body, async c => {
-        const input=z.object({commandId:z.string().uuid(),expectedControlEpoch:z.number().int().nonnegative(),action:z.enum(['stop','remove','archive'])}).strict().parse(await c.req.json())
-        const result=await stopNativeMember(store.rooms.native,getEngine(),c.get('namespace'),c.req.param('id'),c.get('userId'),c.req.param('memberId'),input)
+        const input = z.object({commandId:z.string().uuid(),expectedControlEpoch:z.number().int().nonnegative(),
+            action:z.enum(['stop','remove','archive']),requireDisconnected:z.literal(true).optional()}).strict().parse(await c.req.json())
+        const engine = getEngine()
+        const namespace = c.get('namespace'), roomId = c.req.param('id'), userId = c.get('userId'), memberId = c.req.param('memberId')
+        const requireDisconnected = () => {
+            if (!input.requireDisconnected) return
+            const member = requireOwner(namespace, roomId, userId).members.find(m => m.id === memberId)
+            if (input.action !== 'stop' || !member?.sessionId || !engine)
+                throw new RoomConflictError('Agent recovery is unavailable')
+            if (engine.getSessionByNamespace(member.sessionId, namespace)?.active)
+                throw new RoomConflictError('The Agent reconnected. Its session is already online.')
+        }
+        const result = await stopNativeMember(store.rooms.native, engine, namespace, roomId, userId, memberId, input, requireDisconnected)
         return c.json(result,result.state==='stopped'?200:202)
     })
     app.post('/rooms/:id/native/agents/:memberId/restore', body, async c => {
@@ -561,21 +707,35 @@ export function createNativeRoomsRoutes(store: Store, getEngine: () => SyncEngin
         const input=z.object({commandId:z.string().uuid(),expectedControlEpoch:z.number().int().nonnegative()}).strict().parse(await c.req.json())
         const namespace=c.get('namespace'),roomId=c.req.param('id'),owner=c.get('userId'),memberId=c.req.param('memberId')
         const member=store.rooms.getSnapshot(namespace,roomId).members.find(m=>m.id===memberId)
-        if(member?.state==='offline'&&!store.rooms.native.memberOperation(namespace,roomId,input.commandId))return c.json(store.rooms.native.archiveStoppedAgent(namespace,roomId,owner,memberId,input.commandId,input.expectedControlEpoch))
+        if(member?.state==='offline'&&!store.rooms.native.memberOperation(namespace,roomId,input.commandId)){
+            await settleMemberAttempts(store.rooms.native,namespace,roomId,memberId,getEngine())
+            return c.json(store.rooms.native.archiveStoppedAgent(namespace,roomId,owner,memberId,input.commandId,input.expectedControlEpoch))
+        }
         const result=await stopNativeMember(store.rooms.native,getEngine(),namespace,roomId,owner,memberId,{...input,action:'archive'})
         return c.json(result,result.state==='stopped'?200:202)
     })
     app.post('/rooms/:id/native/agents/:memberId/archive-stopped', body, async c => {
         const input=z.object({commandId:z.string().uuid(),expectedControlEpoch:z.number().int().nonnegative()}).strict().parse(await c.req.json())
+        await settleMemberAttempts(store.rooms.native,c.get('namespace'),c.req.param('id'),c.req.param('memberId'),getEngine())
         return c.json(store.rooms.native.archiveStoppedAgent(c.get('namespace'),c.req.param('id'),c.get('userId'),c.req.param('memberId'),input.commandId,input.expectedControlEpoch))
     })
     app.post('/rooms/:id/native/agents/:memberId/remove-stopped', body, async c => {
         const input=z.object({commandId:z.string().uuid(),expectedControlEpoch:z.number().int().nonnegative()}).strict().parse(await c.req.json())
+        await settleMemberAttempts(store.rooms.native,c.get('namespace'),c.req.param('id'),c.req.param('memberId'),getEngine())
         return c.json(store.rooms.native.removeStoppedAgent(c.get('namespace'),c.req.param('id'),c.get('userId'),c.req.param('memberId'),input.commandId,input.expectedControlEpoch))
     })
     app.put('/rooms/:id/native/delegation', body, async c => {
         const input = z.object({ revision:z.number().int().nonnegative(), policy:RoomTaskDelegationPolicySchema }).strict().parse(await c.req.json())
         return c.json(store.rooms.native.setDelegationPolicy(c.get('namespace'),c.req.param('id'),c.get('userId'),input.revision,input.policy))
+    })
+    app.put('/rooms/:id/native/agents/:memberId/lifecycle', body, async c => {
+        const input = z.object({
+            lifecycle: z.enum(['permanent', 'task']),
+            expectedControlEpoch: z.number().int().nonnegative(),
+            expectedRosterVersion: z.number().int().nonnegative()
+        }).strict().parse(await c.req.json())
+        return c.json(store.rooms.native.setAgentLifecycle(c.get('namespace'), c.req.param('id'),
+            c.get('userId'), c.req.param('memberId'), input))
     })
     app.put('/rooms/:id/native/agents/:memberId/context', body, async c => {
         const input = z.object({ revision:z.number().int().positive(), policy:RoomContextPolicySchema }).strict().parse(await c.req.json())

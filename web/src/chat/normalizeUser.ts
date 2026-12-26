@@ -20,6 +20,7 @@ function parseAttachments(raw: unknown): AttachmentMetadata[] | undefined {
                 mimeType: item.mimeType,
                 size: item.size,
                 path: item.path,
+                nativeRoomAttachment: item.nativeRoomAttachment === true ? true : undefined,
                 previewUrl: typeof item.previewUrl === 'string' ? item.previewUrl : undefined
             })
         }
